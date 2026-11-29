@@ -127,6 +127,7 @@ re-applies it.
 | `prebuild.gitTracking` | `ATELIER_PREBUILD_GIT_TRACKING` | `true` |
 | `prebuild.pruneKeep` | `ATELIER_PREBUILD_PRUNE_KEEP` | `3` (superseded snapshots kept per recipe; the newest is always kept) |
 | `snapshot.manualKeep` | `ATELIER_SNAPSHOT_MANUAL_KEEP` | `5` (manual snapshots kept per sandbox, never one something boots from) |
+| `toolbox.refreshKeep` | `ATELIER_TOOLBOX_REFRESH_KEEP` | `3` (versions saved by a toolbox refresh kept per toolbox; the pinned one is always kept) |
 | `sandbox.idle.*` | `ATELIER_IDLE_*` | see [Pause idle sandboxes](#pause-idle-sandboxes) |
 
 Env booleans accept `true`, `false`, `1` and `0`.

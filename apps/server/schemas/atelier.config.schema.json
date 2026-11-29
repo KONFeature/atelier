@@ -158,6 +158,17 @@
         }
       }
     },
+    "toolbox": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "refreshKeep": {
+          "default": 3,
+          "minimum": 1,
+          "type": "number"
+        }
+      }
+    },
     "kubernetes": {
       "default": {},
       "type": "object",

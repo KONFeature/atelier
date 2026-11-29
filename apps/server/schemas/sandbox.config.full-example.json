@@ -37,6 +37,9 @@
   "snapshot": {
     "manualKeep": 5
   },
+  "toolbox": {
+    "refreshKeep": 3
+  },
   "kubernetes": {
     "namespace": "atelier-sandboxes",
     "kubeconfig": "/etc/rancher/k3s/k3s.yaml",

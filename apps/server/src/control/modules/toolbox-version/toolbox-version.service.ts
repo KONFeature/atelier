@@ -13,9 +13,10 @@ import type { ToolboxVersionRepository } from "./toolbox-version.repository.ts";
 
 const log = createChildLogger("toolbox-version-service");
 
-/** Keep at most this many version rows per toolbox (docs/toolbox-versions.md
- * §6 GC/retention) — beyond that, prune the oldest (never the active pin or
- * the newest `built` row). */
+/** Keep at most this many captured and recipe-built version rows per toolbox
+ * (docs/toolbox-versions.md §6 GC/retention) — beyond that, prune the oldest
+ * (never the active pin or the newest `built` row). Refreshed rows have their
+ * own count, the `toolbox.refreshKeep` config. */
 const TOOLBOX_VERSION_RETENTION = 10;
 
 export class ToolboxVersionService {
@@ -110,22 +111,32 @@ export class ToolboxVersionService {
   }
 
   /** Enforce the retention policy (docs/toolbox-versions.md §6): keep the
-   * newest `TOOLBOX_VERSION_RETENTION` versions, the active pin (if any), and
-   * the newest `built` row (rollback-to-recipe must stay possible even if a
-   * flurry of captures pushes it out of the newest-N window) — delete
-   * everything else. Returns the deleted rows so the caller can also drop
-   * their runtime toolset records. */
+   * newest `refreshKeep` refreshed versions, the newest
+   * `TOOLBOX_VERSION_RETENTION` other (captured, built) versions, the active
+   * pin (if any), and the newest `built` row (rollback-to-recipe must stay
+   * possible even if a flurry of captures pushes it out of the newest-N
+   * window) — delete everything else. Refreshed versions are counted apart so
+   * that a scheduled refresh never pushes a hand-made capture out. Returns
+   * the deleted rows so the caller can also drop their runtime toolset
+   * records. */
   pruneOldVersions(
     toolboxId: string,
     activeVersionId: string | null,
+    refreshKeep: number,
   ): ToolboxVersion[] {
     const versions = this.repository.listByToolbox(toolboxId); // asc by label
+    const refreshed = versions.filter((v) => v.provenance.kind === "refreshed");
+    const others = versions.filter((v) => v.provenance.kind !== "refreshed");
     const keep = new Set<string>();
-    for (const v of versions.slice(-TOOLBOX_VERSION_RETENTION)) {
+    // `slice(-0)` would keep everything: always keep at least the newest.
+    for (const v of refreshed.slice(-Math.max(1, refreshKeep))) {
+      keep.add(v.id);
+    }
+    for (const v of others.slice(-TOOLBOX_VERSION_RETENTION)) {
       keep.add(v.id);
     }
     if (activeVersionId) keep.add(activeVersionId);
-    const newestBuilt = [...versions]
+    const newestBuilt = [...others]
       .reverse()
       .find((v) => v.provenance.kind === "built");
     if (newestBuilt) keep.add(newestBuilt.id);

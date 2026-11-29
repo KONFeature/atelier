@@ -202,6 +202,10 @@ export async function runToolboxRefresh(
     );
 
     if (!result.changed) {
+      // Nothing new to save, but older refreshed versions beyond
+      // `toolbox.refreshKeep` (lowered since, or saved before it existed)
+      // still go.
+      container.toolboxOps.pruneVersions(tb.id);
       record({
         outcome: "unchanged",
         ...(base.versionId ? { versionId: base.versionId } : {}),

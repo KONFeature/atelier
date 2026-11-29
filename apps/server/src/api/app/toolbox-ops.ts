@@ -277,7 +277,8 @@ export class ToolboxOps {
   /**
    * Enforce the per-toolbox retention policy after a new version row is added
    * (docs/toolbox-versions.md §6) — called after lazy `built` recording,
-   * explicit capture and refresh. Also drops the runtime toolset record for
+   * explicit capture and every refresh. Refreshed versions are capped by the
+   * `toolbox.refreshKeep` config, read live. Also drops the runtime toolset record for
    * any pruned version (Zot retention handles the underlying blobs). Log-only:
    * pruning must never fail the caller's request. `deleteToolset` refuses a
    * ref still mounted by a live/paused sandbox: the swallowing catch is right
@@ -288,6 +289,7 @@ export class ToolboxOps {
       const deleted = this.control.toolboxVersionService.pruneOldVersions(
         toolboxId,
         this.control.toolboxService.getActiveVersionId(toolboxId),
+        this.control.serverConfigService.get("toolbox.refreshKeep"),
       );
       for (const v of deleted) {
         try {

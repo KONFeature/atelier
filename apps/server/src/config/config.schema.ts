@@ -386,7 +386,7 @@ const JobsConfigSchema = Type.Object(
 );
 
 // ---------------------------------------------------------------------------
-// Prebuild + snapshot retention
+// Prebuild, snapshot and toolbox version retention
 // ---------------------------------------------------------------------------
 
 const PrebuildConfigSchema = Type.Object(
@@ -407,6 +407,17 @@ const SnapshotConfigSchema = Type.Object(
     /** Manual snapshots kept per sandbox; taking a new one deletes the
      * oldest beyond this count (never one another sandbox boots from). */
     manualKeep: Type.Number({ default: 5, minimum: 1 }),
+  },
+  { default: {} },
+);
+
+const ToolboxSettingsSchema = Type.Object(
+  {
+    /** Versions saved by a toolbox refresh (its update commands, run by
+     * hand or on its schedule) kept per toolbox; older ones are deleted.
+     * The pinned version is always kept, and captured or recipe-built
+     * versions are not counted. */
+    refreshKeep: Type.Number({ default: 3, minimum: 1 }),
   },
   { default: {} },
 );
@@ -482,6 +493,7 @@ export const AtelierConfigSchema = Type.Object({
   jobs: JobsConfigSchema,
   prebuild: PrebuildConfigSchema,
   snapshot: SnapshotConfigSchema,
+  toolbox: ToolboxSettingsSchema,
   kubernetes: KubernetesConfigSchema,
   sandbox: SandboxDefaultsSchema,
   ports: PortsConfigSchema,
@@ -508,6 +520,7 @@ export const ENV_VAR_MAPPING = {
   ATELIER_PREBUILD_GIT_TRACKING: "prebuild.gitTracking",
   ATELIER_PREBUILD_PRUNE_KEEP: "prebuild.pruneKeep",
   ATELIER_SNAPSHOT_MANUAL_KEEP: "snapshot.manualKeep",
+  ATELIER_TOOLBOX_REFRESH_KEEP: "toolbox.refreshKeep",
 
   ATELIER_GITHUB_CLIENT_ID: "auth.github.clientId",
   ATELIER_GITHUB_CLIENT_SECRET: "auth.github.clientSecret",

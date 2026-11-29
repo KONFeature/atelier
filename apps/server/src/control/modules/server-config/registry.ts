@@ -182,6 +182,16 @@ const CONFIG_SPECS = {
       "boots from is never deleted.",
     validate: positiveInt,
   },
+  "toolbox.refreshKeep": {
+    plane: true,
+    label: "Toolbox refresh retention",
+    description:
+      "How many versions saved by a toolbox refresh (its update commands, " +
+      "run by hand or on its schedule) to keep per toolbox. Older ones are " +
+      "deleted after the next refresh. The pinned version is always kept, " +
+      "and captured or recipe-built versions are not counted.",
+    validate: positiveInt,
+  },
   "kubernetes.registryUrl": {
     plane: false,
     label: "Image registry URL",

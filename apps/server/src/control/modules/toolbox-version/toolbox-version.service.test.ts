@@ -37,6 +37,15 @@ beforeAll(async () => {
   ({ ToolboxVersionService } = await import("./toolbox-version.service.ts"));
 });
 
+function refreshedProvenance() {
+  return {
+    kind: "refreshed" as const,
+    from: "toolsets/tb/x@sha256:base",
+    steps: ["pi update --all"],
+    trigger: "schedule" as const,
+  };
+}
+
 function makeToolbox() {
   const toolboxService = new ToolboxService(new ToolboxRepository());
   return toolboxService.create(`org-${Math.random().toString(36).slice(2)}`, {
@@ -212,7 +221,7 @@ describe("ToolboxVersionService", () => {
       });
     }
 
-    const deleted = service.pruneOldVersions(tb.id, v2.id);
+    const deleted = service.pruneOldVersions(tb.id, v2.id, 3);
     const remaining = service.listByToolbox(tb.id);
     const remainingIds = new Set(remaining.map((v) => v.id));
 
@@ -234,7 +243,7 @@ describe("ToolboxVersionService", () => {
         recipeFingerprint: "fp",
       }),
     );
-    const deleted = service.pruneOldVersions(tb.id, null);
+    const deleted = service.pruneOldVersions(tb.id, null, 3);
     const remaining = service.listByToolbox(tb.id);
     expect(remaining).toHaveLength(10);
     expect(deleted).toHaveLength(3);
@@ -246,6 +255,64 @@ describe("ToolboxVersionService", () => {
     for (const v of versions.slice(3)) {
       expect(deletedIds.has(v.id)).toBe(false);
     }
+  });
+
+  test("pruneOldVersions keeps the newest refreshKeep refreshed versions and the pin", () => {
+    const service = new ToolboxVersionService(new ToolboxVersionRepository());
+    const tb = makeToolbox();
+    service.create(tb.id, {
+      ref: "cap",
+      description: "capture",
+      provenance: { kind: "captured", capturedFrom: "sbx", capturedBy: "u1" },
+      recipeFingerprint: "fp",
+    });
+    const refreshed = Array.from({ length: 5 }, (_, i) =>
+      service.create(tb.id, {
+        ref: `refresh-${i + 1}`,
+        description: `refresh ${i + 1}`,
+        provenance: refreshedProvenance(),
+        recipeFingerprint: "fp",
+      }),
+    );
+    // Rolled back by hand to the oldest refreshed version.
+    const pinned = refreshed[0]?.id ?? "";
+
+    const deleted = service.pruneOldVersions(tb.id, pinned, 2);
+
+    expect(deleted.map((v) => v.ref)).toEqual(["refresh-2", "refresh-3"]);
+    expect(service.listByToolbox(tb.id).map((v) => v.ref)).toEqual([
+      "cap",
+      "refresh-1",
+      "refresh-4",
+      "refresh-5",
+    ]);
+  });
+
+  test("pruneOldVersions counts refreshed versions apart from captured and built ones", () => {
+    const service = new ToolboxVersionService(new ToolboxVersionRepository());
+    const tb = makeToolbox();
+    for (let i = 1; i <= 10; i++) {
+      service.create(tb.id, {
+        ref: `cap-${i}`,
+        description: `capture ${i}`,
+        provenance: { kind: "captured", capturedFrom: "sbx", capturedBy: "u1" },
+        recipeFingerprint: "fp",
+      });
+    }
+    for (let i = 1; i <= 5; i++) {
+      service.create(tb.id, {
+        ref: `refresh-${i}`,
+        description: `refresh ${i}`,
+        provenance: refreshedProvenance(),
+        recipeFingerprint: "fp",
+      });
+    }
+
+    const deleted = service.pruneOldVersions(tb.id, null, 3);
+
+    // Five newer refreshes push no capture out of the newest-10 window.
+    expect(deleted.map((v) => v.ref)).toEqual(["refresh-1", "refresh-2"]);
+    expect(service.listByToolbox(tb.id)).toHaveLength(13);
   });
 
   test("recipeFingerprint is stable and changes when build/paths/source change", () => {

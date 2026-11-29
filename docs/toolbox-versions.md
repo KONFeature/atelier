@@ -176,8 +176,10 @@ Capture-as-pin is fine; capture-as-the-only-story is dangerous.
 - **Concurrent captures**: harmless. Captures are result-keyed; each is a
   distinct version row; last pin wins. No dedup needed.
 - **GC / retention**: never GC the active pin or the latest `built` row. Keep
-  the last N (say 10) versions per toolbox; beyond that, delete the runtime
-  record + registry-untag (Zot retention handles the blobs).
+  the last 10 captured and built versions per toolbox, and the last
+  `toolbox.refreshKeep` (default 3) refreshed versions (§10), counted apart so
+  scheduled refreshes never push a capture out; beyond that, delete the
+  runtime record + registry-untag (Zot retention handles the blobs).
 - **Rollback**: repoint `active_version_id`. Free, instant — the reason to
   prefer the pin model.
 - **Sandbox deleted after capture**: fine. `capturedFrom` is provenance, not a
@@ -287,6 +289,12 @@ loop on the server (`api/toolbox-refresh.ts`).
   `nextRefreshAt` forward before starting it: a failing refresh waits for its
   next slot instead of retrying every minute, and a server that was down
   runs a missed slot once.
+- **Retention**: the newest `toolbox.refreshKeep` refreshed versions (a
+  server config key, default 3, editable on the console Config page) are
+  kept per toolbox, plus the pinned version wherever it is. Older refreshed
+  versions are deleted at the end of every refresh, `unchanged` included,
+  so a lowered setting applies at each toolbox's next refresh. Captured and
+  built versions are not counted (§6).
 - **Outcome**: `lastRefresh` on the toolbox, `{ at, trigger, outcome:
   updated | unchanged | failed, versionId?, pinned?, error?, jobId? }`. It is
   shown in the console and in admin MCP `manage_toolbox` `action=list`

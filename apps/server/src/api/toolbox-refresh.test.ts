@@ -234,6 +234,60 @@ describe("runToolboxRefresh", () => {
     expect(control.toolboxService.get(tb.id).lastRefresh?.pinned).toBe(false);
   });
 
+  test("keeps the newest toolbox.refreshKeep refreshed versions", async () => {
+    const { tb, pinnedId } = pinnedToolbox();
+    let n = 0;
+    const { container } = makeContainer(async () => ({
+      changed: true,
+      ref: `toolsets/tb/${tb.id}@${digest(String(++n))}`,
+    }));
+
+    const saved: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const out = await mod.runToolboxRefresh(container, tb.id, {
+        trigger: "schedule",
+      });
+      if (out.outcome === "updated") saved.push(out.versionId);
+    }
+
+    // The default keeps 3; the hand-made capture is not counted.
+    expect(
+      control.toolboxVersionService.listByToolbox(tb.id).map((v) => v.id),
+    ).toEqual([pinnedId, ...saved.slice(-3)]);
+    expect(control.toolboxService.getActiveVersionId(tb.id)).toBe(
+      saved.at(-1) ?? "",
+    );
+  });
+
+  test("an unchanged refresh prunes too, with the live setting", async () => {
+    const { tb, pinnedId } = pinnedToolbox();
+    const refreshed = ["1", "2", "3"].map((c) =>
+      control.toolboxVersionService.create(tb.id, {
+        ref: `toolsets/tb/${tb.id}@${digest(c)}`,
+        description: "Scheduled refresh: pi update --all",
+        provenance: {
+          kind: "refreshed",
+          from: "base",
+          steps: ["pi update --all"],
+          trigger: "schedule",
+        },
+        recipeFingerprint: "fp",
+      }),
+    );
+    const { container } = makeContainer(async () => ({ changed: false }));
+
+    control.serverConfigService.set("toolbox.refreshKeep", 1);
+    try {
+      await mod.runToolboxRefresh(container, tb.id, { trigger: "schedule" });
+    } finally {
+      control.serverConfigService.set("toolbox.refreshKeep", 3);
+    }
+
+    expect(
+      control.toolboxVersionService.listByToolbox(tb.id).map((v) => v.id),
+    ).toEqual([pinnedId, refreshed[2]?.id ?? ""]);
+  });
+
   test("failure: recorded on the toolbox, the pin untouched", async () => {
     const { tb, pinnedId } = pinnedToolbox();
     const { container } = makeContainer(async () => {
