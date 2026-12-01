@@ -10,6 +10,7 @@
  * `SANDBOX_SECRETS_KEY`); rotating that key regenerates the host key, a
  * one-time client warning.
  */
+import ssh2 from "ssh2";
 import type { SecretService } from "../control/index.ts";
 import { generateOpenSSHEd25519 } from "../shared/lib/ssh-key-openssh.ts";
 
@@ -33,4 +34,28 @@ export async function ensureInServerHostKey(
   await secrets.set(undefined, SSH_HOST_KEY_SECRET, privateKeyOpenSSH);
   // Re-resolve so a concurrent writer's row (if it won the upsert) is honored.
   return secrets.resolve(undefined, SSH_HOST_KEY_SECRET);
+}
+
+/** The `<type> <base64>` public line of an OpenSSH private key, or `null`
+ * when it doesn't parse. */
+export function publicKeyLine(privateKeyOpenSSH: string): string | null {
+  const parsed = ssh2.utils.parseKey(privateKeyOpenSSH);
+  const key = Array.isArray(parsed) ? parsed[0] : parsed;
+  if (!key || key instanceof Error) return null;
+  return `${key.type} ${key.getPublicSSH().toString("base64")}`;
+}
+
+/**
+ * The proxy's public host key line, for clients to pin in `known_hosts`, or
+ * `null` while there is none: the gateway never started (local mode) or the
+ * stored value can't be read. Read-only: it never generates the key.
+ */
+export async function readInServerHostPublicKey(
+  secrets: SecretService,
+): Promise<string | null> {
+  try {
+    return publicKeyLine(await secrets.resolve(undefined, SSH_HOST_KEY_SECRET));
+  } catch {
+    return null;
+  }
 }

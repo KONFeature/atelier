@@ -363,6 +363,7 @@ describe("scoped keys and the lockout", () => {
       ["POST", "/api/api-keys", { name: "mine" }],
       ["DELETE", "/api/api-keys/x", undefined],
       ["GET", "/api/ssh-keys", undefined],
+      ["GET", "/api/ssh-keys/connection", undefined],
       [
         "POST",
         "/api/ssh-keys",

@@ -17,15 +17,31 @@ export function sshKeysListQuery() {
   });
 }
 
+/** The gateway's endpoint and host key, for the setup snippets. Fixed for a
+ * server's lifetime, so fetched once per page load. */
+export function sshConnectionQuery() {
+  return queryOptions({
+    queryKey: queryKeys.sshKeys.connection(),
+    queryFn: async () => {
+      return unwrap(
+        await api.api["ssh-keys"].connection.get(),
+        "Failed to load SSH connection details",
+      );
+    },
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+}
+
 export function useCreateSshKey() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: async (body: { name: string; publicKey: string }) => {
-      unwrap(
-        await api.api["ssh-keys"].post({
-          ...body,
-          type: "uploaded",
-        }),
+    mutationFn: async (body: {
+      name: string;
+      publicKey: string;
+      type: "generated" | "uploaded";
+    }) => {
+      return unwrap(
+        await api.api["ssh-keys"].post(body),
         "Failed to add SSH key",
       );
     },
