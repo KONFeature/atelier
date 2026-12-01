@@ -3,6 +3,11 @@ import { NotFoundError, ValidationError } from "../../../shared/errors.ts";
 import type { SshKey, SshKeyType } from "../../types.ts";
 import type { SshKeyRepository } from "./ssh-key.repository.ts";
 
+/** How long a key generated in the console stays valid. Its private half
+ * was shown in a browser once, so it gets a lifetime; an uploaded key is the
+ * person's own and keeps whatever expiry they chose (none by default). */
+export const GENERATED_SSH_KEY_TTL_DAYS = 90;
+
 interface CreateOptions {
   userId: string;
   username: string;
@@ -45,7 +50,28 @@ export class SshKeyService {
       ...options,
       publicKey,
       fingerprint: this.computeFingerprint(publicKey),
+      expiresAt: this.expiryFor(options.type, options.expiresAt),
     });
+  }
+
+  /** A generated key never outlives `GENERATED_SSH_KEY_TTL_DAYS`, whatever
+   * the caller asked for; a shorter requested expiry is kept. */
+  private expiryFor(
+    type: SshKeyType,
+    requested: string | undefined,
+  ): string | undefined {
+    const requestedMs =
+      requested === undefined ? undefined : Date.parse(requested);
+    if (requestedMs !== undefined && Number.isNaN(requestedMs)) {
+      throw new ValidationError("Invalid SSH key expiry date");
+    }
+    if (type !== "generated") {
+      return requestedMs === undefined
+        ? undefined
+        : new Date(requestedMs).toISOString();
+    }
+    const maxMs = Date.now() + GENERATED_SSH_KEY_TTL_DAYS * 86_400_000;
+    return new Date(Math.min(requestedMs ?? maxMs, maxMs)).toISOString();
   }
 
   delete(id: string, userId: string): void {

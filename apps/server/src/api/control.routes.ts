@@ -16,6 +16,7 @@ import {
   NotFoundError,
 } from "../shared/errors.ts";
 import { isAuthBypassed } from "../shared/lib/config.ts";
+import { sshConnectionInfo } from "../ssh/connection.ts";
 import { createAuthPlugin } from "./auth.plugin.ts";
 import type { ServerContainer } from "./container.ts";
 import { refuseServiceAccount } from "./refuse-service-account.ts";
@@ -75,6 +76,9 @@ export function createControlRoutes(container: ServerContainer) {
     .use(authPlugin)
     .onBeforeHandle(({ user }) => refuseServiceAccount(user, "SSH keys"))
     .get("/", ({ user }) => control.sshKeyService.listByUserId(user.id))
+    // Where and how to connect (endpoint + gateway host key to pin): the
+    // console's setup snippets. `available: false` in local mode.
+    .get("/connection", () => sshConnectionInfo(control.secretService))
     .post(
       "/",
       ({ user, body }) =>

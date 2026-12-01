@@ -6,7 +6,13 @@
 import { describe, expect, test } from "bun:test";
 import ssh2 from "ssh2";
 import type { SecretService } from "../control/index.ts";
-import { ensureInServerHostKey, SSH_HOST_KEY_SECRET } from "./host-key.ts";
+import { generateOpenSSHEd25519 } from "../shared/lib/ssh-key-openssh.ts";
+import {
+  ensureInServerHostKey,
+  publicKeyLine,
+  readInServerHostPublicKey,
+  SSH_HOST_KEY_SECRET,
+} from "./host-key.ts";
 
 /** Minimal in-memory SecretService double (only resolve/set are used). */
 function fakeSecrets(): SecretService & { store: Map<string, string> } {
@@ -35,5 +41,26 @@ describe("ensureInServerHostKey", () => {
     expect(secrets.store.get(SSH_HOST_KEY_SECRET)).toBe(first);
     // It is a valid OpenSSH host key ssh2 can load.
     expect(ssh2.utils.parseKey(first)).not.toBeInstanceOf(Error);
+  });
+});
+
+describe("the host key's public line", () => {
+  test("is the OpenSSH public line of the private key, without comment", () => {
+    const { privateKeyOpenSSH, publicKeyOpenSSH } =
+      generateOpenSSHEd25519("some-comment");
+    expect(publicKeyLine(privateKeyOpenSSH)).toBe(
+      publicKeyOpenSSH.replace(/ some-comment$/, ""),
+    );
+    expect(publicKeyLine("not a key")).toBeNull();
+  });
+
+  test("is read from the store, never generated", async () => {
+    const secrets = fakeSecrets();
+    expect(await readInServerHostPublicKey(secrets)).toBeNull();
+    expect(secrets.store.size).toBe(0);
+    const hostKey = await ensureInServerHostKey(secrets);
+    expect(await readInServerHostPublicKey(secrets)).toBe(
+      publicKeyLine(hostKey),
+    );
   });
 });
