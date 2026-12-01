@@ -54,9 +54,10 @@ async function tempHome(): Promise<string> {
   return home;
 }
 
-async function run(cmd: string[], home: string) {
+async function run(cmd: string[], home: string, binDir?: string) {
+  const path = process.env.PATH ?? "/usr/bin:/bin";
   const proc = Bun.spawn(cmd, {
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home },
+    env: { PATH: binDir ? `${binDir}:${path}` : path, HOME: home },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -150,7 +151,8 @@ describe.each(SHELLS)("the %s snippet", (...shell) => {
     home: string,
     source: KeySource,
     platform: ClientPlatform = "macos",
-  ) => run([...shell, setupScript(platform, CONNECTION, source)], home);
+    binDir?: string,
+  ) => run([...shell, setupScript(platform, CONNECTION, source)], home, binDir);
 
   test("writes the inline key, known_hosts, config and one Include", async () => {
     const home = await tempHome();
@@ -176,28 +178,72 @@ describe.each(SHELLS)("the %s snippet", (...shell) => {
     );
   });
 
-  test("moves the downloaded key out of Downloads", async () => {
+  // Linux asks `xdg-user-dir` (faked here): absent, unconfigured (it then
+  // prints $HOME), or a localized folder.
+  const DOWNLOAD_CASES: {
+    name: string;
+    platform: ClientPlatform;
+    xdgUserDir?: string;
+    folder: string;
+  }[] = [
+    { name: "macOS", platform: "macos", folder: "Downloads" },
+    {
+      name: "Linux without xdg-user-dir",
+      platform: "linux",
+      xdgUserDir: "exit 1",
+      folder: "Downloads",
+    },
+    {
+      name: "Linux, XDG dirs unconfigured",
+      platform: "linux",
+      xdgUserDir: 'echo "$HOME"',
+      folder: "Downloads",
+    },
+    {
+      name: "Linux, localized XDG Downloads",
+      platform: "linux",
+      xdgUserDir: 'echo "$HOME/Téléchargements"',
+      folder: "Téléchargements",
+    },
+  ];
+
+  test.each(DOWNLOAD_CASES)("moves the downloaded key ($name)", async (c) => {
     const home = await tempHome();
-    await mkdir(join(home, "Downloads"));
-    await writeFile(join(home, "Downloads/atelier-x1_ed25519"), PRIVATE_KEY);
+    let binDir: string | undefined;
+    if (c.xdgUserDir) {
+      binDir = join(home, "bin");
+      await mkdir(binDir);
+      await writeFile(
+        join(binDir, "xdg-user-dir"),
+        `#!/bin/sh\n${c.xdgUserDir}\n`,
+        { mode: 0o755 },
+      );
+    }
+    const downloaded = join(home, c.folder, "atelier-x1_ed25519");
+    await mkdir(join(home, c.folder));
+    await writeFile(downloaded, PRIVATE_KEY);
 
     const source: KeySource = {
       kind: "download",
       fileName: "atelier-x1_ed25519",
     };
-    for (const platform of ["macos", "linux"] as const) {
-      await writeFile(join(home, "Downloads/atelier-x1_ed25519"), PRIVATE_KEY);
-      expect((await runScript(home, source, platform)).code).toBe(0);
-      expect(await read(home, ".ssh/atelier/id_ed25519")).toBe(PRIVATE_KEY);
-      expect(await mode(home, ".ssh/atelier/id_ed25519")).toBe(0o600);
-      expect(
-        await lstat(join(home, "Downloads/atelier-x1_ed25519")).catch(
-          () => null,
-        ),
-      ).toBeNull();
-    }
+    const { code, stdout } = await runScript(home, source, c.platform, binDir);
+    expect(code).toBe(0);
+    expect(stdout).toBe("");
+    expect(await read(home, ".ssh/atelier/id_ed25519")).toBe(PRIVATE_KEY);
+    expect(await mode(home, ".ssh/atelier/id_ed25519")).toBe(0o600);
+    expect(await lstat(downloaded).catch(() => null)).toBeNull();
     // No ~/.ssh/config before: it is created with the Include only.
     expect(await read(home, ".ssh/config")).toBe(`${INCLUDE}\n\n`);
+  });
+
+  test("says where the key goes when the download isn't found", async () => {
+    const home = await tempHome();
+    const source: KeySource = { kind: "download", fileName: "missing" };
+    const { stdout } = await runScript(home, source, "linux");
+    expect(stdout).toBe(
+      "Move the downloaded key to ~/.ssh/atelier/id_ed25519\n",
+    );
   });
 
   test("an existing key is left alone, and its path goes in the config", async () => {

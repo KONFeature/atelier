@@ -104,13 +104,14 @@ function shQuote(value: string): string {
 function posixKeyStep(platform: ClientPlatform, source: KeySource): string[] {
   const key = "~/.ssh/atelier/id_ed25519";
   if (source.kind === "download") {
-    const downloads =
-      platform === "linux"
-        ? `"$(xdg-user-dir DOWNLOAD 2>/dev/null || echo ~/Downloads)"`
-        : "~/Downloads";
-    const from = `${downloads}/${source.fileName}`;
+    const move = (from: string) =>
+      `mv ${from} ${key} && chmod 600 ${key} || echo "Move the downloaded key to ${key}"`;
+    if (platform !== "linux") return [move(`~/Downloads/${source.fileName}`)];
+    // The XDG Downloads folder may be localized (~/Téléchargements); where
+    // it isn't configured, xdg-user-dir prints $HOME: then ~/Downloads.
     return [
-      `mv ${from} ${key} && chmod 600 ${key} || echo "Move the downloaded key to ${key}"`,
+      `dl="$(xdg-user-dir DOWNLOAD 2>/dev/null)/${source.fileName}"; [ -f "$dl" ] || dl=~/Downloads/${source.fileName}`,
+      move(`"$dl"`),
     ];
   }
   if (source.kind === "inline") {
