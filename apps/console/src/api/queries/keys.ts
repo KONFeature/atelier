@@ -44,6 +44,8 @@ export const queryKeys = {
   sshKeys: {
     all: ["ssh-keys"] as const,
     list: () => [...queryKeys.sshKeys.all, "list"] as const,
+    // Outside `all`: adding or deleting a key doesn't change it.
+    connection: () => ["ssh-connection"] as const,
   },
   secrets: {
     all: ["secrets"] as const,

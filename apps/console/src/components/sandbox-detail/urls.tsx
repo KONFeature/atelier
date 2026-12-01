@@ -4,17 +4,20 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { StatusDot } from "@/components/ui/status-dot";
 import { useServiceGate } from "@/hooks/use-service-gate";
+import { webUrls } from "@/lib/ssh-setup";
 
 /** A url is "not running" only when it declares gating processes AND the
  * server says they're not all ready — no gating info means always show as a
- * normal link (never hide, and don't guess). */
+ * normal link (never hide, and don't guess). The `ssh` entry is a command,
+ * shown by the Connect card instead. */
 export function UrlsSection({
   sandboxId,
-  urls,
+  urls: allUrls,
 }: {
   sandboxId: string;
   urls: SandboxUrl[];
 }) {
+  const urls = webUrls(allUrls);
   return (
     <Card>
       <CardHeader>

@@ -77,8 +77,8 @@ the `atelier-v2-secrets` Secret, and override the file. The exact
 |-----|---------|---------|
 | `domain.baseDomain` | `ATELIER_BASE_DOMAIN` | `localhost` |
 | `domain.dashboard` | `ATELIER_DASHBOARD_DOMAIN` | `sandbox.{baseDomain}` |
-| `domain.ssh.port` | `ATELIER_SSH_PROXY_PORT` | `2222` (the port advertised in SSH URLs; on k3s it must equal the NodePort) |
-| `domain.ssh.hostname` | `ATELIER_SSH_PROXY_HOSTNAME` | `ssh.{baseDomain}` |
+| `domain.ssh.port` | `ATELIER_SSH_PROXY_PORT` | `2222` (the port advertised in SSH URLs and the console's SSH setup snippets; on k3s it must equal the NodePort) |
+| `domain.ssh.hostname` | `ATELIER_SSH_PROXY_HOSTNAME` | `ssh.{baseDomain}` (also in the setup snippets, with the gateway's host key pinned in `known_hosts`) |
 | `domain.ssh.listenPort` | `ATELIER_SSH_LISTEN_PORT` | `2222` (what the in-server gateway binds) |
 | `domain.ssh.upstreamUser` | `ATELIER_SSH_UPSTREAM_USER` | `dev` |
 | `auth.github.clientId` / `clientSecret` | `ATELIER_GITHUB_CLIENT_ID` / `_SECRET` | empty (required in production) |

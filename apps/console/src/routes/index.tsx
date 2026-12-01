@@ -42,6 +42,7 @@ import {
   SessionsByRepo,
   SessionsByRepoSkeleton,
 } from "@/components/sessions-by-repo";
+import { SshKeyBanner } from "@/components/ssh-key-banner";
 import { TaskInboxSection } from "@/components/task-inbox/task-inbox-section";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -85,6 +86,7 @@ function MissionControlPage() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
+      <SshKeyBanner />
       <TaskInboxSection />
       {isPending ? (
         <div className="space-y-2">

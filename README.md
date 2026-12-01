@@ -31,7 +31,10 @@ over MCP.
   no coding agent: the console's Library suggests starter toolboxes (opencode,
   pi with CLIProxyAPI, code-server).
 - **Access.** A browser terminal, SSH through the server's own gateway, and
-  public HTTPS URLs per port behind forward-auth.
+  public HTTPS URLs per port behind forward-auth. Settings → SSH keys
+  generates a key in the browser (or takes yours) and gives a copy-paste
+  setup for macOS, Linux and Windows; a sandbox's page then opens it in
+  VS Code or Cursor over Remote-SSH.
 
 ## MCP
 

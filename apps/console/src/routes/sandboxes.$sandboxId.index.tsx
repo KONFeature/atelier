@@ -8,6 +8,7 @@ import {
 } from "@/api/queries/sandboxes";
 import { ImmersiveView } from "@/components/immersive-view";
 import { SandboxActivitySection } from "@/components/sandbox-activity";
+import { ConnectSection } from "@/components/sandbox-detail/connect";
 import { ExposePortSection } from "@/components/sandbox-detail/expose-port";
 import { SandboxHeader } from "@/components/sandbox-detail/header";
 import {
@@ -90,6 +91,11 @@ function SandboxDetailPage() {
       {sandbox.bootedFrom ? (
         <BootedFromCard bootedFrom={sandbox.bootedFrom} />
       ) : null}
+      <ConnectSection
+        sandboxId={sandbox.id}
+        urls={sandbox.urls}
+        bootedFrom={sandbox.bootedFrom}
+      />
       <UrlsSection sandboxId={sandbox.id} urls={sandbox.urls} />
       <TerminalSection sandboxId={sandbox.id} status={sandbox.status} />
       <ProcessesSection sandboxId={sandbox.id} processes={sandbox.processes} />

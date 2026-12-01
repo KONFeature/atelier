@@ -9,6 +9,7 @@ import {
   harnessFromAnnotations,
   sandboxNameFromAnnotations,
 } from "@/lib/sandbox-status";
+import { webUrls } from "@/lib/ssh-setup";
 import { cn } from "@/lib/utils";
 
 const TERMINAL_TAB = "__terminal__";
@@ -55,6 +56,7 @@ export function ImmersiveView({
     preferredInitialTab(sandbox, initialTab),
   );
   const name = sandboxNameFromAnnotations(sandbox.annotations);
+  const urls = webUrls(sandbox.urls);
 
   // A Radix Dialog gives the focus trap, Escape and focus return for free.
   return (
@@ -106,7 +108,7 @@ export function ImmersiveView({
                 <TerminalSquare className="size-4" />
                 Terminal
               </button>
-              {sandbox.urls.map((url) => (
+              {urls.map((url) => (
                 <button
                   key={url.name}
                   type="button"
@@ -144,7 +146,7 @@ export function ImmersiveView({
                 className="h-full rounded-none border-0"
               />
             </div>
-            {sandbox.urls.map((url) => (
+            {urls.map((url) => (
               <div
                 key={url.name}
                 className={cn(
