@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Prune old untagged and nightly-* versions of one GHCR container package.
+# Prune superseded untagged and nightly-* versions of one GHCR container
+# package. The version tagged `nightly` (the latest nightly) is kept at any
+# age, like every release tag; every older nightly is deleted, whatever its age.
 #
 # Why children must be protected: every tag points at an OCI image index (or
 # Docker manifest list). Its per-platform image manifests and attestation
@@ -13,7 +15,10 @@
 #   GH_TOKEN       token with packages access (required)
 #   GITHUB_ACTOR   user for the registry token request (required)
 #   DRY_RUN        "true" to only print what would be deleted (default false)
-#   RETENTION_DAYS age after which a version may be deleted (default 7)
+#   GRACE_HOURS    minimum age before a version may be deleted (default 2).
+#                  Not a retention window: it only spares the untagged child
+#                  manifests of a push still in flight (pushed before their
+#                  index is tagged), so it must outlast a release job.
 #
 # Fails closed: if any kept version's manifest cannot be fetched or parsed,
 # nothing is deleted for the package and the script exits non-zero.
@@ -35,7 +40,7 @@ kept_digests() {
   '
 }
 
-# Versions older than $cutoff that are untagged or only tagged `nightly-*`,
+# Versions updated before $cutoff that are untagged or only tagged `nightly-*`,
 # and whose digest is not in the protected set ($protected: JSON array).
 # Prints "id<TAB>digest" lines.
 deletable_versions() {
@@ -106,22 +111,24 @@ protect_children() {
 
 main() {
   : "${PACKAGE:?}" "${GH_TOKEN:?}" "${GITHUB_ACTOR:?}"
-  local dry_run=${DRY_RUN:-false} retention=${RETENTION_DAYS:-7}
-  local cutoff tmp versions_file kept_count protected_count deleted=0 failed=0
-  cutoff=$(date -d "$retention days ago" -u +%Y-%m-%dT%H:%M:%SZ)
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
-  versions_file="$tmp/versions.json"
-  PROTECTED_FILE="$tmp/protected.txt"
+  local dry_run=${DRY_RUN:-false} grace=${GRACE_HOURS:-2}
+  local cutoff versions_file kept_count protected_count deleted=0 failed=0
+  cutoff=$(date -d "$grace hours ago" -u +%Y-%m-%dT%H:%M:%SZ)
+  # Global, not local: the EXIT trap runs after main returns, when a local is
+  # gone and `set -u` would fail the job on the cleanup.
+  TMP_DIR=$(mktemp -d)
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  versions_file="$TMP_DIR/versions.json"
+  PROTECTED_FILE="$TMP_DIR/protected.txt"
   : >"$PROTECTED_FILE"
 
-  echo "Pruning $PACKAGE (dry_run=$dry_run): versions older than $cutoff, untagged or nightly-* only"
+  echo "Pruning $PACKAGE (dry_run=$dry_run): superseded nightlies (untagged or nightly-* only) updated before $cutoff"
 
   # 1. List every version before deleting anything. A listing failure aborts
   #    the job (set -e on the redirected command), never a silent partial list.
   gh api --paginate "/users/$OWNER/packages/container/$PACKAGE/versions?per_page=100" \
-    >"$tmp/pages.json"
-  jq -s 'add // []' "$tmp/pages.json" >"$versions_file"
+    >"$TMP_DIR/pages.json"
+  jq -s 'add // []' "$TMP_DIR/pages.json" >"$versions_file"
 
   # 2. Kept versions.
   local kept
@@ -155,7 +162,7 @@ main() {
     sed 's/^/  /' "$PROTECTED_FILE"
   fi
 
-  # 4. Delete only old, untagged/nightly-only, unprotected versions.
+  # 4. Delete untagged/nightly-only, unprotected versions past the grace.
   local id
   while IFS=$'\t' read -r id digest; do
     [ -n "$id" ] || continue
