@@ -20,6 +20,16 @@ const LOGIN_ERRORS: Record<string, string> = {
  * fails to stick for some reason (per browser tab). */
 const LOCAL_AUTOLOGIN_GUARD = "atelier_local_autologin";
 
+/** Start the GitHub login; away from `/` the person returns to the page they
+ * came for (e.g. `/connect?request=…`) instead of the dashboard. */
+function startLogin() {
+  const returnTo =
+    window.location.pathname === "/"
+      ? ""
+      : `?return_to=${encodeURIComponent(window.location.href)}`;
+  window.location.href = httpUrl(`/auth/github${returnTo}`);
+}
+
 export function LoginPage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // Until we know the server's auth mode, don't flash the GitHub card: a
@@ -62,7 +72,7 @@ export function LoginPage() {
         const alreadyTried = sessionStorage.getItem(LOCAL_AUTOLOGIN_GUARD);
         if (data?.bypassed && !alreadyTried) {
           sessionStorage.setItem(LOCAL_AUTOLOGIN_GUARD, "1");
-          window.location.href = httpUrl("/auth/github");
+          startLogin();
           return;
         }
         setCheckingMode(false);
@@ -96,12 +106,7 @@ export function LoginPage() {
               {errorMessage}
             </p>
           )}
-          <Button
-            className="w-full"
-            onClick={() => {
-              window.location.href = httpUrl("/auth/github");
-            }}
-          >
+          <Button className="w-full" onClick={startLogin}>
             <GithubIcon className="mr-2 size-4" />
             Continue with GitHub
           </Button>

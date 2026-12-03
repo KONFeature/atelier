@@ -5,6 +5,7 @@ import {
   Link,
   Outlet,
   useRouter,
+  useRouterState,
 } from "@tanstack/react-router";
 import { Boxes, Library, Rocket, Settings } from "lucide-react";
 import { Toaster } from "sonner";
@@ -48,6 +49,7 @@ function TaskBadge() {
 function RootLayout() {
   const queryClient = useQueryClient();
   const router = useRouter();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const { data: user, isPending } = useQuery(currentUserQuery());
   // Global job-queue SSE — only connects once authenticated (the feed is
   // behind auth). Called unconditionally to satisfy the rules of hooks.
@@ -65,6 +67,16 @@ function RootLayout() {
     return (
       <>
         <LoginPage />
+        <Toaster richColors position="top-right" />
+      </>
+    );
+  }
+
+  // The consent page is a focused card, not part of the app chrome.
+  if (pathname === "/connect") {
+    return (
+      <>
+        <Outlet />
         <Toaster richColors position="top-right" />
       </>
     );

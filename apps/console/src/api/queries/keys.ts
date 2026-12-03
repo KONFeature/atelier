@@ -35,6 +35,10 @@ export const queryKeys = {
     all: ["api-keys"] as const,
     list: () => [...queryKeys.apiKeys.all, "list"] as const,
   },
+  oauth: {
+    grants: ["oauth", "grants"] as const,
+    request: (id: string) => ["oauth", "request", id] as const,
+  },
   serviceAccounts: {
     all: ["service-accounts"] as const,
     list: () => [...queryKeys.serviceAccounts.all, "list"] as const,
