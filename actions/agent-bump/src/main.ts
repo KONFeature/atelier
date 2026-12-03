@@ -10,8 +10,9 @@
  *    branch's head;
  * 3. a task for its coding agent (pi), which finds what's outdated, reads the
  *    release notes, updates, migrates the configuration and replaces what the
- *    new versions deprecate, runs the checks and commits each update, then
- *    writes its result to a file (prompt.ts);
+ *    new versions deprecate, runs the checks and commits (one commit per
+ *    ecosystem, one per major), then writes its result to a file
+ *    (prompt.ts);
  * 4. the file read back and checked (bump-file.ts), and the commits too: on the
  *    branch, on top of the base, nothing left out of them;
  * 5. from the sandbox, with the service account's GitHub credential: the branch

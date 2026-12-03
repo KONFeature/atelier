@@ -3,8 +3,9 @@
  * way a careful maintainer would. Know which checks pass before touching
  * anything; take only releases old enough to trust; read every release's notes
  * between the two versions; migrate the configuration and replace what the new
- * versions deprecate; commit each update (or group that moves together) once
- * the checks pass, and hold back what can't be made to pass, saying why. Its
+ * versions deprecate; commit once the checks pass, one commit per ecosystem
+ * and one per major (so that a major reverts alone, without a commit per
+ * update), and hold back what can't be made to pass, saying why. Its
  * result goes to a JSON file (bump-file.ts's `BumpFile`), from which the job
  * pushes the branch and opens the pull request: the agent itself never pushes.
  *
@@ -223,14 +224,21 @@ Look for these, and grep the repository for every name they give:
   which rules.
 - Run every check again, and read the install's and the checks' output for deprecation warnings the update brought:
   fix them.
-- Commit each update, or each group that moves together, on its own once the checks pass, so that one can be
-  reverted alone: the subject in the repository's convention, the body with the versions and what the update took.
-- An update you can't make pass: undo it completely (manifest, lockfile, code) and hold it back, with the error.
+- Once an update passes, stage it (\`git add -A\`): the index is your checkpoint. An update you can't make pass:
+  undo it completely (\`git restore .\` and \`git clean -fd\` put back what you staged, then install again so that
+  what's installed matches the lockfile) and hold it back, with the error.
+- Commit by ecosystem, not by update: one commit for an ecosystem's patch and minor updates (all the npm ones, all
+  the container images, all the Helm charts…), and one commit for each major update, so that a major can be
+  reverted alone. What moves together stays in one commit, across ecosystems too (an SDK and its provider plugin,
+  one tool pinned in a manifest and a Dockerfile), and so does every change an update calls for: configuration,
+  code, docs that name the version. The subject in the repository's convention; the body lists each update with
+  its versions.
 - What can't be checked here (an image build, a workflow, a deploy manifest, a toolchain only CI uses): check what
   you can (the tag or the release exists: \`gh api repos/<owner>/<name>/git/ref/tags/<tag>\`, the image's tag in its
   registry), and say in its notes what CI or a person must verify.
-- Go in order: security fixes, then patch and minor updates, then majors. Out of time, stop at a clean commit and
-  hold the rest back, \`not attempted: out of time\`.
+- Go one ecosystem at a time, starting with any that has a security fix: its patch and minor updates, then its
+  commit. Then the majors, one commit each. Out of time: commit what you staged (it passed), undo the rest and hold it back,
+  \`not attempted: out of time\`.
 ${subagentsSection}
 ## Rules
 

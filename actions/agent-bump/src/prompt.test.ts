@@ -42,6 +42,13 @@ describe("the prompt", () => {
     expect(text).toContain("give it the date 3 days ago");
   });
 
+  test("commits by ecosystem, a major alone: not one commit per update", () => {
+    const text = prompt();
+    expect(text).toContain("Commit by ecosystem, not by update");
+    expect(text).toContain("one commit for each major update");
+    expect(text).not.toContain("Commit each update");
+  });
+
   test("names no package manager: the repository's own tools say how", () => {
     const text = prompt();
     expect(text).toContain("the package managers its lockfiles name");

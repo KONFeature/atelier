@@ -148,9 +148,11 @@ link to the sandbox's session in the console (sign in with GitHub).
   `@types`, the same tool in a Dockerfile and a CI script. It reads every
   release's notes between the two versions, then makes the changes they call
   for, and only those: a renamed config key, a new schema version, a
-  deprecated API replaced, the tool's own migration (`biome migrate`). Each
-  update, or each group that moves together, is one commit, made once the
-  checks pass, so that one can be reverted alone. It doesn't push.
+  deprecated API replaced, the tool's own migration (`biome migrate`). It
+  commits once the checks pass, by ecosystem rather than by update: one
+  commit for an ecosystem's patch and minor updates, one for each major, so
+  that a major can be reverted alone. What moves together, and the changes
+  an update calls for, stay in one commit. It doesn't push.
 - **The job then checks** the agent's file (`src/bump-file.ts`) and its
   commits: on the update's branch, on top of the base, nothing left out of
   them, nothing in `.github/workflows/` unless `update-workflows` is on.
