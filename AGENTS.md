@@ -31,6 +31,7 @@ Dockerfile    # multi-target: `server` and `console` images
 | Add an HTTP route | `apps/server/src/api/` (services come from `container.ts`) |
 | Add or change an MCP tool | `apps/server/src/api/mcp/tools/` (pinned by `surface.test.ts`) |
 | Logic shared by HTTP and MCP | `apps/server/src/api/app/` |
+| OAuth server (MCP sign-in, grants, consent) | `apps/server/src/control/modules/oauth/`, `apps/server/src/api/oauth.routes.ts`; `docs/oauth.md` |
 | Sandbox lifecycle, backends, prebuilds | `apps/server/src/runtime/` |
 | Identity, orgs, secrets, toolboxes, config keys | `apps/server/src/control/` |
 | Agent tasks and ACP | `apps/server/src/sessions/` |

@@ -318,7 +318,8 @@ policy is the first line and the token the second.
 │                                                                 │
 │  Static Routes (infra/k8s-managed Ingress):                  │
 │  └── {domain.dashboard}                                         │
-│      ├── /v1/*, /api/*, /sessions/*, /auth/*, /health, /swagger*│
+│      ├── /v1/*, /api/*, /sessions/*, /auth/*, /health, /mcp*,   │
+│      │   /oauth/*, /.well-known/oauth-*, /swagger*              │
 │      │   → server container, same pod, :4000                    │
 │      └── * → console container, same pod, :8080 (nginx)        │
 │                                                                 │
@@ -485,6 +486,7 @@ The server exposes its API on port 4000, split into three surfaces plus MCP:
 | Control (policy) | `/api/users`, `/api/organizations`, `/api/transfers`, `/api/secrets`, `/api/toolboxes`, `/api/api-keys`, `/api/ssh-keys`, `/api/config`, `/api/github` | Identity, orgs, ownership transfers, secrets, toolboxes, server config |
 | Sessions | `/sessions/*` | ACP sessions, terminal, and agent tasks (`/sessions/tasks`) |
 | Auth | `/auth/*` | GitHub OAuth, `/auth/me`, `/auth/forward`, `/auth/wake` |
+| OAuth server | `/oauth/*`, `/.well-known/oauth-*`, `/api/oauth/*` | Atelier as an OAuth 2.1 authorization server for MCP clients and integrations; the console's consent and connected-apps routes ([OAuth](oauth.md)) |
 | MCP | `/mcp`, `/mcp/admin` | Sandbox tools for agents, and admin tools for server admins |
 
 Full API documentation is at `/swagger` when the server is running.
@@ -497,8 +499,11 @@ resolution, job tracking and auto-resume. `api/container.ts` only wires.
 
 ### MCP
 
-Two endpoints, one auth. The bearer token is an `atl_` API key or a session
-JWT. A key with the `mcp` scope opens `/mcp` only. Agents shared by several
+Two endpoints, one auth. The bearer token is an `atl_` API key, an `ato_`
+OAuth access token or a session JWT. A key or grant with the `mcp` scope opens
+`/mcp` only. A 401 carries a `WWW-Authenticate` challenge naming the protected
+resource metadata, which is how OAuth clients find the authorization server
+([OAuth](oauth.md)). Agents shared by several
 people use a service account's key ([service accounts](service-accounts.md)). Each endpoint keeps its own session map; a session id from `/mcp` is
 unknown (404) on `/mcp/admin`.
 

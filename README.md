@@ -38,8 +38,13 @@ over MCP.
 
 ## MCP
 
-Agents connect with `Authorization: Bearer <API key or token>` to two
-endpoints. Tool names and order are pinned by
+Point an MCP client (Claude Code, Cursor, VS Code, Codex...) at
+`https://<host>/mcp`: it discovers Atelier's OAuth server, sends you through the
+GitHub login and a consent page, and holds a token. For example
+`claude mcp add --transport http atelier https://<host>/mcp`. See
+[docs/oauth.md](docs/oauth.md), which also covers building an integration
+against the same flow. Unattended agents connect with
+`Authorization: Bearer <API key>` instead. Tool names and order are pinned by
 `apps/server/src/api/mcp/tools/surface.test.ts`. An agent shared by several
 people should use a [service account](docs/service-accounts.md): its own key,
 sandboxes and GitHub credential instead of a person's.

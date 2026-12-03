@@ -164,10 +164,19 @@ In production the server also writes `DATA_DIR/logs/server.log`, rotated at
 ## MCP access
 
 Agents authenticate to `/mcp` and `/mcp/admin` with `Authorization: Bearer`
-and an `atl_` API key (Settings > API Keys) or a session token. There is no
-shared MCP token. `/mcp/admin` admits server admins only. A key with the `mcp`
-scope works on `/mcp` only. The tools are listed in the
-[README](../README.md#mcp).
+and an `atl_` API key (Settings > API Keys), an `ato_` OAuth access token or a
+session token. There is no shared MCP token. `/mcp/admin` admits server admins
+only. A key or OAuth grant with the `mcp` scope works on `/mcp` only. The tools
+are listed in the [README](../README.md#mcp).
+
+MCP clients that take a URL sign in with OAuth, no key to copy: the 401 of
+`/mcp` points them at Atelier's authorization server, which is on the same
+origin and needs no configuration. The issuer is `domain.dashboard`. Grants are
+listed and revoked in Settings > Connected apps. See [OAuth](oauth.md).
+Behind a proxy other than the bundled nginx, forward `/oauth` and the two
+`/.well-known/oauth-*` documents to the server, and have it append the
+address it saw to `X-Forwarded-For` (the registration and authorize limits
+count the right-most public entry; see [OAuth](oauth.md#security-notes)).
 
 An agent shared by several people should use a
 [service account](service-accounts.md), not a person's key: it then owns its
