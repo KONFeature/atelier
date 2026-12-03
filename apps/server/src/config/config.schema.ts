@@ -226,7 +226,7 @@ const SandboxDefaultsSchema = Type.Object(
      * private/mirrored ref for air-gapped clusters that can't reach GHCR.
      */
     agentImage: Type.String({
-      default: "ghcr.io/konfeature/sandbox-agent:3.1.0",
+      default: "ghcr.io/konfeature/sandbox-agent:3.2.0",
     }),
     /**
      * vCPUs a sandbox gets when its create request omits `resources.vcpus`

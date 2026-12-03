@@ -56,7 +56,7 @@
   },
   "sandbox": {
     "defaultImage": "dev-base",
-    "agentImage": "ghcr.io/konfeature/sandbox-agent:3.1.0",
+    "agentImage": "ghcr.io/konfeature/sandbox-agent:3.2.0",
     "defaultVcpus": 2,
     "defaultMemoryMb": 4096,
     "idle": {
