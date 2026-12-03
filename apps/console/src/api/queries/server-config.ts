@@ -40,8 +40,14 @@ export function useSetConfig() {
         "Failed to update config",
       );
     },
-    onSuccess: () => {
+    onSuccess: (_data, { key }) => {
       queryClient.invalidateQueries({ queryKey: queryKeys.config.all });
+      // The SSH setup snippets and Connect commands carry the alias.
+      if (key === "domain.ssh.alias") {
+        queryClient.invalidateQueries({
+          queryKey: queryKeys.sshKeys.connection(),
+        });
+      }
       toast.success("Config updated");
     },
     onError: (error) => toast.error(error.message),

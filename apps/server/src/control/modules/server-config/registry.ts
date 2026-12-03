@@ -17,6 +17,7 @@ import { schemaDefaults } from "../../../config/config.loader.ts";
 import {
   type ConfigValueAt,
   ENV_VAR_MAPPING,
+  SSH_ALIAS_PATTERN,
 } from "../../../config/config.schema.ts";
 import { ValidationError } from "../../../shared/errors.ts";
 
@@ -133,6 +134,21 @@ function registryHost(value: unknown): string {
   return s.replace(/\/+$/, "");
 }
 
+const sshAliasPattern = new RegExp(SSH_ALIAS_PATTERN);
+
+/** An SSH `Host` alias: also a folder under `~/.ssh/` and a word in the
+ * console's shell snippets, so letters, digits, `.`, `_` and `-` only. */
+function sshAlias(value: unknown): string {
+  const s = requiredString(value);
+  if (!sshAliasPattern.test(s)) {
+    throw new ValidationError(
+      `invalid SSH alias "${s}": use letters, digits, ".", "_" and "-" ` +
+        "(starting with a letter or digit, at most 63 characters)",
+    );
+  }
+  return s;
+}
+
 /** Build a validator constrained to a fixed set of string literals. */
 function oneOf<T extends string>(options: readonly T[]): (v: unknown) => T {
   return (value: unknown): T => {
@@ -191,6 +207,18 @@ const CONFIG_SPECS = {
       "deleted after the next refresh. The pinned version is always kept, " +
       "and captured or recipe-built versions are not counted.",
     validate: positiveInt,
+  },
+  "domain.ssh.alias": {
+    plane: true,
+    label: "SSH host alias",
+    description:
+      "The name people type to reach a sandbox: `ssh <sandbox-id>@<alias>`. " +
+      "The SSH setup on Settings > SSH keys writes it as a `Host` in its own " +
+      "folder, `~/.ssh/<alias>/`, and the Connect card, VS Code and Cursor " +
+      "links use it. Give each server its own (atelier-work, " +
+      "atelier-home) when people use several. After a change, people run " +
+      "the setup again; the old alias keeps working until they remove it.",
+    validate: sshAlias,
   },
   "kubernetes.registryUrl": {
     plane: false,

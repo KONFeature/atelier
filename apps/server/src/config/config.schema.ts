@@ -14,6 +14,10 @@ import { type Static, Type } from "@sinclair/typebox";
 // Domain
 // ---------------------------------------------------------------------------
 
+/** What an SSH host alias may be: a word OpenSSH matches as a `Host`, safe
+ * unquoted in a shell line and as a folder name under `~/.ssh/`. */
+export const SSH_ALIAS_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$";
+
 const SshConfigSchema = Type.Object(
   {
     /** SSH proxy listen port */
@@ -26,6 +30,11 @@ const SshConfigSchema = Type.Object(
     listenPort: Type.Number({ default: 2222 }),
     /** The upstream user the SSH gateway logs into the pod as. */
     upstreamUser: Type.String({ default: "dev" }),
+    /** The `Host` alias the console's SSH setup writes, in its own folder
+     * `~/.ssh/<alias>/`, and that its Connect commands use
+     * (`ssh <sandbox-id>@<alias>`). Give each server its own when one person
+     * uses several. */
+    alias: Type.String({ default: "atelier", pattern: SSH_ALIAS_PATTERN }),
   },
   { default: {} },
 );
@@ -515,6 +524,7 @@ export const ENV_VAR_MAPPING = {
   ATELIER_SSH_PROXY_HOSTNAME: "domain.ssh.hostname",
   ATELIER_SSH_LISTEN_PORT: "domain.ssh.listenPort",
   ATELIER_SSH_UPSTREAM_USER: "domain.ssh.upstreamUser",
+  ATELIER_SSH_ALIAS: "domain.ssh.alias",
   ATELIER_RUNTIME_BACKEND: "runtime.backend",
   ATELIER_JOBS_CONCURRENCY: "jobs.concurrency",
   ATELIER_PREBUILD_GIT_TRACKING: "prebuild.gitTracking",

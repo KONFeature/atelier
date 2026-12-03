@@ -129,6 +129,7 @@ re-applies it.
 | `snapshot.manualKeep` | `ATELIER_SNAPSHOT_MANUAL_KEEP` | `5` (manual snapshots kept per sandbox, never one something boots from) |
 | `toolbox.refreshKeep` | `ATELIER_TOOLBOX_REFRESH_KEEP` | `3` (versions saved by a toolbox refresh kept per toolbox; the pinned one is always kept) |
 | `sandbox.idle.*` | `ATELIER_IDLE_*` | see [Pause idle sandboxes](#pause-idle-sandboxes) |
+| `domain.ssh.alias` | `ATELIER_SSH_ALIAS` | `atelier` (the SSH `Host` alias, see [Name the SSH alias](#name-the-ssh-alias)) |
 
 Env booleans accept `true`, `false`, `1` and `0`.
 
@@ -222,6 +223,25 @@ before switching to `enforce`. Network and file signals need an agent that
 serves `GET /activity`; a sandbox with an older agent is never paused while
 those signals count. A paused sandbox wakes on access, see
 [idle-autopause.md](idle-autopause.md#8-auto-resume).
+
+### Name the SSH alias
+
+Settings > SSH keys gives each person a setup script. It writes a `Host`
+alias in its own folder, `~/.ssh/<alias>/` (key, `known_hosts`, `config`),
+and adds one `Include ~/.ssh/<alias>/config` line at the top of
+`~/.ssh/config`. People then connect with `ssh <sandbox-id>@<alias>`, and a
+sandbox's Connect card, VS Code and Cursor links use the same alias.
+
+The alias is `domain.ssh.alias`, `atelier` by default, editable on
+Settings > Config. Someone who uses two Atelier servers needs a different
+alias on each (`atelier-work`, `atelier-home`): with the same alias, the
+second setup would overwrite the first. Letters, digits, `.`, `_` and `-`
+only, starting with a letter or digit, at most 63 characters.
+
+After a change, people run the setup again (Settings > SSH keys > Setup on
+their key). It writes the new folder and `Include` and leaves the old ones
+in place, so the old alias keeps working until they delete
+`~/.ssh/<old-alias>/` and its `Include` line.
 
 ### Enable prebuilds with TopoLVM
 

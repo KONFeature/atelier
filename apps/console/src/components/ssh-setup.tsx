@@ -8,6 +8,7 @@ import {
   type KeySource,
   type SshConnection,
   setupScript,
+  sshAlias,
 } from "@/lib/ssh-setup";
 
 /** The visitor's OS, changeable (setting up another machine). */
@@ -60,14 +61,15 @@ export function SetupSnippet({
 }
 
 /** What to do once set up, in one line. */
-export function AfterSetupHint() {
+export function AfterSetupHint({ connection }: { connection: SshConnection }) {
+  const alias = sshAlias(connection);
   return (
     <p className="text-xs text-muted-foreground">
       Then connect with{" "}
-      <code className="font-mono">ssh &lt;sandbox-id&gt;@atelier</code>, or open
+      <code className="font-mono">ssh &lt;sandbox-id&gt;@{alias}</code>, or open
       a sandbox in VS Code or Cursor from its page. Running the script again is
       safe: it rewrites Atelier's files in{" "}
-      <code className="font-mono">~/.ssh/atelier/</code> only.
+      <code className="font-mono">~/.ssh/{alias}/</code> only.
     </p>
   );
 }

@@ -3,12 +3,17 @@
  * shows (macOS, Linux, Windows), and the commands and editor links of a
  * sandbox's Connect card.
  *
- * Everything Atelier writes lives in its own folder, `~/.ssh/atelier/`
- * (key, `known_hosts`, `config`), and `~/.ssh/config` only gets one
- * `Include` line, at the top (an `Include` placed after a `Host` block would
- * only apply to that block). Running a snippet again rewrites Atelier's
- * files, so a changed host, port or host key is picked up, and never adds a
- * second `Include`.
+ * The server names the `Host` alias (`domain.ssh.alias`, default
+ * `atelier`): `ssh <sandbox-id>@<alias>`. Everything the setup writes lives
+ * in that alias's own folder, `~/.ssh/<alias>/` (key, `known_hosts`,
+ * `config`), so two servers with their own aliases set up side by side, and
+ * `~/.ssh/config` only gets one `Include` line per alias, at the top (an
+ * `Include` placed after a `Host` block would only apply to that block).
+ * Running a snippet again rewrites that folder's files, so a changed host,
+ * port or host key is picked up, and never adds a second `Include`.
+ *
+ * The alias goes unquoted into shell lines (`~` must stay outside quotes to
+ * expand): the server only accepts letters, digits, `.`, `_` and `-`.
  *
  * The macOS and Linux snippets avoid `#` comments: zsh, macOS's default
  * shell, doesn't treat them as comments at an interactive prompt.
@@ -26,24 +31,40 @@ export const CLIENT_PLATFORMS: readonly {
   { value: "windows", label: "Windows" },
 ];
 
-/** The `Host` alias the setup adds: `ssh <sandbox-id>@atelier`. */
-const SSH_HOST_ALIAS = "atelier";
-
-/** Where the setup puts the private key, as written in the SSH config (`~`
- * is expanded by OpenSSH on every platform, Windows included). */
-export const DEFAULT_KEY_PATH = "~/.ssh/atelier/id_ed25519";
-
-const ATELIER_CONFIG = "~/.ssh/atelier/config";
-const INCLUDE_LINE = `Include ${ATELIER_CONFIG}`;
+/** The alias of a server that doesn't name one (an older server). */
+export const DEFAULT_SSH_ALIAS = "atelier";
 
 /** What the server answers on `GET /api/ssh-keys/connection`. */
 export interface SshConnection {
   host: string;
   port: number;
   hostKeys: string[];
+  /** The `Host` alias: `ssh <sandbox-id>@<alias>`. Absent from servers
+   * older than the setting. */
+  alias?: string;
 }
 
-/** How the private key gets to `~/.ssh/atelier/id_ed25519`, if at all. */
+/** The alias the setup writes and the Connect commands use. */
+export function sshAlias(connection?: Pick<SshConnection, "alias">): string {
+  return connection?.alias || DEFAULT_SSH_ALIAS;
+}
+
+/** The setup's folder for an alias, as written in the SSH config and the
+ * scripts (`~` is expanded by OpenSSH on every platform, Windows included). */
+function sshDir(alias: string): string {
+  return `~/.ssh/${alias}`;
+}
+
+/** Where the setup puts the private key. */
+export function defaultKeyPath(alias: string): string {
+  return `${sshDir(alias)}/id_ed25519`;
+}
+
+function includeLine(alias: string): string {
+  return `Include ${sshDir(alias)}/config`;
+}
+
+/** How the private key gets to `~/.ssh/<alias>/id_ed25519`, if at all. */
 export type KeySource =
   /** Generated in the browser and downloaded: move it from Downloads. */
   | { kind: "download"; fileName: string }
@@ -74,26 +95,27 @@ function configValue(value: string): string {
   return /\s/.test(value) ? `"${value}"` : value;
 }
 
-/** The `Host atelier` block written to `~/.ssh/atelier/config`. */
+/** The `Host <alias>` block written to `~/.ssh/<alias>/config`. */
 export function sshConfigBlock(
   connection: SshConnection,
-  keyPath = DEFAULT_KEY_PATH,
+  keyPath = defaultKeyPath(sshAlias(connection)),
 ): string {
+  const alias = sshAlias(connection);
   return [
-    `Host ${SSH_HOST_ALIAS}`,
+    `Host ${alias}`,
     `  HostName ${connection.host}`,
     `  Port ${connection.port}`,
     `  IdentityFile ${configValue(keyPath)}`,
     "  IdentitiesOnly yes",
-    "  UserKnownHostsFile ~/.ssh/atelier/known_hosts",
+    `  UserKnownHostsFile ${sshDir(alias)}/known_hosts`,
     "  StrictHostKeyChecking yes",
   ].join("\n");
 }
 
-function keyPathOf(source: KeySource): string {
+function keyPathOf(source: KeySource, alias: string): string {
   return source.kind === "existing"
-    ? source.path?.trim() || DEFAULT_KEY_PATH
-    : DEFAULT_KEY_PATH;
+    ? source.path?.trim() || defaultKeyPath(alias)
+    : defaultKeyPath(alias);
 }
 
 /** A single-quoted POSIX shell word. */
@@ -101,8 +123,12 @@ function shQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-function posixKeyStep(platform: ClientPlatform, source: KeySource): string[] {
-  const key = "~/.ssh/atelier/id_ed25519";
+function posixKeyStep(
+  platform: ClientPlatform,
+  source: KeySource,
+  alias: string,
+): string[] {
+  const key = defaultKeyPath(alias);
   if (source.kind === "download") {
     const move = (from: string) =>
       `mv ${from} ${key} && chmod 600 ${key} || echo "Move the downloaded key to ${key}"`;
@@ -130,18 +156,21 @@ function posixScript(
   connection: SshConnection,
   source: KeySource,
 ): string {
+  const alias = sshAlias(connection);
+  const dir = sshDir(alias);
+  const include = includeLine(alias);
   const knownHosts = knownHostsLines(connection).map(shQuote).join(" ");
   return [
-    "mkdir -p ~/.ssh/atelier && chmod 700 ~/.ssh ~/.ssh/atelier",
-    ...posixKeyStep(platform, source),
-    `printf '%s\\n' ${knownHosts} > ~/.ssh/atelier/known_hosts`,
-    `cat > ${ATELIER_CONFIG} <<'EOF'`,
-    sshConfigBlock(connection, keyPathOf(source)),
+    `mkdir -p ${dir} && chmod 700 ~/.ssh ${dir}`,
+    ...posixKeyStep(platform, source, alias),
+    `printf '%s\\n' ${knownHosts} > ${dir}/known_hosts`,
+    `cat > ${dir}/config <<'EOF'`,
+    sshConfigBlock(connection, keyPathOf(source, alias)),
     "EOF",
     "touch ~/.ssh/config && chmod 600 ~/.ssh/config",
-    `if ! grep -qxF '${INCLUDE_LINE}' ~/.ssh/config; then`,
-    "  cp ~/.ssh/config ~/.ssh/atelier/config.backup",
-    `  { printf '%s\\n\\n' '${INCLUDE_LINE}'; cat ~/.ssh/atelier/config.backup; } > ~/.ssh/config`,
+    `if ! grep -qxF '${include}' ~/.ssh/config; then`,
+    `  cp ~/.ssh/config ${dir}/config.backup`,
+    `  { printf '%s\\n\\n' '${include}'; cat ${dir}/config.backup; } > ~/.ssh/config`,
     "fi",
   ].join("\n");
 }
@@ -181,8 +210,9 @@ function windowsLockKey(): string[] {
 }
 
 function windowsScript(connection: SshConnection, source: KeySource): string {
+  const alias = sshAlias(connection);
   return [
-    `$dir = Join-Path $HOME '.ssh\\atelier'`,
+    `$dir = Join-Path $HOME ${psQuote(`.ssh\\${alias}`)}`,
     "New-Item -ItemType Directory -Force -Path $dir | Out-Null",
     "$key = Join-Path $dir 'id_ed25519'",
     ...windowsKeyStep(source),
@@ -192,10 +222,10 @@ function windowsScript(connection: SshConnection, source: KeySource): string {
     ),
     ...psWrite(
       "(Join-Path $dir 'config')",
-      sshConfigBlock(connection, keyPathOf(source)),
+      sshConfigBlock(connection, keyPathOf(source, alias)),
     ),
     "$cfg = Join-Path $HOME '.ssh\\config'",
-    `$inc = ${psQuote(INCLUDE_LINE)}`,
+    `$inc = ${psQuote(includeLine(alias))}`,
     "$cur = if (Test-Path $cfg) { [IO.File]::ReadAllText($cfg) } else { '' }",
     "if (($cur -split '\\r?\\n') -notcontains $inc) {",
     '  [IO.File]::WriteAllText($cfg, "$inc`n`n$cur")',
@@ -217,20 +247,24 @@ export function setupScript(
 /** Create a key on this machine and print or copy its public half, to
  * paste in the console (the "use my own key" path). ssh-keygen asks for an
  * optional passphrase. */
-export function ownKeyCommands(platform: ClientPlatform): string {
+export function ownKeyCommands(
+  platform: ClientPlatform,
+  alias: string,
+): string {
   if (platform === "windows") {
+    const dir = `.ssh\\${alias}`;
     return [
-      "New-Item -ItemType Directory -Force -Path (Join-Path $HOME '.ssh\\atelier') | Out-Null",
-      `ssh-keygen -t ed25519 -C atelier -f (Join-Path $HOME '.ssh\\atelier\\id_ed25519')`,
-      "Get-Content (Join-Path $HOME '.ssh\\atelier\\id_ed25519.pub') | Set-Clipboard",
+      `New-Item -ItemType Directory -Force -Path (Join-Path $HOME ${psQuote(dir)}) | Out-Null`,
+      `ssh-keygen -t ed25519 -C ${alias} -f (Join-Path $HOME ${psQuote(`${dir}\\id_ed25519`)})`,
+      `Get-Content (Join-Path $HOME ${psQuote(`${dir}\\id_ed25519.pub`)}) | Set-Clipboard`,
     ].join("\n");
   }
+  const dir = sshDir(alias);
+  const key = defaultKeyPath(alias);
   return [
-    "mkdir -p ~/.ssh/atelier && chmod 700 ~/.ssh ~/.ssh/atelier",
-    "ssh-keygen -t ed25519 -C atelier -f ~/.ssh/atelier/id_ed25519",
-    platform === "macos"
-      ? "pbcopy < ~/.ssh/atelier/id_ed25519.pub"
-      : "cat ~/.ssh/atelier/id_ed25519.pub",
+    `mkdir -p ${dir} && chmod 700 ~/.ssh ${dir}`,
+    `ssh-keygen -t ed25519 -C ${alias} -f ${key}`,
+    platform === "macos" ? `pbcopy < ${key}.pub` : `cat ${key}.pub`,
   ].join("\n");
 }
 
@@ -252,9 +286,12 @@ export function keyComment(name: string): string {
 
 // ── a sandbox's Connect card ───────────────────────────────────────────────
 
-/** Through the `atelier` alias the setup adds. */
-export function sshCommand(sandboxId: string): string {
-  return `ssh ${sandboxId}@${SSH_HOST_ALIAS}`;
+/** Through the alias the setup adds. */
+export function sshCommand(
+  connection: SshConnection,
+  sandboxId: string,
+): string {
+  return `ssh ${sandboxId}@${sshAlias(connection)}`;
 }
 
 /** Without the setup: the gateway's address in full. */
@@ -271,15 +308,20 @@ export type RemoteEditor = "vscode" | "cursor";
 /** Opens the desktop editor on `folder` over Remote-SSH (via the alias). */
 export function editorRemoteUri(
   editor: RemoteEditor,
+  connection: SshConnection,
   sandboxId: string,
   folder: string,
 ): string {
-  return `${editor}://vscode-remote/ssh-remote+${sandboxId}@${SSH_HOST_ALIAS}${folder}`;
+  return `${editor}://vscode-remote/ssh-remote+${sandboxId}@${sshAlias(connection)}${folder}`;
 }
 
 /** `code --remote …`, the CLI equivalent of `editorRemoteUri`. */
-export function editorRemoteCommand(sandboxId: string, folder: string) {
-  return `code --remote ssh-remote+${sandboxId}@${SSH_HOST_ALIAS} ${folder}`;
+export function editorRemoteCommand(
+  connection: SshConnection,
+  sandboxId: string,
+  folder: string,
+) {
+  return `code --remote ssh-remote+${sandboxId}@${sshAlias(connection)} ${folder}`;
 }
 
 const SANDBOX_HOME = "/home/dev";
