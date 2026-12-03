@@ -8,7 +8,7 @@
  *
  * Per-user identity: the bearer token is resolved through
  * `control.authService.resolveToken` — the same `atl_`
- * API-key / JWT path every other route uses — instead of a single static
+ * API-key / `ato_` OAuth token / JWT path every other route uses — instead of a single static
  * shared token. Each MCP session is bound to the user who initialized it;
  * every tool call closes over that resolved identity, so org-scoped
  * data (secrets, toolboxes) is reachable from MCP exactly as it is from the
@@ -23,6 +23,10 @@
  * keeps its own long-lived transport instance. Because sessions live in
  * memory, an unknown session id (a deploy, an idle eviction) answers 404:
  * the Streamable HTTP spec's cue for the client to initialize a new one.
+ *
+ * A 401 carries a `WWW-Authenticate` challenge pointing at the endpoint's
+ * protected resource metadata (RFC 9728): how an MCP client finds Atelier's
+ * OAuth authorization server from the URL alone (`api/oauth.routes.ts`).
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -33,6 +37,8 @@ import { ForbiddenError } from "../../shared/errors.ts";
 import { isAuthBypassed } from "../../shared/lib/config.ts";
 import { createChildLogger } from "../../shared/lib/logger.ts";
 import type { ServerContainer } from "../container.ts";
+import { publicBaseUrl } from "../oauth/base-url.ts";
+import { bearerChallenge } from "../oauth/challenge.ts";
 import { registerAdminTools } from "./tools/admin.ts";
 import { registerSandboxTools } from "./tools/sandbox.ts";
 import { registerSystemTools } from "./tools/system.ts";
@@ -82,7 +88,8 @@ function createMcpServer(
 function bearerFrom(request: Request): string | undefined {
   const authHeader = request.headers.get("authorization");
   if (!authHeader) return undefined;
-  return authHeader.startsWith("Bearer ") ? authHeader.slice(7) : authHeader;
+  // The scheme name is case-insensitive (RFC 7235 2.1).
+  return authHeader.replace(/^bearer\s+/i, "");
 }
 
 async function resolveMcpUser(
@@ -106,6 +113,8 @@ interface McpEndpoint {
   path: string;
   /** What `resolveToken` checks an `mcp`-scoped key against. */
   surface: AuthSurface;
+  /** The scope a client should ask for to use this endpoint. */
+  scope: "mcp" | "full";
   register: RegisterTools;
   /** Whether `user` may connect (403 otherwise). */
   allow: (container: ServerContainer, user: AuthUser) => boolean;
@@ -115,12 +124,14 @@ const ENDPOINTS: McpEndpoint[] = [
   {
     path: "/mcp",
     surface: "mcp",
+    scope: "mcp",
     register: registerSandboxMcp,
     allow: () => true,
   },
   {
     path: "/mcp/admin",
     surface: "mcp-admin",
+    scope: "full",
     register: registerAdminTools,
     allow: (container, user) =>
       container.control.defaultOrg.isServerAdmin(user.id),
@@ -151,17 +162,31 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
     async ({ request, set }) => {
       evictIdleSessions();
 
+      // Every 401 names the metadata document an OAuth client discovers the
+      // authorization server from; `error` only when a token was rejected.
+      const challenge = (error?: "invalid_token" | "insufficient_scope") =>
+        bearerChallenge(publicBaseUrl(request), {
+          resourcePath: endpoint.path,
+          scope: endpoint.scope,
+          error,
+        });
+
       let user: AuthUser;
       try {
         user = await resolveMcpUser(container, request, endpoint.surface);
       } catch (err) {
-        // A valid key that may not be used here (an `mcp`-scoped key on the
-        // admin MCP) is a 403, not a 401: re-authenticating won't help.
+        // A valid key or grant that may not be used here (an `mcp`-scoped one
+        // on the admin MCP) is a 403, not a 401: it is the cue to ask for
+        // more scope (`full`), not to sign in again.
         if (err instanceof ForbiddenError) {
           set.status = 403;
+          set.headers["www-authenticate"] = challenge("insufficient_scope");
           return { error: "FORBIDDEN", message: err.message };
         }
         set.status = 401;
+        set.headers["www-authenticate"] = challenge(
+          bearerFrom(request) ? "invalid_token" : undefined,
+        );
         return { error: "UNAUTHORIZED", message: "Invalid or missing token" };
       }
 
@@ -192,6 +217,7 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
           // session by guessing a session id.
           if (session.userId !== user.id) {
             set.status = 401;
+            set.headers["www-authenticate"] = challenge();
             return {
               error: "UNAUTHORIZED",
               message: "Session belongs to a different user",

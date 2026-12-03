@@ -6,7 +6,7 @@
 import { cors } from "@elysiajs/cors";
 import { openapi } from "@elysiajs/openapi";
 import { Elysia } from "elysia";
-import { SandboxError } from "../shared/errors.ts";
+import { SandboxError, UnauthorizedError } from "../shared/errors.ts";
 import { dashboardUrl, isProduction } from "../shared/lib/config.ts";
 import { logger } from "../shared/lib/logger.ts";
 import { createAuthRoutes } from "./auth.routes.ts";
@@ -14,13 +14,36 @@ import type { ServerContainer } from "./container.ts";
 import { createControlRoutes } from "./control.routes.ts";
 import { healthRoutes } from "./health.routes.ts";
 import { createMcpRoutes } from "./mcp/index.ts";
+import { publicBaseUrl } from "./oauth/base-url.ts";
+import { bearerChallenge } from "./oauth/challenge.ts";
+import { createOAuthRoutes } from "./oauth.routes.ts";
+import { createOAuthConsoleRoutes } from "./oauth-console.routes.ts";
 import { createServiceAccountRoutes } from "./service-accounts.routes.ts";
 import { createSessionsRoutes } from "./sessions.routes.ts";
 import { createV1Routes } from "./v1.routes.ts";
 
+/** What MCP clients and integrations call from any origin (a browser-based
+ * client such as MCP Inspector): discovery and the token, registration and
+ * revocation endpoints. None reads a cookie, so credentials are harmless
+ * there. `/oauth/authorize` is a navigation, `/api/oauth/*` the console's. */
+function isPublicOAuthPath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/.well-known/oauth-") ||
+    pathname === "/oauth/token" ||
+    pathname === "/oauth/register" ||
+    pathname === "/oauth/revoke"
+  );
+}
+
+/** Any origin on the public OAuth paths, the dashboard alone elsewhere. */
+function isAllowedOrigin(request: Request): boolean {
+  if (isPublicOAuthPath(new URL(request.url).pathname)) return true;
+  return request.headers.get("origin") === dashboardUrl;
+}
+
 export function createApp(container: ServerContainer) {
   return new Elysia()
-    .use(cors({ origin: dashboardUrl, credentials: true }))
+    .use(cors({ origin: isAllowedOrigin, credentials: true }))
     .use(
       // Keep the historical `/swagger` path: the console nginx proxies it and
       // operators have it bookmarked. The spec itself is at `/swagger/json`.
@@ -52,9 +75,19 @@ export function createApp(container: ServerContainer) {
         },
       }),
     )
-    .onError(({ code, error, set }) => {
+    .onError(({ code, error, set, request }) => {
       if (error instanceof SandboxError) {
         set.status = error.statusCode;
+        // Tells an OAuth client where to sign in; the body is unchanged.
+        if (error instanceof UnauthorizedError) {
+          // A credential that was sent and refused is `invalid_token`.
+          set.headers["www-authenticate"] = bearerChallenge(
+            publicBaseUrl(request),
+            request.headers.has("authorization")
+              ? { error: "invalid_token" }
+              : undefined,
+          );
+        }
         return { error: error.code, message: error.message };
       }
       switch (code) {
@@ -89,6 +122,8 @@ export function createApp(container: ServerContainer) {
     .use(createServiceAccountRoutes(container))
     .use(createSessionsRoutes(container))
     .use(createMcpRoutes(container))
+    .use(createOAuthRoutes(container))
+    .use(createOAuthConsoleRoutes(container))
     .get("/", () => ({
       name: "Atelier Server",
       version: "0.1.0",

@@ -15,6 +15,7 @@ const users: Record<string, Partial<User>> = {
 
 const auth = new AuthService({
   apiKeyService: {} as never,
+  oauthService: { validateAccessToken: () => null },
   userService: { getById: (id) => users[id] as User | undefined },
 });
 
