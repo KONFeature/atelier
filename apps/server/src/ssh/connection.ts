@@ -1,8 +1,9 @@
 /**
  * What a person's SSH client needs to reach sandboxes through the gateway:
- * the advertised endpoint, and the gateway's host key so the client pins it
- * instead of trusting it on first use. The console builds its setup snippets
- * (`~/.ssh/config` include, `known_hosts`) from it.
+ * the advertised endpoint, the gateway's host key so the client pins it
+ * instead of trusting it on first use, and the `Host` alias to configure.
+ * The console builds its setup snippets (`~/.ssh/config` include,
+ * `known_hosts`) and its Connect commands from it.
  */
 import type { SecretService } from "../control/index.ts";
 import { config, isProduction } from "../shared/lib/config.ts";
@@ -18,10 +19,14 @@ export interface SshConnectionInfo {
   port: number;
   /** The gateway's public host key lines (`ssh-ed25519 AAAA…`). */
   hostKeys: string[];
+  /** The `Host` alias (`domain.ssh.alias`): `ssh <sandbox-id>@<alias>`, set
+   * up in `~/.ssh/<alias>/`. */
+  alias: string;
 }
 
 export async function sshConnectionInfo(
   secrets: SecretService,
+  alias: string,
   production = isProduction(),
 ): Promise<SshConnectionInfo> {
   const { hostname: host, port } = config.domain.ssh;
@@ -31,5 +36,6 @@ export async function sshConnectionInfo(
     host,
     port,
     hostKeys: hostKey ? [hostKey] : [],
+    alias,
   };
 }

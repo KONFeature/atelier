@@ -55,11 +55,12 @@ import { canGenerateSshKeys, generateSshKeyPair } from "@/lib/ssh-keygen";
 import { keyExpiry } from "@/lib/ssh-keys";
 import {
   type ClientPlatform,
-  DEFAULT_KEY_PATH,
+  defaultKeyPath,
   keyComment,
   ownKeyCommands,
   privateKeyFileName,
   type SshConnection,
+  sshAlias,
 } from "@/lib/ssh-setup";
 
 export const Route = createFileRoute("/settings/ssh-keys")({
@@ -485,7 +486,7 @@ function AddSshKeyDialog({
                     </p>
                     <CopyableCode
                       label="key creation commands"
-                      value={ownKeyCommands(platform)}
+                      value={ownKeyCommands(platform, sshAlias(connection))}
                     />
                   </Step>
                   <Step n={2} title="Paste its public key">
@@ -615,7 +616,10 @@ function GeneratedKeySetup({
             </Button>
             <p className="text-xs text-muted-foreground">
               Saved to your Downloads folder; the script below moves it to{" "}
-              <code className="font-mono">{DEFAULT_KEY_PATH}</code>.
+              <code className="font-mono">
+                {defaultKeyPath(sshAlias(connection))}
+              </code>
+              .
             </p>
           </Step>
           {connection ? (
@@ -637,7 +641,7 @@ function GeneratedKeySetup({
           ) : null}
         </>
       )}
-      {connection ? <AfterSetupHint /> : null}
+      {connection ? <AfterSetupHint connection={connection} /> : null}
       <DialogFooter>
         <Button onClick={onDone}>Done</Button>
       </DialogFooter>
@@ -690,7 +694,7 @@ function ExistingKeySetup({
   platform: ClientPlatform;
   onPlatformChange: (platform: ClientPlatform) => void;
 }) {
-  const [path, setPath] = useState(DEFAULT_KEY_PATH);
+  const [path, setPath] = useState(() => defaultKeyPath(sshAlias(connection)));
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -713,7 +717,7 @@ function ExistingKeySetup({
         connection={connection}
         source={{ kind: "existing", path }}
       />
-      <AfterSetupHint />
+      <AfterSetupHint connection={connection} />
     </div>
   );
 }

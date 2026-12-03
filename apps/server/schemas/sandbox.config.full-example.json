@@ -6,7 +6,8 @@
       "port": 2222,
       "hostname": "",
       "listenPort": 2222,
-      "upstreamUser": "dev"
+      "upstreamUser": "dev",
+      "alias": "atelier"
     }
   },
   "auth": {

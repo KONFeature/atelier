@@ -17,8 +17,10 @@ export function sshKeysListQuery() {
   });
 }
 
-/** The gateway's endpoint and host key, for the setup snippets. Fixed for a
- * server's lifetime, so fetched once per page load. */
+/** The gateway's endpoint, host key and `Host` alias, for the setup snippets
+ * and Connect commands. Endpoint and key are fixed for a server's lifetime,
+ * so fetched once per page load; a change of the alias on Settings > Config
+ * refetches it (`useSetConfig`). */
 export function sshConnectionQuery() {
   return queryOptions({
     queryKey: queryKeys.sshKeys.connection(),

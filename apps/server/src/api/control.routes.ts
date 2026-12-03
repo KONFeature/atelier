@@ -76,9 +76,15 @@ export function createControlRoutes(container: ServerContainer) {
     .use(authPlugin)
     .onBeforeHandle(({ user }) => refuseServiceAccount(user, "SSH keys"))
     .get("/", ({ user }) => control.sshKeyService.listByUserId(user.id))
-    // Where and how to connect (endpoint + gateway host key to pin): the
-    // console's setup snippets. `available: false` in local mode.
-    .get("/connection", () => sshConnectionInfo(control.secretService))
+    // Where and how to connect (endpoint + gateway host key to pin, and the
+    // `Host` alias): the console's setup snippets and Connect commands.
+    // `available: false` in local mode.
+    .get("/connection", () =>
+      sshConnectionInfo(
+        control.secretService,
+        control.serverConfigService.get("domain.ssh.alias"),
+      ),
+    )
     .post(
       "/",
       ({ user, body }) =>

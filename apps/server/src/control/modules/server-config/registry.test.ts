@@ -6,7 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { Kind, type TSchema } from "@sinclair/typebox";
 import { AtelierConfigSchema } from "../../../config/config.schema.ts";
-import { CONFIG_DEFS } from "./registry.ts";
+import { CONFIG_DEFS, configDef } from "./registry.ts";
 
 function schemaAt(path: string): TSchema | undefined {
   let node: TSchema | undefined = AtelierConfigSchema;
@@ -65,4 +65,27 @@ describe("server-config registry", () => {
       });
     });
   }
+});
+
+describe("domain.ssh.alias", () => {
+  const { validate } = configDef("domain.ssh.alias");
+
+  test("takes a Host word, trimmed", () => {
+    expect(validate(" atelier-work ")).toBe("atelier-work");
+    expect(validate("atelier_home.2")).toBe("atelier_home.2");
+  });
+
+  // It goes unquoted into shell snippets and becomes a folder under ~/.ssh.
+  test.each([
+    "",
+    "-atelier",
+    ".atelier",
+    "atelier work",
+    "atelier*",
+    "../atelier",
+    "a;b",
+    "x".repeat(64),
+  ])("refuses %p", (value) => {
+    expect(() => validate(value)).toThrow();
+  });
 });

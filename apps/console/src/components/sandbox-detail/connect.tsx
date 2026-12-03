@@ -93,13 +93,13 @@ export function ConnectSection({
             </div>
           ) : null}
           <Button asChild variant="outline">
-            <a href={editorRemoteUri("vscode", sandboxId, folder)}>
+            <a href={editorRemoteUri("vscode", connection, sandboxId, folder)}>
               <Code2 />
               Open in VS Code
             </a>
           </Button>
           <Button asChild variant="outline">
-            <a href={editorRemoteUri("cursor", sandboxId, folder)}>
+            <a href={editorRemoteUri("cursor", connection, sandboxId, folder)}>
               <Code2 />
               Open in Cursor
             </a>
@@ -113,13 +113,16 @@ export function ConnectSection({
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">SSH</p>
-            <CopyableCode label="SSH command" value={sshCommand(sandboxId)} />
+            <CopyableCode
+              label="SSH command"
+              value={sshCommand(connection, sandboxId)}
+            />
           </div>
           <div className="space-y-1">
             <p className="text-xs text-muted-foreground">VS Code CLI</p>
             <CopyableCode
               label="VS Code command"
-              value={editorRemoteCommand(sandboxId, folder)}
+              value={editorRemoteCommand(connection, sandboxId, folder)}
             />
           </div>
         </div>

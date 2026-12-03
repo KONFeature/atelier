@@ -39,6 +39,15 @@ describe("validateConfig", () => {
     (config.server as { mode: string }).mode = "mock";
     expect(fields(config)).toContain("/server/mode");
   });
+
+  // The console writes it unquoted into shell snippets and ~/.ssh paths.
+  test("an SSH alias that isn't a plain Host word is a schema error", () => {
+    const config = productionConfig();
+    config.domain.ssh.alias = "atelier-work";
+    expect(fields(config)).toEqual([]);
+    config.domain.ssh.alias = "atelier; rm -rf ~";
+    expect(fields(config)).toContain("/domain/ssh/alias");
+  });
 });
 
 describe("validateConfig: serviceAccounts", () => {
