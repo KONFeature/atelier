@@ -10,6 +10,7 @@
 
 import { Route as rootRouteImport } from "./routes/__root"
 import { Route as IndexRouteImport } from "./routes/index"
+import { Route as ConnectRouteImport } from "./routes/connect"
 import { Route as JobsRouteImport } from "./routes/jobs"
 import { Route as LibraryRouteImport } from "./routes/library"
 import { Route as SettingsRouteImport } from "./routes/settings"
@@ -22,6 +23,7 @@ import { Route as SandboxesSandboxIdRouteImport } from "./routes/sandboxes.$sand
 import { Route as SettingsIndexRouteImport } from "./routes/settings.index"
 import { Route as SettingsApiKeysRouteImport } from "./routes/settings.api-keys"
 import { Route as SettingsConfigRouteImport } from "./routes/settings.config"
+import { Route as SettingsConnectedAppsRouteImport } from "./routes/settings.connected-apps"
 import { Route as SettingsImagesRouteImport } from "./routes/settings.images"
 import { Route as SettingsOrganizationsRouteImport } from "./routes/settings.organizations"
 import { Route as SettingsPrebuildsRouteImport } from "./routes/settings.prebuilds"
@@ -42,6 +44,11 @@ import { Route as SandboxesSandboxIdSessionsRouteImport } from "./routes/sandbox
 const IndexRoute = IndexRouteImport.update({
   id: "/",
   path: "/",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ConnectRoute = ConnectRouteImport.update({
+  id: "/connect",
+  path: "/connect",
   getParentRoute: () => rootRouteImport,
 } as any)
 const JobsRoute = JobsRouteImport.update({
@@ -102,6 +109,11 @@ const SettingsApiKeysRoute = SettingsApiKeysRouteImport.update({
 const SettingsConfigRoute = SettingsConfigRouteImport.update({
   id: "/config",
   path: "/config",
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsConnectedAppsRoute = SettingsConnectedAppsRouteImport.update({
+  id: "/connected-apps",
+  path: "/connected-apps",
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsImagesRoute = SettingsImagesRouteImport.update({
@@ -188,6 +200,7 @@ const SandboxesSandboxIdSessionsRoute =
 
 export interface FileRoutesByFullPath {
   "/": typeof IndexRoute
+  "/connect": typeof ConnectRoute
   "/jobs": typeof JobsRoute
   "/library": typeof LibraryRouteWithChildren
   "/settings": typeof SettingsRouteWithChildren
@@ -198,6 +211,7 @@ export interface FileRoutesByFullPath {
   "/sandboxes/$sandboxId": typeof SandboxesSandboxIdRouteWithChildren
   "/settings/api-keys": typeof SettingsApiKeysRoute
   "/settings/config": typeof SettingsConfigRoute
+  "/settings/connected-apps": typeof SettingsConnectedAppsRoute
   "/settings/images": typeof SettingsImagesRoute
   "/settings/organizations": typeof SettingsOrganizationsRoute
   "/settings/prebuilds": typeof SettingsPrebuildsRoute
@@ -219,11 +233,13 @@ export interface FileRoutesByFullPath {
 }
 export interface FileRoutesByTo {
   "/": typeof IndexRoute
+  "/connect": typeof ConnectRoute
   "/jobs": typeof JobsRoute
   "/spawn": typeof SpawnRoute
   "/library/images": typeof LibraryImagesRoute
   "/settings/api-keys": typeof SettingsApiKeysRoute
   "/settings/config": typeof SettingsConfigRoute
+  "/settings/connected-apps": typeof SettingsConnectedAppsRoute
   "/settings/images": typeof SettingsImagesRoute
   "/settings/organizations": typeof SettingsOrganizationsRoute
   "/settings/prebuilds": typeof SettingsPrebuildsRoute
@@ -246,6 +262,7 @@ export interface FileRoutesByTo {
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
   "/": typeof IndexRoute
+  "/connect": typeof ConnectRoute
   "/jobs": typeof JobsRoute
   "/library": typeof LibraryRouteWithChildren
   "/settings": typeof SettingsRouteWithChildren
@@ -256,6 +273,7 @@ export interface FileRoutesById {
   "/sandboxes/$sandboxId": typeof SandboxesSandboxIdRouteWithChildren
   "/settings/api-keys": typeof SettingsApiKeysRoute
   "/settings/config": typeof SettingsConfigRoute
+  "/settings/connected-apps": typeof SettingsConnectedAppsRoute
   "/settings/images": typeof SettingsImagesRoute
   "/settings/organizations": typeof SettingsOrganizationsRoute
   "/settings/prebuilds": typeof SettingsPrebuildsRoute
@@ -279,6 +297,7 @@ export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
   fullPaths:
     | "/"
+    | "/connect"
     | "/jobs"
     | "/library"
     | "/settings"
@@ -289,6 +308,7 @@ export interface FileRouteTypes {
     | "/sandboxes/$sandboxId"
     | "/settings/api-keys"
     | "/settings/config"
+    | "/settings/connected-apps"
     | "/settings/images"
     | "/settings/organizations"
     | "/settings/prebuilds"
@@ -310,11 +330,13 @@ export interface FileRouteTypes {
   fileRoutesByTo: FileRoutesByTo
   to:
     | "/"
+    | "/connect"
     | "/jobs"
     | "/spawn"
     | "/library/images"
     | "/settings/api-keys"
     | "/settings/config"
+    | "/settings/connected-apps"
     | "/settings/images"
     | "/settings/organizations"
     | "/settings/prebuilds"
@@ -336,6 +358,7 @@ export interface FileRouteTypes {
   id:
     | "__root__"
     | "/"
+    | "/connect"
     | "/jobs"
     | "/library"
     | "/settings"
@@ -346,6 +369,7 @@ export interface FileRouteTypes {
     | "/sandboxes/$sandboxId"
     | "/settings/api-keys"
     | "/settings/config"
+    | "/settings/connected-apps"
     | "/settings/images"
     | "/settings/organizations"
     | "/settings/prebuilds"
@@ -368,6 +392,7 @@ export interface FileRouteTypes {
 }
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
+  ConnectRoute: typeof ConnectRoute
   JobsRoute: typeof JobsRoute
   LibraryRoute: typeof LibraryRouteWithChildren
   SettingsRoute: typeof SettingsRouteWithChildren
@@ -382,6 +407,13 @@ declare module "@tanstack/react-router" {
       path: "/"
       fullPath: "/"
       preLoaderRoute: typeof IndexRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/connect": {
+      id: "/connect"
+      path: "/connect"
+      fullPath: "/connect"
+      preLoaderRoute: typeof ConnectRouteImport
       parentRoute: typeof rootRouteImport
     }
     "/jobs": {
@@ -466,6 +498,13 @@ declare module "@tanstack/react-router" {
       path: "/config"
       fullPath: "/settings/config"
       preLoaderRoute: typeof SettingsConfigRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    "/settings/connected-apps": {
+      id: "/settings/connected-apps"
+      path: "/connected-apps"
+      fullPath: "/settings/connected-apps"
+      preLoaderRoute: typeof SettingsConnectedAppsRouteImport
       parentRoute: typeof SettingsRoute
     }
     "/settings/images": {
@@ -633,6 +672,7 @@ const LibraryRouteWithChildren =
 interface SettingsRouteChildren {
   SettingsApiKeysRoute: typeof SettingsApiKeysRoute
   SettingsConfigRoute: typeof SettingsConfigRoute
+  SettingsConnectedAppsRoute: typeof SettingsConnectedAppsRoute
   SettingsImagesRoute: typeof SettingsImagesRoute
   SettingsOrganizationsRoute: typeof SettingsOrganizationsRoute
   SettingsPrebuildsRoute: typeof SettingsPrebuildsRoute
@@ -647,6 +687,7 @@ interface SettingsRouteChildren {
 const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsApiKeysRoute: SettingsApiKeysRoute,
   SettingsConfigRoute: SettingsConfigRoute,
+  SettingsConnectedAppsRoute: SettingsConnectedAppsRoute,
   SettingsImagesRoute: SettingsImagesRoute,
   SettingsOrganizationsRoute: SettingsOrganizationsRoute,
   SettingsPrebuildsRoute: SettingsPrebuildsRoute,
@@ -677,6 +718,7 @@ const SandboxesSandboxIdRouteWithChildren =
 
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
+  ConnectRoute: ConnectRoute,
   JobsRoute: JobsRoute,
   LibraryRoute: LibraryRouteWithChildren,
   SettingsRoute: SettingsRouteWithChildren,

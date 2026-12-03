@@ -44,6 +44,7 @@ Rules in one place: `scripts/check-boundaries.ts`. Run it with
 | Toolbox authoring, pin, publish, transfer | `api/app/toolbox-ops.ts`, `control/modules/toolbox*` |
 | Auto-resume on access | `api/forward-auth.ts`, `api/auth.routes.ts` (`/auth/wake`), `SandboxOps.ensureRunning` |
 | Cron jobs | `api/scheduler.ts` |
+| OAuth server: clients, codes, grants, tokens | `control/modules/oauth/` (service, repository, CIMD fetcher), `api/oauth.routes.ts`, `api/oauth-console.routes.ts`, `api/oauth/` |
 | Idle auto-pause | `api/idle-reaper.ts`, `runtime/activity.ts`, `control/modules/idle-policy/` |
 | Config keys and which are console-editable | `config/config.schema.ts`, `control/modules/server-config/registry.ts` |
 | Agent HTTP/WS client, token, timeouts | `runtime/agent/` (`agent.contract.ts` holds the shared constants) |
@@ -172,8 +173,35 @@ API key and own sandboxes. Rules:
 - Sandboxes of an SA carry `atelier.dev/owner-kind: service` (stamped by
   `stampOwner`, never caller-supplied).
 
+## OAuth server
+
+Atelier is an OAuth 2.1 authorization server and the resource server on one
+origin (`docs/oauth.md`). `control/modules/oauth/` is framework-agnostic: the
+service (clients, requests, codes, grants, tokens, sweep), its repository, the
+client metadata document fetcher (SSRF guard, injectable `resolve`/`fetch`)
+and `OAuthError`. `AuthService.resolveToken` routes `ato_` tokens (audience
+and scope rules per `AuthSurface`) and refuses `atr_`. Rules:
+
+- The base URL (issuer, resource, `iss`, `WWW-Authenticate`, the Origin check)
+  is `publicBaseUrl(request)` in `api/oauth/base-url.ts`: `dashboardUrl` in
+  production, never a header; request-derived in local mode.
+- `api/oauth.routes.ts` (discovery, authorize, token, register, revoke) has no
+  TypeBox schemas and lets no `SandboxError` reach the global `.onError`:
+  clients match exact RFC codes. Handlers destructure `request`, never `body`
+  (Elysia would consume the stream), and build their own `Response`.
+- `api/oauth-console.routes.ts` (`/api/oauth/*`) is what the console uses and
+  is chained into the exported app for Eden. Consent needs the cookie session
+  (`verifySession`), refuses any `Authorization` header and checks `Origin`.
+- CORS (`api/index.ts`): any origin on `/.well-known/oauth-*`,
+  `/oauth/token`, `/oauth/register`, `/oauth/revoke`; the dashboard alone
+  elsewhere. A new public OAuth path must be added there and to the nginx
+  and Vite proxies.
+- `/mcp` 401s carry `WWW-Authenticate` (`api/oauth/challenge.ts`); the hourly
+  sweep is in `api/scheduler.ts`.
+
 ## Related docs
 
+- OAuth: `docs/oauth.md`
 - Service accounts: `docs/service-accounts.md`
 - Idle auto-pause and auto-resume: `docs/idle-autopause.md`
 - Toolbox versions, refresh and transfer: `docs/toolbox-versions.md`

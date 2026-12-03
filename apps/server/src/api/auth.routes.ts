@@ -38,6 +38,7 @@ import {
   WAKE_RETRY_AFTER_SECONDS,
   wakePage,
 } from "./forward-auth.ts";
+import { isBaseOriginUrl, publicBaseUrl } from "./oauth/base-url.ts";
 
 const log = createChildLogger("auth-routes");
 
@@ -68,12 +69,16 @@ function expiredSessionCookie() {
   };
 }
 
-/** A post-login destination under the base domain (a sandbox tool URL the
- * forward-auth check sent to the login), or `undefined`. */
-function returnUrlOf(url: string | undefined): string | undefined {
-  return url && isReturnUrl(url, config.domain.baseDomain, !isProduction())
-    ? url
-    : undefined;
+/** A post-login destination, or `undefined`: under the base domain (a
+ * sandbox tool URL the forward-auth check sent to the login), or on the
+ * console's own origin (the OAuth consent page, `/connect?request=...`). */
+function returnUrlOf(
+  url: string | undefined,
+  request: Request,
+): string | undefined {
+  if (!url) return undefined;
+  if (isReturnUrl(url, config.domain.baseDomain, !isProduction())) return url;
+  return isBaseOriginUrl(url, publicBaseUrl(request)) ? url : undefined;
 }
 
 const MOCK_USER = {
@@ -151,8 +156,8 @@ export function createAuthRoutes(container: ServerContainer) {
   const authRoutes = new Elysia({ prefix: "/auth" })
     .get(
       "/github",
-      async ({ redirect, cookie, query }) => {
-        const returnTo = returnUrlOf(query.return_to);
+      async ({ redirect, cookie, query, request }) => {
+        const returnTo = returnUrlOf(query.return_to, request);
 
         if (isAuthBypassed()) {
           const token = await signJwt({
@@ -235,7 +240,7 @@ export function createAuthRoutes(container: ServerContainer) {
     )
     .get(
       "/callback",
-      async ({ query, redirect, cookie }) => {
+      async ({ query, redirect, cookie, request }) => {
         if (query.error) {
           log.error({ error: query.error }, "GitHub OAuth error");
           return redirect(`${dashboardUrl}?login_error=${query.error}`);
@@ -311,6 +316,7 @@ export function createAuthRoutes(container: ServerContainer) {
 
           const returnTo = returnUrlOf(
             cookie.auth_return_to?.value as string | undefined,
+            request,
           );
           if (returnTo) {
             cookie.auth_return_to?.set({

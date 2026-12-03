@@ -260,3 +260,115 @@ export const serverConfig = sqliteTable("server_config", {
   value: text("value", { mode: "json" }).notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+const oauthClientKindValues = ["dynamic", "metadata_document"] as const;
+export type OAuthClientKind = (typeof oauthClientKindValues)[number];
+
+const oauthScopeValues = ["mcp", "full"] as const;
+export type OAuthScope = (typeof oauthScopeValues)[number];
+
+const oauthResourceClassValues = ["root", "mcp", "mcp-admin"] as const;
+export type OAuthResourceClass = (typeof oauthResourceClassValues)[number];
+
+/**
+ * OAuth public clients: `dynamic` rows come from `POST /oauth/register`
+ * (RFC 7591), `metadata_document` rows are the cache of a Client ID Metadata
+ * Document (the id is its https URL; `cache_expires_at` bounds the cache).
+ */
+export const oauthClients = sqliteTable("oauth_clients", {
+  id: text("id").primaryKey(),
+  kind: text("kind", { enum: oauthClientKindValues }).notNull(),
+  name: text("name").notNull(),
+  clientUri: text("client_uri"),
+  logoUri: text("logo_uri"),
+  redirectUris: text("redirect_uris", { mode: "json" })
+    .$type<string[]>()
+    .notNull(),
+  applicationType: text("application_type").notNull().default("native"),
+  softwareId: text("software_id"),
+  softwareVersion: text("software_version"),
+  createdAt: text("created_at").notNull(),
+  /** Last authorize request. */
+  lastUsedAt: text("last_used_at"),
+  fetchedAt: text("fetched_at"),
+  cacheExpiresAt: text("cache_expires_at"),
+});
+
+/** A validated authorize request waiting for the person's consent (single
+ * use: the decision deletes it). */
+export const oauthAuthorizationRequests = sqliteTable(
+  "oauth_authorization_requests",
+  {
+    id: text("id").primaryKey(),
+    clientId: text("client_id").notNull(),
+    redirectUri: text("redirect_uri").notNull(),
+    state: text("state"),
+    codeChallenge: text("code_challenge").notNull(),
+    scope: text("scope", { enum: oauthScopeValues }).notNull(),
+    resource: text("resource").notNull(),
+    resourceClass: text("resource_class", {
+      enum: oauthResourceClassValues,
+    }).notNull(),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+  },
+);
+
+/** An authorization code (only its hash). `grant_id` is set by the exchange:
+ * a replayed code revokes that grant. */
+export const oauthCodes = sqliteTable("oauth_codes", {
+  codeHash: text("code_hash").primaryKey(),
+  userId: text("user_id").notNull(),
+  clientId: text("client_id").notNull(),
+  redirectUri: text("redirect_uri").notNull(),
+  codeChallenge: text("code_challenge").notNull(),
+  scope: text("scope", { enum: oauthScopeValues }).notNull(),
+  resource: text("resource").notNull(),
+  resourceClass: text("resource_class", {
+    enum: oauthResourceClassValues,
+  }).notNull(),
+  createdAt: text("created_at").notNull(),
+  expiresAt: text("expires_at").notNull(),
+  usedAt: text("used_at"),
+  grantId: text("grant_id"),
+});
+
+/** One completed authorization. Never keyed by (user, client): a CIMD
+ * client id is shared by every install of an app. */
+export const oauthGrants = sqliteTable(
+  "oauth_grants",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id").notNull(),
+    clientId: text("client_id").notNull(),
+    scope: text("scope", { enum: oauthScopeValues }).notNull(),
+    resource: text("resource").notNull(),
+    resourceClass: text("resource_class", {
+      enum: oauthResourceClassValues,
+    }).notNull(),
+    createdAt: text("created_at").notNull(),
+    lastUsedAt: text("last_used_at"),
+  },
+  (t) => [index("idx_oauth_grants_user_id").on(t.userId)],
+);
+
+const oauthTokenKindValues = ["access", "refresh"] as const;
+export type OAuthTokenKind = (typeof oauthTokenKindValues)[number];
+
+/** Access and refresh tokens (only their hashes). A rotated refresh token
+ * stays (until it expires) with `rotated_at` and `replaced_by`, to tell a
+ * benign concurrent refresh from a stolen token's reuse. */
+export const oauthTokens = sqliteTable(
+  "oauth_tokens",
+  {
+    tokenHash: text("token_hash").primaryKey(),
+    grantId: text("grant_id").notNull(),
+    kind: text("kind", { enum: oauthTokenKindValues }).notNull(),
+    scope: text("scope", { enum: oauthScopeValues }).notNull(),
+    createdAt: text("created_at").notNull(),
+    expiresAt: text("expires_at").notNull(),
+    rotatedAt: text("rotated_at"),
+    replacedBy: text("replaced_by"),
+  },
+  (t) => [index("idx_oauth_tokens_grant_id").on(t.grantId)],
+);

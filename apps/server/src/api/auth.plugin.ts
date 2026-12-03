@@ -15,7 +15,10 @@ export function createAuthPlugin(control: ControlContainer) {
         | undefined;
       if (!token) {
         const authHeader = headers.authorization;
-        if (authHeader?.startsWith("Bearer ")) token = authHeader.slice(7);
+        // The scheme name is case-insensitive (RFC 7235 2.1).
+        if (authHeader && /^bearer\s+/i.test(authHeader)) {
+          token = authHeader.replace(/^bearer\s+/i, "");
+        }
       }
       const user = await control.authService.resolveToken(token);
       return { user };

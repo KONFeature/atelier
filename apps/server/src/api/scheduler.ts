@@ -97,6 +97,15 @@ export function startScheduler(container: ServerContainer): void {
     }),
   );
 
+  // OAuth retention: expired requests, codes and tokens, grants nobody
+  // refreshes any more, clients nobody registered a grant for.
+  Bun.cron(
+    "41 * * * *",
+    guarded("oauth sweep", () => {
+      container.control.oauthService.sweep();
+    }),
+  );
+
   // Idle auto-pause (docs/idle-autopause.md): poll every
   // running sandbox's activity, and pause the idle ones when the operator's
   // `sandbox.idle.mode` is `enforce` (read every tick, like the rest of the

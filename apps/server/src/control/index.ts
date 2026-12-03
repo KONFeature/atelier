@@ -12,7 +12,10 @@ export {
   verifyJwt,
 } from "./auth.ts";
 export { isUserAuthorized } from "./authorization-policy.ts";
-export { type ControlContainer, createControlContainer } from "./container.ts";
+export {
+  type ControlContainer,
+  createControlContainer,
+} from "./container.ts";
 export { initDatabase } from "./db/client.ts";
 export type { GitCredentialService } from "./git-credentials.ts";
 export { GitHubAppError } from "./github-app.ts";
@@ -29,6 +32,7 @@ export {
   IdlePolicyService,
   type IdleRule,
 } from "./modules/idle-policy/index.ts";
+export { isSpecialUseAddress, OAuthError } from "./modules/oauth/index.ts";
 export {
   assertSecretsKeyConfigured,
   SecretService,

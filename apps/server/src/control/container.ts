@@ -21,6 +21,12 @@ import { GitHubTokenValidator } from "./github-token-validator.ts";
 import { ApiKeyRepository, ApiKeyService } from "./modules/api-key/index.ts";
 import { IdlePolicyService } from "./modules/idle-policy/index.ts";
 import {
+  CimdFetcher,
+  type CimdSeams,
+  OAuthRepository,
+  OAuthService,
+} from "./modules/oauth/index.ts";
+import {
   OrgMemberRepository,
   OrgMemberService,
 } from "./modules/org-member/index.ts";
@@ -56,7 +62,12 @@ import {
 } from "./sandbox-access.ts";
 import { createServiceAccountReconciler } from "./service-account-config.ts";
 
-export function createControlContainer() {
+export interface ControlContainerOptions {
+  /** Network seams of the client metadata document fetch (tests). */
+  cimd?: CimdSeams;
+}
+
+export function createControlContainer(options: ControlContainerOptions = {}) {
   const userRepository = new UserRepository();
   const organizationRepository = new OrganizationRepository();
   const orgMemberRepository = new OrgMemberRepository();
@@ -110,7 +121,16 @@ export function createControlContainer() {
     orgMembers: orgMemberService,
     apiKeys: apiKeyService,
   });
-  const authService = new AuthService({ apiKeyService, userService });
+  const oauthService = new OAuthService({
+    repository: new OAuthRepository(),
+    users: userService,
+    cimd: new CimdFetcher(options.cimd),
+  });
+  const authService = new AuthService({
+    apiKeyService,
+    oauthService,
+    userService,
+  });
   const gitHubTokens = new GitHubTokenValidator({ users: userService });
   const gitHubRepoService = new GitHubRepoService({
     userService,
@@ -149,6 +169,9 @@ export function createControlContainer() {
     toolboxService,
     toolboxVersionService,
     authService,
+    /** The OAuth authorization server (clients, consent, codes, grants,
+     * tokens); `sweep()` it periodically. */
+    oauthService,
     /** Whether GitHub still accepts a person's stored token (a rejected one
      * is dropped, which ends their console sessions). */
     gitHubTokens,
