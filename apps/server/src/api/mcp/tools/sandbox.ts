@@ -23,7 +23,7 @@ import {
   type SandboxIdleSummary,
   withCheckout,
 } from "@atelier/spec";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import type { JobRecord } from "../../../runtime/index.ts";
@@ -165,7 +165,7 @@ export function registerSandboxTools(
         "Without `id`: " +
         "`{sandboxes}`, newest first (id, status, name, repos, createdAt, " +
         "idle), optionally filtered by `status` and `metadata`.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z
           .string()
           .optional()
@@ -202,12 +202,12 @@ export function registerSandboxTools(
           .describe(
             "With waitSeconds: the status to wait for (default running)",
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         id: z.string().optional(),
         status: z.string().optional(),
         sandboxes: z.array(z.object({}).passthrough()).optional(),
-      },
+      }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     safeTool(
@@ -293,7 +293,7 @@ export function registerSandboxTools(
         "and auto-included toolboxes apply automatically; see `whoami` for " +
         "images, toolboxes and prebuilds. Minimal: " +
         '`{"spec":{"source":{"image":"dev-base"}}}`.',
-      inputSchema: {
+      inputSchema: z.object({
         spec: z
           .record(z.string(), z.unknown())
           .describe(
@@ -356,13 +356,13 @@ export function registerSandboxTools(
             "Organization to run in (`orgs[].orgId` from `whoami`). " +
               "Default: `defaultOrgId`.",
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         id: z.string(),
         status: z.string(),
         jobId: z.string().optional(),
         existing: z.boolean().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -429,7 +429,7 @@ export function registerSandboxTools(
         "limit. pause/resume/snapshot wait up to `waitSeconds` and return " +
         "the result (`snapshot` ref, status); if still working you get " +
         "`{id, status:'working', jobId}`: poll `get_sandbox` with `until`.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         action: z.enum(["pause", "resume", "snapshot", "fork", "keep_awake"]),
         name: z
@@ -446,7 +446,7 @@ export function registerSandboxTools(
           "for pause/resume/snapshot to finish",
           String(LIFECYCLE_DEFAULT_WAIT_SECONDS),
         ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -521,7 +521,7 @@ export function registerSandboxTools(
       title: "Destroy sandbox",
       description:
         "Delete a sandbox permanently and irreversibly, with no confirmation.",
-      inputSchema: { id: z.string().describe("Sandbox id") },
+      inputSchema: z.object({ id: z.string().describe("Sandbox id") }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,

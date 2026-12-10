@@ -13,19 +13,19 @@ import {
   setSystemTime,
   test,
 } from "bun:test";
-import {
-  auth,
-  type OAuthClientProvider,
-  type OAuthDiscoveryState,
-} from "@modelcontextprotocol/sdk/client/auth.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type {
+  FetchLike,
   OAuthClientInformationMixed,
   OAuthClientMetadata,
+  OAuthClientProvider,
+  OAuthDiscoveryState,
   OAuthTokens,
-} from "@modelcontextprotocol/sdk/shared/auth.js";
-import type { FetchLike } from "@modelcontextprotocol/sdk/shared/transport.js";
+} from "@modelcontextprotocol/client";
+import {
+  auth,
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
 import type { Elysia } from "elysia";
 import type { ControlContainer } from "../control/index.ts";
 import type { ServerContainer } from "./container.ts";
@@ -255,7 +255,8 @@ async function signInThroughSdk(provider: MemoryProvider): Promise<Client> {
   expect(redirected.searchParams.get("iss")).toBe(base);
 
   const finisher = newTransport(provider);
-  await finisher.finishAuth(redirected.searchParams.get("code") as string);
+  // The whole callback query: the SDK checks its `iss` (RFC 9207).
+  await finisher.finishAuth(redirected.searchParams);
 
   const client = new Client({ name: "sdk-interop", version: "0" });
   await client.connect(newTransport(provider));
@@ -375,7 +376,7 @@ describe("the MCP SDK client signs in with a registered client", () => {
 
     // (3) the token request, with the verifier and the resource, is accepted
     const finisher = newTransport(provider);
-    await finisher.finishAuth(redirected.searchParams.get("code") as string);
+    await finisher.finishAuth(redirected.searchParams);
     const [exchange] = sent("/oauth/token");
     expect(exchange).toMatchObject({
       grant_type: "authorization_code",
@@ -421,6 +422,7 @@ describe("the MCP SDK client signs in with a registered client", () => {
       await auth(rooted, {
         ...options,
         authorizationCode: redirected.searchParams.get("code") as string,
+        iss: redirected.searchParams.get("iss") as string,
       }),
     ).toBe("AUTHORIZED");
     const tokens = rooted.tokens() as OAuthTokens;

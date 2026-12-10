@@ -5,9 +5,8 @@
  * in `sessions/task.service.test.ts`; this is the binding.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import type { AuthUser } from "../../../control/index.ts";
 // Not the `sessions` barrel: it loads `agent-dispatch.ts`, whose idle TTL is
 // fixed at first load and must stay under `agent-dispatch.test.ts`'s control.

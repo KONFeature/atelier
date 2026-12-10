@@ -28,9 +28,11 @@
  * protected resource metadata (RFC 9728): how an MCP client finds Atelier's
  * OAuth authorization server from the URL alone (`api/oauth.routes.ts`).
  */
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  isInitializeRequest,
+  McpServer,
+  WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
 import { Elysia } from "elysia";
 import type { AuthSurface, AuthUser } from "../../control/index.ts";
 import { ForbiddenError } from "../../shared/errors.ts";

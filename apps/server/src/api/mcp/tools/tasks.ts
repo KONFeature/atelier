@@ -23,7 +23,7 @@
  *   4. `send_prompt` with `taskId` for follow-ups (same agent context).
  *   5. `manage_task` to cancel a runaway turn or close the task when done.
  */
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import { ValidationError } from "../../../shared/errors.ts";
@@ -183,7 +183,7 @@ export function registerTaskTools(
         "without a prompt; at most 20 at once are active " +
         "(older idle ones make room): `manage_task` action=close the ones " +
         "you are done with.",
-      inputSchema: {
+      inputSchema: z.object({
         sandboxId: z
           .string()
           .optional()
@@ -210,7 +210,7 @@ export function registerTaskTools(
             "New task only: absolute working directory (default: /home/dev)",
           ),
         waitSeconds: waitSecondsSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -291,7 +291,7 @@ export function registerTaskTools(
         "one `sandboxId` or `status`; tasks closed or forgotten after a " +
         "week no longer appear (a `NOT_FOUND` for a `taskId` means the " +
         "same).",
-      inputSchema: {
+      inputSchema: z.object({
         taskId: z
           .string()
           .optional()
@@ -327,14 +327,14 @@ export function registerTaskTools(
               "`truncated` is set when cut.",
           ),
         waitSeconds: waitSecondsSchema,
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         tasks: z.array(z.object({}).passthrough()).optional(),
         taskId: z.string().optional(),
         sandboxId: z.string().optional(),
         status: z.string().optional(),
         turn: z.object({}).passthrough().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
@@ -408,10 +408,10 @@ export function registerTaskTools(
         "prompts) and returns the settled `status`. `close` cancels any " +
         "running turn, ends the agent session and forgets the task and " +
         "its replies — read what you need first.",
-      inputSchema: {
+      inputSchema: z.object({
         taskId: z.string().describe("Task id from send_prompt / get_task"),
         action: z.enum(["cancel", "close"]),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,

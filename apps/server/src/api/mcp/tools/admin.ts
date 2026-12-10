@@ -20,7 +20,7 @@ import {
   type ToolboxVersion,
   toolboxArtifactName,
 } from "@atelier/spec";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import { NotFoundError, ValidationError } from "../../../shared/errors.ts";
@@ -245,7 +245,7 @@ export function registerAdminTools(
         "bake in the background: they return `{jobId}` at once, then `list` " +
         "shows the new `ref`. `delete` refuses a prebuild that a sandbox " +
         "boots from or another is chained on.",
-      inputSchema: {
+      inputSchema: z.object({
         action: z.enum(["list", "create", "refresh", "delete"]),
         repo: z
           .string()
@@ -274,13 +274,13 @@ export function registerAdminTools(
           .describe(
             "action=create: rebuild even if an identical one is cached",
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         prebuilds: z.array(z.object({}).passthrough()).optional(),
         jobId: z.string().optional(),
         status: z.string().optional(),
         ref: z.string().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -354,7 +354,7 @@ export function registerAdminTools(
         "`transfer` moves toolboxes/secrets between orgs you own/belong to " +
         "(`dryRun` previews). To roll a captured version out org-wide: " +
         "`capture`, `publish`, `pin_version`.",
-      inputSchema: {
+      inputSchema: z.object({
         action: z.enum([
           "list",
           "create",
@@ -430,13 +430,13 @@ export function registerAdminTools(
           .boolean()
           .optional()
           .describe("action=transfer: only preview what could move"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         toolboxes: z.array(z.object({}).passthrough()).optional(),
         id: z.string().optional(),
         status: z.string().optional(),
         jobId: z.string().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -628,7 +628,7 @@ export function registerAdminTools(
         "update; a seed's parents must be ready). `rebuild` starts the " +
         "build and returns the image record (`building`); poll with `logs` " +
         "or `list`. `logs` returns an image's build log tail.",
-      inputSchema: {
+      inputSchema: z.object({
         action: z.enum(["list", "rebuild", "logs"]),
         name: z
           .string()
@@ -638,14 +638,14 @@ export function registerAdminTools(
           .boolean()
           .optional()
           .describe("rebuild: rebuild even if the image is already built"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         images: z.array(z.object({}).passthrough()).optional(),
         seeds: z.array(z.object({}).passthrough()).optional(),
         name: z.string().optional(),
         status: z.string().optional(),
         log: z.string().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -701,18 +701,18 @@ export function registerAdminTools(
         "description, type, value, default, `locked` when set by env/file); " +
         "`get` one `key`; `set` a `key` to `value` (a boolean, number or " +
         "string; takes effect live).",
-      inputSchema: {
+      inputSchema: z.object({
         action: z.enum(["list", "get", "set"]),
         key: z.string().optional().describe("get/set: the config key"),
         value: z
           .union([z.boolean(), z.number(), z.string()])
           .optional()
           .describe("set: the new value"),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         entries: z.array(z.object({}).passthrough()).optional(),
         key: z.string().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
