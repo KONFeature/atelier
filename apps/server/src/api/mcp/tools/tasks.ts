@@ -22,14 +22,28 @@
  *      `idle` means the turn finished and `turn.reply` holds the answer.
  *   4. `send_prompt` with `taskId` for follow-ups (same agent context).
  *   5. `manage_task` to cancel a runaway turn or close the task when done.
+ *
+ * A client with the MCP Tasks extension skips step 3: `send_prompt` answers
+ * a task handle for the turn (`<taskId>.<turn>`), and `tasks/get` returns
+ * what `get_task` would once the turn ends. `tasks/cancel` cancels the turn
+ * (the agent task stays open, as with `manage_task` cancel).
  */
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
-import { ValidationError } from "../../../shared/errors.ts";
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from "../../../shared/errors.ts";
 import type { ServerContainer } from "../../container.ts";
 import { requireSandboxAccess } from "../../sandbox-guard.ts";
 import { keepTail, rejectParams, safeTool, text } from "../format.ts";
+import type {
+  McpTaskSource,
+  McpTaskState,
+  McpTasks,
+} from "../task-extension.ts";
 
 /** MCP clients commonly time a request out at 60s; stay safely under it. */
 const MAX_WAIT_SECONDS = 50;
@@ -38,6 +52,8 @@ const MAX_PROMPT_CHARS = 200_000;
 const DEFAULT_REPLY_CHARS = 12_000;
 /** While a turn runs, the latest narration is only a progress hint. */
 const PROGRESS_CHARS = 500;
+/** An agent turn runs for minutes. */
+const TURN_POLL_MS = 5_000;
 const TITLE_CHARS = 300;
 
 type TaskViewData = Awaited<ReturnType<ServerContainer["tasks"]["get"]>>;
@@ -144,10 +160,106 @@ function taskView(
   };
 }
 
+/** The MCP task of one agent turn: `tsk_<id>.<turn index>`. */
+const TURN_TASK_ID = /^(tsk_[a-z0-9]+)\.(\d+)$/;
+
+function turnTaskId(view: TaskViewData): string {
+  return `${view.taskId}.${view.turn.index}`;
+}
+
+/** What the agent is doing, for a running turn's `statusMessage`: the tool
+ * call in progress, else its latest narration. */
+function turnProgress(view: TaskViewData): string | undefined {
+  const { turn } = view;
+  const call = turn.toolCalls.at(-1);
+  if (call && call.status !== "completed" && call.status !== "failed") {
+    return clip(call.title, TITLE_CHARS);
+  }
+  return turn.reply ? keepTail(turn.reply, PROGRESS_CHARS).text : undefined;
+}
+
+/** Turns as MCP tasks. Each read goes through the same owner and sandbox
+ * access checks as `get_task`; a turn no longer held (a later one replaced
+ * it before a restart, or the task was closed) is not found. */
+function turnTaskSource(
+  container: ServerContainer,
+  user: AuthUser,
+  requireAccess: (view: TaskViewData) => void,
+): McpTaskSource {
+  const { tasks } = container;
+  const parse = (id: string) => {
+    const match = TURN_TASK_ID.exec(id);
+    if (!match) throw new NotFoundError("Task", id);
+    return { taskId: match[1] as string, turn: Number(match[2]) };
+  };
+  const read = async (id: string) => {
+    const { taskId, turn } = parse(id);
+    const view = await tasks.get(user.id, taskId, { turn });
+    requireAccess(view);
+    return view;
+  };
+
+  return {
+    owns: (id) => TURN_TASK_ID.test(id),
+    get ttlMs() {
+      return tasks.retentionMs;
+    },
+    pollIntervalMs: TURN_POLL_MS,
+
+    async get(id): Promise<McpTaskState> {
+      const view = await read(id);
+      const { turn } = view;
+      const base = {
+        createdAt: turn.startedAt,
+        lastUpdatedAt: turn.endedAt ?? turn.startedAt,
+      };
+      switch (turn.status) {
+        case "running": {
+          const progress = turnProgress(view);
+          return {
+            ...base,
+            status: "working",
+            ...(progress ? { statusMessage: progress } : {}),
+          };
+        }
+        case "completed":
+          return { ...base, status: "completed", result: text(taskView(view)) };
+        case "failed":
+          // The turn is the tool's work: a failed one is a tool error.
+          return {
+            ...base,
+            status: "completed",
+            ...(turn.error ? { statusMessage: turn.error } : {}),
+            result: text(taskView(view), true),
+          };
+        case "cancelled":
+          return {
+            ...base,
+            status: "cancelled",
+            ...(turn.stopReason ? { statusMessage: turn.stopReason } : {}),
+          };
+      }
+    },
+
+    async cancel(id) {
+      const view = await read(id);
+      // Only the turn in flight can be stopped; an older one has ended.
+      if (view.turn.status !== "running") return;
+      try {
+        await tasks.cancel(user.id, view.taskId);
+      } catch (error) {
+        // It ended meanwhile.
+        if (!(error instanceof ConflictError)) throw error;
+      }
+    },
+  };
+}
+
 export function registerTaskTools(
   server: McpServer,
   container: ServerContainer,
   user: AuthUser,
+  mcpTasks: McpTasks,
 ): void {
   const { tasks } = container;
 
@@ -155,11 +267,14 @@ export function registerTaskTools(
    * task outlives a membership (it survives restarts for a week), so the
    * task owner is re-checked against the sandbox access rule on every use.
    * Looked up without waiting, so a denied caller never blocks. */
+  const requireAccess = (view: TaskViewData) =>
+    requireSandboxAccess(container, user.id, view.sandboxId);
   const accessibleTask = async (taskId: string): Promise<TaskViewData> => {
     const found = await tasks.get(user.id, taskId);
-    requireSandboxAccess(container, user.id, found.sandboxId);
+    requireAccess(found);
     return found;
   };
+  mcpTasks.addSource(turnTaskSource(container, user, requireAccess));
 
   server.registerTool(
     "send_prompt",
@@ -175,7 +290,8 @@ export function registerTaskTools(
         "mid-turn: `idle`, `failed` or `cancelled`; otherwise wait, or " +
         "`manage_task` action=cancel first; a task holds at most 100 " +
         "turns). Then `get_task` with `waitSeconds` for the answer, or set " +
-        "`waitSeconds` here. The agent runs unattended: it never stops to " +
+        "`waitSeconds` here (with the Tasks extension you get a task to " +
+        "follow instead). The agent runs unattended: it never stops to " +
         "ask for a permission (the sandbox is its boundary). A follow-up " +
         "keeps the context even days later (a paused sandbox is resumed " +
         "first). " +
@@ -183,7 +299,7 @@ export function registerTaskTools(
         "without a prompt; at most 20 at once are active " +
         "(older idle ones make room): `manage_task` action=close the ones " +
         "you are done with.",
-      inputSchema: {
+      inputSchema: z.object({
         sandboxId: z
           .string()
           .optional()
@@ -210,7 +326,7 @@ export function registerTaskTools(
             "New task only: absolute working directory (default: /home/dev)",
           ),
         waitSeconds: waitSecondsSchema,
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -220,7 +336,22 @@ export function registerTaskTools(
     },
     safeTool(
       "send_prompt",
-      async ({ sandboxId, taskId, prompt, cwd, waitSeconds }) => {
+      async ({ sandboxId, taskId, prompt, cwd, waitSeconds }, ctx) => {
+        // With the Tasks extension the client follows the turn itself.
+        const asTask = mcpTasks.offered(ctx);
+        const answer = async (view: TaskViewData) =>
+          asTask
+            ? mcpTasks.handle(turnTaskId(view), text(taskView(view)))
+            : text(
+                taskView(
+                  waitSeconds
+                    ? await tasks.get(user.id, view.taskId, {
+                        waitMs: waitSeconds * 1000,
+                      })
+                    : view,
+                ),
+              );
+
         if (sandboxId !== undefined && taskId !== undefined) {
           throw new ValidationError(
             "Pass `sandboxId` to start a task or `taskId` to continue one, " +
@@ -236,14 +367,7 @@ export function registerTaskTools(
           // The task's sandbox may have been paused since the last turn.
           const { sandboxId: taskSandboxId } = await accessibleTask(taskId);
           await container.sandboxOps.ensureRunning(taskSandboxId);
-          await tasks.sendPrompt(user.id, taskId, prompt);
-          return text(
-            taskView(
-              await tasks.get(user.id, taskId, {
-                waitMs: (waitSeconds ?? 0) * 1000,
-              }),
-            ),
-          );
+          return answer(await tasks.sendPrompt(user.id, taskId, prompt));
         }
 
         if (sandboxId === undefined) {
@@ -253,20 +377,13 @@ export function registerTaskTools(
         }
         requireSandboxAccess(container, user.id, sandboxId);
         await container.sandboxOps.ensureRunning(sandboxId);
-        const started = await tasks.dispatchTask(user.id, {
-          sandboxId,
-          prompt,
-          cwd,
-          source: "mcp",
-        });
-        return text(
-          taskView(
-            waitSeconds
-              ? await tasks.get(user.id, started.taskId, {
-                  waitMs: waitSeconds * 1000,
-                })
-              : started,
-          ),
+        return answer(
+          await tasks.dispatchTask(user.id, {
+            sandboxId,
+            prompt,
+            cwd,
+            source: "mcp",
+          }),
         );
       },
     ),
@@ -291,7 +408,7 @@ export function registerTaskTools(
         "one `sandboxId` or `status`; tasks closed or forgotten after a " +
         "week no longer appear (a `NOT_FOUND` for a `taskId` means the " +
         "same).",
-      inputSchema: {
+      inputSchema: z.object({
         taskId: z
           .string()
           .optional()
@@ -327,14 +444,14 @@ export function registerTaskTools(
               "`truncated` is set when cut.",
           ),
         waitSeconds: waitSecondsSchema,
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         tasks: z.array(z.object({}).passthrough()).optional(),
         taskId: z.string().optional(),
         sandboxId: z.string().optional(),
         status: z.string().optional(),
         turn: z.object({}).passthrough().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
@@ -408,10 +525,10 @@ export function registerTaskTools(
         "prompts) and returns the settled `status`. `close` cancels any " +
         "running turn, ends the agent session and forgets the task and " +
         "its replies — read what you need first.",
-      inputSchema: {
+      inputSchema: z.object({
         taskId: z.string().describe("Task id from send_prompt / get_task"),
         action: z.enum(["cancel", "close"]),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,

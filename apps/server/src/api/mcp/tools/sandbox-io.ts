@@ -3,7 +3,7 @@
  * processes, ports. Each goes through `sandboxOps`, which resumes a paused
  * sandbox first. Registered by `registerSandboxTools` (sandbox.ts).
  */
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import type { ServerContainer } from "../../container.ts";
@@ -83,7 +83,7 @@ export function registerSandboxIoTools(
         "`maxOutputChars` (`truncated: true`): write big output to a file " +
         "and fetch it with `read_files`. For anything long-running use " +
         "`manage_process` or `send_prompt`, not a long `timeoutMs`.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         command: z.string().describe("Shell command line"),
         cwd: z.string().optional().describe("Absolute working directory"),
@@ -111,15 +111,15 @@ export function registerSandboxIoTools(
             `Keep at most this many characters of each of stdout and ` +
               `stderr (default ${EXEC_DEFAULT_MAX_CHARS}).`,
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         exitCode: z.number(),
         stdout: z.string(),
         stderr: z.string(),
         truncated: z.boolean(),
         durationMs: z.number(),
         hint: z.string().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -166,7 +166,7 @@ export function registerSandboxIoTools(
         "`truncated` when cut at `maxBytes`, or an `error`. Pass `fromLine`/" +
         "`toLine` (1-based, inclusive) for a slice of a big file. Binary " +
         "files: use `exec` with base64.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         paths: z.array(z.string().min(1)).min(1).max(READ_MAX_FILES),
         fromLine: z.number().int().min(1).optional(),
@@ -180,8 +180,8 @@ export function registerSandboxIoTools(
           .describe(
             `Per file (default ${READ_DEFAULT_MAX_BYTES}, max ${READ_MAX_BYTES}).`,
           ),
-      },
-      outputSchema: { files: z.array(z.object({}).passthrough()) },
+      }),
+      outputSchema: z.object({ files: z.array(z.object({}).passthrough()) }),
       // File content is untrusted input for the model.
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -237,7 +237,7 @@ export function registerSandboxIoTools(
         "Running processes are not restarted: use `manage_process` " +
         "action=restart if they need to reload. Binary files go in as " +
         "base64 with encoding=base64.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         files: z
           .array(
@@ -268,7 +268,7 @@ export function registerSandboxIoTools(
             }),
           )
           .min(1),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -299,7 +299,7 @@ export function registerSandboxIoTools(
         "returns before the process is ready: poll `get_sandbox`. `logs` " +
         "returns the most recent output (`truncated: true` when older " +
         "output was cut).",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         name: z.string().describe("Process name (from get_sandbox)"),
         action: z.enum(["start", "stop", "restart", "logs"]),
@@ -312,7 +312,7 @@ export function registerSandboxIoTools(
             `action=logs only: trailing characters to return (default ` +
               `${LOGS_DEFAULT_MAX_CHARS}).`,
           ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -356,7 +356,7 @@ export function registerSandboxIoTools(
         "requires an Atelier login; `auth: none` makes it open to anyone " +
         "with the link: only when asked for. On the local Docker backend " +
         "nothing is exposed and no `url` is returned.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         name: z
           .string()
@@ -368,7 +368,7 @@ export function registerSandboxIoTools(
           .enum(["forward", "none"])
           .optional()
           .describe("forward (default): login required. none: public."),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,

@@ -3,7 +3,7 @@
  * one to boot, running commands and the coding agent's turns in it, and
  * destroying it, or the ones a dead job left.
  */
-import type { Atelier } from "./atelier.ts";
+import { type Atelier, type McpTask, resultData } from "./atelier.ts";
 import { type Job, sleep } from "./job.ts";
 
 /** The home of `dev`, the user Atelier runs a sandbox's agent as, and where it
@@ -19,6 +19,10 @@ const DESTROY_WAIT_MS = 5 * 60_000;
  * taken for dead: an agent process that dies at its start (its harness never
  * says so) leaves the task running until the deadline otherwise. */
 const START_TIMEOUT_MS = 5 * 60_000;
+
+/** How often a turn run as an MCP task is polled when the server names no
+ * interval. */
+const TASK_POLL_MS = 5_000;
 
 /** The agent's task, as `send_prompt` and `get_task` return it. */
 interface Task {
@@ -81,7 +85,7 @@ export interface Sandboxes {
  * this job couldn't, in the warning it gets.
  */
 export function sandboxes(
-  atelier: Pick<Atelier, "call">,
+  atelier: Pick<Atelier, "call" | "start" | "getTask" | "cancelTask">,
   job: Pick<Job, "log" | "warn">,
   leftover: string,
   options: { startTimeoutMs?: number; pollSeconds?: number } = {},
@@ -175,45 +179,14 @@ export function sandboxes(
 
     async runTurn(target, prompt, deadline, label = "agent") {
       const sent = Date.now();
-      let task = await atelier.call<Task>("send_prompt", {
+      const answer = await atelier.start<Task>("send_prompt", {
         ...target,
         prompt,
       });
-      let logged = 0;
-      let started = false;
-      const cancel = () =>
-        atelier
-          .call("manage_task", { taskId: task.taskId, action: "cancel" })
-          .catch(() => {});
-      while (task.status === "running") {
-        if (Date.now() > deadline.at) {
-          await cancel();
-          throw new Error(
-            `the ${label} took longer than ${deadline.minutes} minutes`,
-          );
-        }
-        task = await atelier.call<Task>("get_task", {
-          taskId: task.taskId,
-          waitSeconds: pollSeconds,
-        });
-        // The job's log tells what the agent did: each tool call once (the
-        // list only comes with a running turn).
-        const calls = task.turn.toolCalls ?? [];
-        started ||= calls.length > 0 || Boolean(task.turn.reply);
-        if (
-          !started &&
-          task.status === "running" &&
-          Date.now() - sent > startTimeoutMs
-        ) {
-          await cancel();
-          throw new Error(
-            `the ${label} never started: no tool call and no reply in ${Math.round(startTimeoutMs / 60_000)} minutes (its agent process may have died)`,
-          );
-        }
-        for (const call of calls.slice(logged))
-          log(`${label}: ${call.title.replaceAll("\n", " ").slice(0, 160)}`);
-        logged = Math.max(logged, calls.length);
-      }
+      const task =
+        "task" in answer
+          ? await followTask(answer.task, sent, deadline, label)
+          : await pollTask(answer.data, sent, deadline, label);
       if (task.status !== "idle")
         throw new Error(
           `the ${label}'s task is ${task.status}: ${task.turn.error ?? ""}`,
@@ -222,4 +195,95 @@ export function sandboxes(
       return task;
     },
   };
+
+  /** The turn as the server runs it for a 2026-07-28 client: an MCP task,
+   * polled at the interval it names. What the agent does is its
+   * `statusMessage` (the tool call in progress, else its narration). */
+  async function followTask(
+    mcpTask: McpTask,
+    sent: number,
+    deadline: Deadline,
+    label: string,
+  ): Promise<Task> {
+    let task = mcpTask;
+    let shown: string | undefined;
+    const cancel = () => atelier.cancelTask(task.taskId).catch(() => {});
+    while (task.status === "working" || task.status === "input_required") {
+      if (Date.now() > deadline.at) {
+        await cancel();
+        throw new Error(
+          `the ${label} took longer than ${deadline.minutes} minutes`,
+        );
+      }
+      if (!task.statusMessage && Date.now() - sent > startTimeoutMs) {
+        await cancel();
+        throw new Error(neverStarted(label));
+      }
+      if (task.statusMessage && task.statusMessage !== shown) {
+        shown = task.statusMessage;
+        log(`${label}: ${shown.replaceAll("\n", " ").slice(0, 160)}`);
+      }
+      await sleep(
+        Math.min(task.pollIntervalMs ?? TASK_POLL_MS, pollSeconds * 1000),
+      );
+      task = await atelier.getTask(task.taskId);
+    }
+    if (task.status !== "completed" || !task.result)
+      throw new Error(
+        `the ${label}'s task is ${task.status}: ${task.statusMessage ?? task.error?.message ?? ""}`,
+      );
+    // A failed turn is a tool error that still carries the task.
+    return task.result.isError
+      ? (JSON.parse(task.result.content?.[0]?.text ?? "{}") as Task)
+      : resultData<Task>("send_prompt", task.result);
+  }
+
+  /** The turn polled with `get_task`: a 2025-era server, or one that didn't
+   * run it as a task. */
+  async function pollTask(
+    sentTask: Task,
+    sent: number,
+    deadline: Deadline,
+    label: string,
+  ): Promise<Task> {
+    let task = sentTask;
+    let logged = 0;
+    let started = false;
+    const cancel = () =>
+      atelier
+        .call("manage_task", { taskId: task.taskId, action: "cancel" })
+        .catch(() => {});
+    while (task.status === "running") {
+      if (Date.now() > deadline.at) {
+        await cancel();
+        throw new Error(
+          `the ${label} took longer than ${deadline.minutes} minutes`,
+        );
+      }
+      task = await atelier.call<Task>("get_task", {
+        taskId: task.taskId,
+        waitSeconds: pollSeconds,
+      });
+      // The job's log tells what the agent did: each tool call once (the
+      // list only comes with a running turn).
+      const calls = task.turn.toolCalls ?? [];
+      started ||= calls.length > 0 || Boolean(task.turn.reply);
+      if (
+        !started &&
+        task.status === "running" &&
+        Date.now() - sent > startTimeoutMs
+      ) {
+        await cancel();
+        throw new Error(neverStarted(label));
+      }
+      for (const call of calls.slice(logged))
+        log(`${label}: ${call.title.replaceAll("\n", " ").slice(0, 160)}`);
+      logged = Math.max(logged, calls.length);
+    }
+    return task;
+  }
+
+  function neverStarted(label: string): string {
+    return `the ${label} never started: no tool call and no reply in ${Math.round(startTimeoutMs / 60_000)} minutes (its agent process may have died)`;
+  }
 }

@@ -18,7 +18,11 @@ import type { PrebuildRecord } from "@atelier/spec";
 import type { AuthUser, ControlContainer } from "../../../control/index.ts";
 import { OWNER_ID_METADATA } from "../../../shared/lib/git-attribution.ts";
 import type { ServerContainer } from "../../container.ts";
-import { connectMcp } from "./mcp.test-support.ts";
+import {
+  connectMcp,
+  connectModernMcp,
+  legacyTasks,
+} from "./mcp.test-support.ts";
 
 let dataDir: string;
 let control: ControlContainer;
@@ -227,10 +231,15 @@ async function connectAs(user: AuthUser) {
     images: fake.images,
   } as unknown as ServerContainer;
   const mcp = await connectMcp((server) =>
-    registerAdminTools(server, container, user),
+    registerAdminTools(server, container, user, legacyTasks()),
   );
   cleanups.push(() => mcp.close());
-  return { ...mcp, ...fake, jobs };
+  /** The same tools for a 2026-07-28 client with the Tasks extension. */
+  const modern = connectModernMcp((server, tasks) =>
+    registerAdminTools(server, container, user, tasks),
+  );
+  cleanups.push(() => modern.close());
+  return { ...mcp, ...fake, jobs, modern };
 }
 
 function addToolbox(
@@ -917,5 +926,81 @@ describe("admin tool surface", () => {
       "manage_images",
       "server_config",
     ]);
+  });
+});
+
+// ── as MCP tasks ────────────────────────────────────────────────────────────
+
+describe("builds as MCP tasks", () => {
+  test("manage_prebuilds create answers a task whose result is the prebuild", async () => {
+    const { modern } = await connectAs(newUser());
+    const { task } = await modern.call("manage_prebuilds", {
+      action: "create",
+      spec: { source: { image: "dev-base" } },
+    });
+    expect(task.taskId).toMatch(/^job_/);
+    expect(task.pollIntervalMs).toBe(5_000);
+    const done = await modern.settle(task.taskId);
+    expect(done.status).toBe("completed");
+    expect(JSON.parse(done.result.content[0].text)).toEqual({
+      status: "ready",
+      ref: "snap-new",
+    });
+  });
+
+  test("manage_images rebuild answers the build's task", async () => {
+    const { modern, images, jobs } = await connectAs(newUser());
+    let finish = () => {};
+    const built = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    // As `container.ts` bridges an image build into the jobs feed.
+    images.buildSeed = async (seed: string) => {
+      void jobs.track({ kind: "image-build", target: seed }, () => built);
+      return { name: seed, status: "building" };
+    };
+    const { task } = await modern.call("manage_images", {
+      action: "rebuild",
+      name: "dev-base",
+    });
+    expect(task.status).toBe("working");
+    finish();
+    const done = await modern.settle(task.taskId);
+    expect(JSON.parse(done.result.content[0].text)).toEqual({
+      name: "dev-base",
+      status: "ready",
+    });
+  });
+
+  test("manage_toolbox capture answers a task whose result is the version", async () => {
+    const owner = newUser();
+    const tb = addToolbox(personalOrgOf(owner), "tasked", false, {
+      paths: [".config/tool"],
+    });
+    const { modern } = await connectAs(owner);
+    const { task } = await modern.call("manage_toolbox", {
+      action: "capture",
+      id: tb.id,
+      sandboxId: "sbx-1",
+      note: "baseline",
+    });
+    const done = await modern.settle(task.taskId);
+    expect(JSON.parse(done.result.content[0].text)).toMatchObject({
+      id: tb.id,
+      label: 1,
+      private: true,
+    });
+  });
+
+  test("a job of the sandbox MCP is unknown here", async () => {
+    const { modern, jobs } = await connectAs(newUser());
+    const job = jobs.dispatch(
+      { kind: "sandbox-resume", target: "sbx-1" },
+      async () => undefined,
+    );
+    const { error } = await modern.rpc("tasks/get", {
+      taskId: `job_${job.id}`,
+    });
+    expect(error?.code).toBe(-32602);
   });
 });

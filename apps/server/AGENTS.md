@@ -28,7 +28,8 @@ src/
 └── api/        HTTP + MCP shell and the only wiring point (container.ts).
     ├── app/    Application layer under HTTP and MCP: SandboxOps, ToolboxOps.
     │           No routes, no MCP tools, no elysia.
-    └── mcp/    /mcp (13 sandbox tools) and /mcp/admin (4 admin tools).
+    └── mcp/    /mcp (13 sandbox tools) and /mcp/admin (4 admin tools), on
+                @modelcontextprotocol/server (SDK v2).
 ```
 
 Rules in one place: `scripts/check-boundaries.ts`. Run it with
@@ -48,6 +49,8 @@ Rules in one place: `scripts/check-boundaries.ts`. Run it with
 | Idle auto-pause | `api/idle-reaper.ts`, `runtime/activity.ts`, `control/modules/idle-policy/` |
 | Config keys and which are console-editable | `config/config.schema.ts`, `control/modules/server-config/registry.ts` |
 | Agent HTTP/WS client, token, timeouts | `runtime/agent/` (`agent.contract.ts` holds the shared constants) |
+| MCP routing: 2026-07-28 stateless vs 2025 sessions | `api/mcp/index.ts` |
+| MCP Tasks extension (`tasks/*`, `ServerExtension`) | `api/mcp/task-extension.ts`; job-backed tasks in `api/mcp/job-tasks.ts`; turn tasks in `api/mcp/tools/tasks.ts` |
 | Agent tasks and results | `sessions/task.service.ts`, `sessions/task-result.ts`, `api/sessions.routes.ts` |
 | Secrets resolution at boot | `control/enrichment.ts` (`resolveBootSpec`) |
 | Default org, server admin rule | `control/default-org.ts` |

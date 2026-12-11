@@ -17,7 +17,7 @@ export {
 export { createImageBuilder, ImageBuilderService } from "./registry/index.ts";
 export { resourceName } from "./resource-name.ts";
 export { RuntimeService } from "./runtime.service.ts";
-export type { JobRecord } from "./store.ts";
+export type { JobKind, JobRecord } from "./store.ts";
 export {
   DrizzleImageStore,
   DrizzleJobStore,
@@ -25,4 +25,5 @@ export {
   DrizzleSandboxToolsetRefStore,
   DrizzleSnapshotStore,
   DrizzleToolsetStore,
+  isJobTerminal,
 } from "./store.ts";

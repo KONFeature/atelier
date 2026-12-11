@@ -5,7 +5,7 @@
  * is the caller's own view, no lookup input needed.
  */
 import { toolboxArtifactName } from "@atelier/spec";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import { resolveOrgId } from "../../app/sandbox-ops.ts";
@@ -32,8 +32,8 @@ export function registerSystemTools(
         "lists the `selector`s `create_sandbox` takes (`autoInclude` ones " +
         "are applied anyway); `prebuilds` the newest ready-made snapshots " +
         "(`ref` goes in `spec.source.snapshot`, or just pass `repo`).",
-      inputSchema: {},
-      outputSchema: {
+      inputSchema: z.object({}),
+      outputSchema: z.object({
         id: z.string(),
         kind: z.enum(["human", "service"]),
         username: z.string(),
@@ -42,7 +42,7 @@ export function registerSystemTools(
         defaultImage: z.string(),
         toolboxes: z.array(z.object({}).passthrough()),
         prebuilds: z.array(z.object({}).passthrough()),
-      },
+      }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     safeTool("whoami", async () => {

@@ -9,6 +9,9 @@
  * (`pause`/`resume`/`snapshot`), never holding the call for minutes: MCP
  * clients commonly give up on a request around 60s, and a timed-out retry
  * must not boot a second sandbox. `get_sandbox` long-polls the outcome.
+ * A client with the MCP Tasks extension gets a task handle for the job
+ * instead, whose result is the outcome itself (for a boot, the sandbox as
+ * `get_sandbox` shows it).
  *
  * Outputs are projections for an agent, not the runtime's wire types: the
  * generated credentials (agent password, pod IP, ssh host keys), annotation
@@ -23,11 +26,11 @@ import {
   type SandboxIdleSummary,
   withCheckout,
 } from "@atelier/spec";
-import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import type { JobRecord } from "../../../runtime/index.ts";
-import { ValidationError } from "../../../shared/errors.ts";
+import { NotFoundError, ValidationError } from "../../../shared/errors.ts";
 import type { RepoSetupResult } from "../../app/repo-setup.ts";
 import { settledWithin } from "../../app/sandbox-ops.ts";
 import type { ServerContainer } from "../../container.ts";
@@ -36,6 +39,8 @@ import {
   requireSandboxAccess,
 } from "../../sandbox-guard.ts";
 import { rejectParams, safeTool, text } from "../format.ts";
+import { jobTaskId, jobTaskSource } from "../job-tasks.ts";
+import type { McpTasks } from "../task-extension.ts";
 import { parseSpec } from "../validate.ts";
 import { registerSandboxIoTools } from "./sandbox-io.ts";
 
@@ -140,11 +145,85 @@ export function registerSandboxTools(
   server: McpServer,
   container: ServerContainer,
   user: AuthUser,
+  mcpTasks: McpTasks,
 ): void {
   const { runtime, sandboxOps } = container;
   /** The access rule (control/sandbox-access.ts): a denied or unknown id is
    * a NOT_FOUND, like the HTTP routes. Every tool taking an id calls it. */
   const guard = (id: string) => requireSandboxAccess(container, user.id, id);
+  /** The sandbox as `get_sandbox` answers it, once it is up. */
+  const liveView = async (id: string) => {
+    guard(id);
+    return sandboxView(
+      await runtime.get(id),
+      false,
+      container.idle.summary(id),
+      setupView(sandboxOps.latestSetup(id)),
+    );
+  };
+  /** The sandbox a job made or woke, as `get_sandbox` shows it now. Once it
+   * can't be read (destroyed since, access lost), what the job's row
+   * recorded of it: a finished task never turns into an error. */
+  const madeView = async (id: string, job: JobRecord) => {
+    try {
+      return await liveView(id);
+    } catch (error) {
+      if (!(error instanceof NotFoundError)) throw error;
+      const recorded = (job.result ?? {}) as {
+        id?: string;
+        urls?: RawUrl[];
+        warnings?: string[];
+      };
+      const { urls, ssh } = splitUrls(recorded.urls ?? []);
+      return {
+        id: recorded.id ?? id,
+        urls,
+        ...(ssh ? { ssh } : {}),
+        ...(recorded.warnings ? { warnings: recorded.warnings } : {}),
+      };
+    }
+  };
+  const snapshotRef = (job: JobRecord) =>
+    (job.result as { ref?: string } | undefined)?.ref;
+
+  // What each job-backed call answers as a task, once its job succeeded.
+  mcpTasks.addSource(
+    jobTaskSource(container, user, {
+      "sandbox-create": {
+        result: async (job) => {
+          const forkOf = job.metadata?.forkOf;
+          return text({
+            ...(await madeView(job.metadata?.sandboxId ?? "", job)),
+            ...(forkOf ? { forkOf } : {}),
+          });
+        },
+      },
+      "sandbox-resume": {
+        result: async (job) => text(await madeView(job.target ?? "", job)),
+      },
+      "sandbox-pause": {
+        result: (job) =>
+          text({
+            id: job.target,
+            status: "paused",
+            snapshot: snapshotRef(job),
+          }),
+      },
+      "sandbox-snapshot": {
+        result: (job) => text({ id: job.target, snapshot: snapshotRef(job) }),
+      },
+    }),
+  );
+  /** `result` (a job's immediate answer), or with the Tasks extension the
+   * task for `jobId`. */
+  const answer = (
+    ctx: ServerContext,
+    jobId: string | undefined,
+    result: ReturnType<typeof text>,
+  ) =>
+    jobId && mcpTasks.offered(ctx)
+      ? mcpTasks.handle(jobTaskId(jobId), result)
+      : result;
 
   server.registerTool(
     "get_sandbox",
@@ -165,7 +244,7 @@ export function registerSandboxTools(
         "Without `id`: " +
         "`{sandboxes}`, newest first (id, status, name, repos, createdAt, " +
         "idle), optionally filtered by `status` and `metadata`.",
-      inputSchema: {
+      inputSchema: z.object({
         id: z
           .string()
           .optional()
@@ -202,12 +281,12 @@ export function registerSandboxTools(
           .describe(
             "With waitSeconds: the status to wait for (default running)",
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         id: z.string().optional(),
         status: z.string().optional(),
         sandboxes: z.array(z.object({}).passthrough()).optional(),
-      },
+      }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     safeTool(
@@ -287,13 +366,14 @@ export function registerSandboxTools(
       description:
         "Start booting a sandbox and return at once `{id, status: " +
         "'creating', jobId}` (a minute or more to boot). Then `get_sandbox` " +
-        "with `waitSeconds` and `until=running`. Pass `name` to make a " +
+        "with `waitSeconds` and `until=running` (with the Tasks extension " +
+        "you get a task to follow instead). Pass `name` to make a " +
         "retry safe: your existing sandbox with that name is returned " +
         "(`existing: true`) instead of a second one. Your org's secrets " +
         "and auto-included toolboxes apply automatically; see `whoami` for " +
         "images, toolboxes and prebuilds. Minimal: " +
         '`{"spec":{"source":{"image":"dev-base"}}}`.',
-      inputSchema: {
+      inputSchema: z.object({
         spec: z
           .record(z.string(), z.unknown())
           .describe(
@@ -356,13 +436,13 @@ export function registerSandboxTools(
             "Organization to run in (`orgs[].orgId` from `whoami`). " +
               "Default: `defaultOrgId`.",
           ),
-      },
-      outputSchema: {
+      }),
+      outputSchema: z.object({
         id: z.string(),
         status: z.string(),
         jobId: z.string().optional(),
         existing: z.boolean().optional(),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -372,10 +452,17 @@ export function registerSandboxTools(
     },
     safeTool(
       "create_sandbox",
-      async ({ spec, name, toolboxes, prebuild, repo, orgId }) => {
+      async ({ spec, name, toolboxes, prebuild, repo, orgId }, ctx) => {
         if (name) {
+          // Still booting: the retry follows the same job.
           const existing = sandboxOps.findNamed(user.id, name);
-          if (existing) return text({ ...existing, existing: true });
+          if (existing) {
+            return answer(
+              ctx,
+              existing.jobId,
+              text({ ...existing, existing: true }),
+            );
+          }
         }
         const annotations = spec.annotations;
         if (
@@ -405,11 +492,15 @@ export function registerSandboxTools(
           "CreateSandboxRequest",
         );
         const job = sandboxOps.startCreate(user, body);
-        return text({
-          id: job.metadata?.sandboxId,
-          status: "creating",
-          jobId: job.id,
-        });
+        return answer(
+          ctx,
+          job.id,
+          text({
+            id: job.metadata?.sandboxId,
+            status: "creating",
+            jobId: job.id,
+          }),
+        );
       },
     ),
   );
@@ -428,8 +519,10 @@ export function registerSandboxTools(
         "from idle auto-pause for `hours` (0 clears), within the server's " +
         "limit. pause/resume/snapshot wait up to `waitSeconds` and return " +
         "the result (`snapshot` ref, status); if still working you get " +
-        "`{id, status:'working', jobId}`: poll `get_sandbox` with `until`.",
-      inputSchema: {
+        "`{id, status:'working', jobId}`: poll `get_sandbox` with `until`. " +
+        "With the Tasks extension, fork/pause/resume/snapshot return a task " +
+        "to follow instead.",
+      inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         action: z.enum(["pause", "resume", "snapshot", "fork", "keep_awake"]),
         name: z
@@ -446,7 +539,7 @@ export function registerSandboxTools(
           "for pause/resume/snapshot to finish",
           String(LIFECYCLE_DEFAULT_WAIT_SECONDS),
         ),
-      },
+      }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -456,7 +549,7 @@ export function registerSandboxTools(
     },
     safeTool(
       "sandbox_lifecycle",
-      async ({ id, action, name, hours, waitSeconds }) => {
+      async ({ id, action, name, hours, waitSeconds }, ctx) => {
         guard(id);
         if (action !== "fork") rejectParams({ name }, "only applies to `fork`");
         if (action !== "keep_awake") {
@@ -482,12 +575,16 @@ export function registerSandboxTools(
           }
           case "fork": {
             const job = sandboxOps.startFork(user, id, { name });
-            return text({
-              id: job.metadata?.sandboxId,
-              status: "creating",
-              jobId: job.id,
-              forkOf: id,
-            });
+            return answer(
+              ctx,
+              job.id,
+              text({
+                id: job.metadata?.sandboxId,
+                status: "creating",
+                jobId: job.id,
+                forkOf: id,
+              }),
+            );
           }
           default: {
             const { job, done } = sandboxOps.startLifecycle(
@@ -495,6 +592,10 @@ export function registerSandboxTools(
               id,
               user.id,
             );
+            if (mcpTasks.offered(ctx)) {
+              const working = text({ id, status: "working", jobId: job.id });
+              return answer(ctx, job.id, working);
+            }
             const wait = (waitSeconds ?? LIFECYCLE_DEFAULT_WAIT_SECONDS) * 1000;
             const outcome = await settledWithin(done, wait);
             if (!outcome.settled) {
@@ -521,7 +622,7 @@ export function registerSandboxTools(
       title: "Destroy sandbox",
       description:
         "Delete a sandbox permanently and irreversibly, with no confirmation.",
-      inputSchema: { id: z.string().describe("Sandbox id") },
+      inputSchema: z.object({ id: z.string().describe("Sandbox id") }),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,

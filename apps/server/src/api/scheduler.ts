@@ -12,7 +12,7 @@ import { runDueToolboxRefreshes } from "./toolbox-refresh.ts";
 
 /** The `jobs` table is append-only (one row per long op forever), so keep a
  * bounded history: terminal rows older than a week are pruned. */
-const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const JOB_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
 function guarded(
   name: string,

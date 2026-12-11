@@ -16,7 +16,7 @@ packages/
 actions/
 ├── agent-review/  # public GitHub Action: PR reviews by an agent in a sandbox (its README.md)
 ├── agent-bump/    # public GitHub Action: scheduled dependency updates by an agent, as one PR (its README.md)
-└── shared/        # what both import by relative path: Atelier MCP client, GitHub client, sandbox and job helpers
+└── shared/        # what both import by relative path: Atelier MCP client (2026-07-28 and 2025-06-18), GitHub client, sandbox and job helpers
 infra/k8s/    # server + console manifests (infra/k8s/README.md); cluster infra is NOT deployed from this repo
 infra/nginx/  # console nginx config (SPA + reverse proxy to the server)
 scripts/      # bump-version.ts

@@ -289,6 +289,11 @@ export class AgentTaskService {
 
   // ── public API ─────────────────────────────────────────────────────────────
 
+  /** How long a task stays readable after its last prompt. */
+  get retentionMs(): number {
+    return this.retainMs;
+  }
+
   /** Open an agent session in the sandbox and start its first turn in the
    * background. Returns immediately; poll with {@link get}. */
   async dispatchTask(

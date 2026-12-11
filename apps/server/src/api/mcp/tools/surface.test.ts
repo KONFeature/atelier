@@ -9,7 +9,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import type { AuthUser } from "../../../control/index.ts";
 import type { ServerContainer } from "../../container.ts";
 import { registerAdminTools } from "./admin.ts";
-import { connectMcp } from "./mcp.test-support.ts";
+import { connectMcp, legacyTasks } from "./mcp.test-support.ts";
 import { registerSandboxTools } from "./sandbox.ts";
 import { registerSystemTools } from "./system.ts";
 import { registerTaskTools } from "./tasks.ts";
@@ -33,8 +33,8 @@ describe("MCP tool surface", () => {
   test("the sandbox MCP is exactly these 13 tools, in this order", async () => {
     const mcp = await surface((server) => {
       registerSystemTools(server, container, user);
-      registerSandboxTools(server, container, user);
-      registerTaskTools(server, container, user);
+      registerSandboxTools(server, container, user, legacyTasks());
+      registerTaskTools(server, container, user, legacyTasks());
     });
     expect(await mcp.toolNames()).toEqual([
       "whoami",
@@ -55,7 +55,7 @@ describe("MCP tool surface", () => {
 
   test("the admin MCP is exactly these 4 tools, in this order", async () => {
     const mcp = await surface((server) =>
-      registerAdminTools(server, container, user),
+      registerAdminTools(server, container, user, legacyTasks()),
     );
     expect(await mcp.toolNames()).toEqual([
       "manage_prebuilds",
@@ -68,9 +68,9 @@ describe("MCP tool surface", () => {
   test("every tool carries the full set of behaviour annotations", async () => {
     const mcp = await surface((server) => {
       registerSystemTools(server, container, user);
-      registerSandboxTools(server, container, user);
-      registerTaskTools(server, container, user);
-      registerAdminTools(server, container, user);
+      registerSandboxTools(server, container, user, legacyTasks());
+      registerTaskTools(server, container, user, legacyTasks());
+      registerAdminTools(server, container, user, legacyTasks());
     });
     for (const tool of await mcp.tools()) {
       const a = tool.annotations;
@@ -86,8 +86,8 @@ describe("MCP tool surface", () => {
   test("read tools declare an outputSchema; destructive ones are marked", async () => {
     const mcp = await surface((server) => {
       registerSystemTools(server, container, user);
-      registerSandboxTools(server, container, user);
-      registerTaskTools(server, container, user);
+      registerSandboxTools(server, container, user, legacyTasks());
+      registerTaskTools(server, container, user, legacyTasks());
     });
     const tools = new Map((await mcp.tools()).map((t) => [t.name, t]));
     for (const name of ["whoami", "get_sandbox", "get_task", "read_files"]) {

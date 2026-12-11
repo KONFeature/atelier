@@ -78,8 +78,14 @@ Server admins only (owners of the default org). Anyone else gets 403.
 | `manage_images` | List images and seeds, rebuild a seed, read build logs |
 | `server_config` | List, read and set the operational config keys |
 
-Tools return structured results with behaviour annotations. An unknown
-session id answers 404, so clients re-initialize after a deploy.
+Tools return structured results with behaviour annotations. Both URLs serve
+the 2026-07-28 MCP revision (stateless, no session) and the 2025 one. A
+2025-era session id that is unknown after a deploy answers 404, so those
+clients re-initialize. A 2026-07-28 client that declares the Tasks extension
+gets a task to follow with `tasks/get` from `send_prompt`, `create_sandbox`,
+`sandbox_lifecycle` (`fork`, `pause`, `resume`, `snapshot`) and the admin
+builds, instead of polling `get_task` or `get_sandbox`. See
+[docs/architecture.md](docs/architecture.md#tasks-extension).
 
 ## Agents on GitHub
 

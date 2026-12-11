@@ -14,24 +14,35 @@
  * data (secrets, toolboxes) is reachable from MCP exactly as it is from the
  * HTTP API.
  *
- * Sessions are kept in a map per endpoint (one stateful transport per
- * client), not a single global slot — required once callers carry distinct
- * identities: two developers' IDEs must not evict each other's session.
- * Still STATEFUL (`sessionIdGenerator` set): a stateless-mode experiment
- * caused a ~10s timeout-then-SSE-fallback in OpenCode's MCP client during
- * the `initialize → initialized → tools/list` handshake, so every session
- * keeps its own long-lived transport instance. Because sessions live in
- * memory, an unknown session id (a deploy, an idle eviction) answers 404:
- * the Streamable HTTP spec's cue for the client to initialize a new one.
+ * Two protocol eras on one URL, told apart per request by `isLegacyRequest`
+ * (a 2026-07-28 request carries the `_meta` envelope; nothing else does):
+ *  - 2026-07-28: stateless, one fresh `McpServer` per request
+ *    (`createMcpHandler`). No session, so a deploy or an idle eviction costs
+ *    the client nothing. Only this era may use the Tasks extension
+ *    (`tasks.ts`): SEP-2663 leaves it undefined on 2025-11-25.
+ *  - 2025-era (initialize handshake): sessions kept in a map per endpoint
+ *    (one stateful transport per client), not a single global slot, so two
+ *    developers' IDEs never evict each other's session. STATEFUL on purpose:
+ *    a stateless-mode experiment caused a ~10s timeout-then-SSE-fallback in
+ *    OpenCode's MCP client during the `initialize → initialized →
+ *    tools/list` handshake. Because sessions live in memory, an unknown
+ *    session id (a deploy, an idle eviction) answers 404: the Streamable
+ *    HTTP spec's cue for the client to initialize a new one.
  *
  * A 401 carries a `WWW-Authenticate` challenge pointing at the endpoint's
  * protected resource metadata (RFC 9728): how an MCP client finds Atelier's
  * OAuth authorization server from the URL alone (`api/oauth.routes.ts`).
  */
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  type AuthInfo,
+  createMcpHandler,
+  isInitializeRequest,
+  isLegacyRequest,
+  McpServer,
+  WebStandardStreamableHTTPServerTransport,
+} from "@modelcontextprotocol/server";
 import { Elysia } from "elysia";
+import { version } from "../../../package.json";
 import type { AuthSurface, AuthUser } from "../../control/index.ts";
 import { ForbiddenError } from "../../shared/errors.ts";
 import { isAuthBypassed } from "../../shared/lib/config.ts";
@@ -39,6 +50,7 @@ import { createChildLogger } from "../../shared/lib/logger.ts";
 import type { ServerContainer } from "../container.ts";
 import { publicBaseUrl } from "../oauth/base-url.ts";
 import { bearerChallenge } from "../oauth/challenge.ts";
+import { McpTasks } from "./task-extension.ts";
 import { registerAdminTools } from "./tools/admin.ts";
 import { registerSandboxTools } from "./tools/sandbox.ts";
 import { registerSystemTools } from "./tools/system.ts";
@@ -67,22 +79,46 @@ type RegisterTools = (
   server: McpServer,
   container: ServerContainer,
   user: AuthUser,
+  tasks: McpTasks,
 ) => void;
 
-const registerSandboxMcp: RegisterTools = (server, container, user) => {
+const registerSandboxMcp: RegisterTools = (server, container, user, tasks) => {
   registerSystemTools(server, container, user);
-  registerSandboxTools(server, container, user);
-  registerTaskTools(server, container, user);
+  registerSandboxTools(server, container, user, tasks);
+  registerTaskTools(server, container, user, tasks);
 };
 
+/** `modern`: a 2026-07-28 request, the only era the Tasks extension is
+ * defined on. */
 function createMcpServer(
   container: ServerContainer,
   user: AuthUser,
   register: RegisterTools,
+  era: "legacy" | "modern",
 ): McpServer {
-  const server = new McpServer({ name: "atelier-server", version: "0.1.0" });
-  register(server, container, user);
+  const tasks = new McpTasks(era === "modern");
+  const server = new McpServer(
+    { name: "atelier-server", version },
+    { extensions: era === "modern" ? [tasks.extension] : [] },
+  );
+  register(server, container, user, tasks);
   return server;
+}
+
+/** How the user `resolveMcpUser` authenticated reaches the per-request
+ * factory of the 2026-07-28 handler: the SDK passes `authInfo` through
+ * untouched (it never reads a token itself). */
+const USER_KEY = "atelierUser";
+
+function authInfoFor(user: AuthUser, token: string): AuthInfo {
+  return { token, clientId: user.id, scopes: [], extra: { [USER_KEY]: user } };
+}
+
+function userFrom(authInfo: AuthInfo | undefined): AuthUser {
+  const user = authInfo?.extra?.[USER_KEY] as AuthUser | undefined;
+  // Every request reaches the handler through the auth gate below.
+  if (!user) throw new Error("MCP request without an authenticated user");
+  return user;
 }
 
 function bearerFrom(request: Request): string | undefined {
@@ -146,6 +182,21 @@ export function createMcpRoutes(container: ServerContainer) {
 
 function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
   const sessions = new Map<string, McpSession>();
+  // 2026-07-28 traffic only (`legacy: "reject"`): the 2025 era keeps the
+  // sessionful transport below, which this handler has no equivalent for.
+  const modern = createMcpHandler(
+    ({ authInfo }) =>
+      createMcpServer(
+        container,
+        userFrom(authInfo),
+        endpoint.register,
+        "modern",
+      ),
+    {
+      legacy: "reject",
+      onerror: (error) => log.warn({ error }, "MCP request rejected"),
+    },
+  );
 
   function evictIdleSessions() {
     const now = Date.now();
@@ -199,6 +250,13 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
       }
 
       try {
+        if (!(await isLegacyRequest(request))) {
+          return await modern.fetch(request, {
+            // Tools read the user, never the token (local mode has none).
+            authInfo: authInfoFor(user, bearerFrom(request) ?? ""),
+          });
+        }
+
         const sessionId = request.headers.get("mcp-session-id");
         if (sessionId) {
           const session = sessions.get(sessionId);
@@ -232,7 +290,12 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
         if (request.method === "POST") {
           const body = await request.clone().json();
           if (isInitializeRequest(body)) {
-            const server = createMcpServer(container, user, endpoint.register);
+            const server = createMcpServer(
+              container,
+              user,
+              endpoint.register,
+              "legacy",
+            );
             // If `handleRequest` fails before the SDK fires
             // `onsessioninitialized`, the connected server is in no map and
             // nothing would ever close it — track registration so the catch

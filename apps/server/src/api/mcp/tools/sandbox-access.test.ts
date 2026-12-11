@@ -12,7 +12,7 @@ import type { SandboxSpec } from "@atelier/spec";
 import type { AuthUser, ControlContainer } from "../../../control/index.ts";
 import { config } from "../../../shared/lib/config.ts";
 import type { ServerContainer } from "../../container.ts";
-import { connectMcp } from "./mcp.test-support.ts";
+import { connectMcp, legacyTasks } from "./mcp.test-support.ts";
 
 // Auth bypass (mock/local) allows everything; the rule only bites here.
 process.env.ATELIER_SERVER_MODE = "production";
@@ -206,9 +206,9 @@ async function until(done: () => boolean) {
 async function as(user: AuthUser) {
   const container = fakeContainer();
   const mcp = await connectMcp((server) => {
-    registerSandboxTools(server, container, user);
-    registerTaskTools(server, container, user);
-    registerAdminTools(server, container, user);
+    registerSandboxTools(server, container, user, legacyTasks());
+    registerTaskTools(server, container, user, legacyTasks());
+    registerAdminTools(server, container, user, legacyTasks());
   });
   return mcp;
 }

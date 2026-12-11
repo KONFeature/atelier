@@ -2,12 +2,12 @@
  * The agent-task MCP tools driven end to end through a real MCP client/server
  * pair (in-memory transport): argument validation, the seconds→ms wait
  * conversion, error mapping, and per-user scoping. Task mechanics are covered
- * in `sessions/task.service.test.ts`; this is the binding.
+ * in `sessions/task.service.test.ts`; this is the binding. The last block
+ * is a 2026-07-28 client with the Tasks extension: one MCP task per turn.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport, McpServer } from "@modelcontextprotocol/server";
 import type { AuthUser } from "../../../control/index.ts";
 // Not the `sessions` barrel: it loads `agent-dispatch.ts`, whose idle TTL is
 // fixed at first load and must stay under `agent-dispatch.test.ts`'s control.
@@ -18,6 +18,7 @@ import {
   SESSION,
 } from "../../../sessions/task.test-support.ts";
 import type { ServerContainer } from "../../container.ts";
+import { connectModernMcp, legacyTasks } from "./mcp.test-support.ts";
 import { registerTaskTools } from "./tasks.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -42,6 +43,7 @@ async function connect(
       control: { canAccessSandbox: canAccess },
     } as unknown as ServerContainer,
     { id: userId } as AuthUser,
+    legacyTasks(),
   );
   const client = new Client({ name: "test-client", version: "0" });
   const [clientTransport, serverTransport] =
@@ -85,6 +87,7 @@ describe("agent task tools", () => {
         control: { canAccessSandbox: () => true },
       } as unknown as ServerContainer,
       { id: "u" } as AuthUser,
+      legacyTasks(),
     );
     const client = new Client({ name: "c", version: "0" });
     const [ct, st] = InMemoryTransport.createLinkedPair();
@@ -415,5 +418,139 @@ describe("agent task tools", () => {
     expect((await call("get_task", { taskId: data.taskId })).data.status).toBe(
       "running",
     );
+  });
+});
+
+/** A 2026-07-28 client bound to `userId` that declares the Tasks extension. */
+function connectModern(
+  tasks: AgentTaskService,
+  userId: string,
+  canAccess: () => boolean = () => true,
+) {
+  const mcp = connectModernMcp((server, mcpTasks) =>
+    registerTaskTools(
+      server,
+      {
+        tasks,
+        sandboxOps: { ensureRunning: async () => undefined },
+        runtime: { getLabels: () => ({ metadata: {}, annotations: {} }) },
+        control: { canAccessSandbox: canAccess },
+      } as unknown as ServerContainer,
+      { id: userId } as AuthUser,
+      mcpTasks,
+    ),
+  );
+  cleanups.push(() => mcp.close());
+  return mcp;
+}
+
+describe("agent turns as MCP tasks", () => {
+  test("send_prompt answers a task that tasks/get follows to the reply", async () => {
+    const { fake, tasks } = setup();
+    const mcp = connectModern(tasks, "user-1");
+
+    const { task } = await mcp.call("send_prompt", {
+      sandboxId: SANDBOX,
+      prompt: "summarise the repo",
+    });
+    expect(task).toMatchObject({ status: "working", pollIntervalMs: 5_000 });
+    expect(task.taskId).toMatch(/^tsk_[a-z0-9]+\.0$/);
+    expect(task.ttlMs).toBe(tasks.retentionMs);
+
+    // While it runs: what the agent is doing.
+    fake.toolCall("t1", "Read package.json", "in_progress");
+    const working = await mcp.rpc("tasks/get", { taskId: task.taskId });
+    expect(working.result).toMatchObject({
+      status: "working",
+      statusMessage: "Read package.json",
+    });
+
+    fake.toolCallDone("t1");
+    fake.say("It is a monorepo.");
+    fake.finish();
+    const done = await mcp.settle(task.taskId);
+    expect(done.status).toBe("completed");
+    expect(done.result.isError).toBeUndefined();
+    const view = JSON.parse(done.result.content[0].text);
+    expect(view).toMatchObject({ status: "idle", turnCount: 1 });
+    expect(view.turn.reply).toBe("It is a monorepo.");
+    // The same view a 2025 client gets from get_task.
+    expect(done.result.structuredContent).toEqual(view);
+
+    // A follow-up is the next turn's task; the first one keeps its result.
+    const agentTaskId = task.taskId.split(".")[0];
+    const followUp = await mcp.call("send_prompt", {
+      taskId: agentTaskId,
+      prompt: "uses bun?",
+    });
+    expect(followUp.task.taskId).toBe(`${agentTaskId}.1`);
+    const first = await mcp.rpc("tasks/get", { taskId: task.taskId });
+    expect(first.result.status).toBe("completed");
+  });
+
+  test("without the extension, send_prompt answers as before", async () => {
+    const { tasks } = setup();
+    const mcp = connectModern(tasks, "user-1");
+    const answer = await mcp.call(
+      "send_prompt",
+      { sandboxId: SANDBOX, prompt: "x" },
+      { tasks: false },
+    );
+    expect(answer.data).toMatchObject({ status: "running", turnCount: 1 });
+  });
+
+  test("tasks/cancel stops the turn; the agent task stays open", async () => {
+    const { fake, tasks } = setup();
+    const mcp = connectModern(tasks, "user-1");
+    const { task } = await mcp.call("send_prompt", {
+      sandboxId: SANDBOX,
+      prompt: "x",
+    });
+    const ack = await mcp.rpc("tasks/cancel", { taskId: task.taskId });
+    expect(ack.error).toBeUndefined();
+    expect(fake.state.cancelled).toBe(1);
+    expect((await mcp.settle(task.taskId)).status).toBe("cancelled");
+    // Cancelling an ended turn is acknowledged and does nothing.
+    expect(
+      (await mcp.rpc("tasks/cancel", { taskId: task.taskId })).error,
+    ).toBeUndefined();
+    expect(fake.state.cancelled).toBe(1);
+  });
+
+  test("a failed turn completes as a tool error", async () => {
+    const { fake, tasks } = setup();
+    const mcp = connectModern(tasks, "user-1");
+    const { task } = await mcp.call("send_prompt", {
+      sandboxId: SANDBOX,
+      prompt: "x",
+    });
+    fake.prompts.shift()?.reject(new Error("agent crashed"));
+    const done = await mcp.settle(task.taskId);
+    expect(done).toMatchObject({
+      status: "completed",
+      statusMessage: "agent crashed",
+    });
+    expect(done.result.isError).toBe(true);
+    expect(JSON.parse(done.result.content[0].text).turn.error).toBe(
+      "agent crashed",
+    );
+  });
+
+  test("a turn is the caller's alone, and only while they reach its sandbox", async () => {
+    const { tasks } = setup();
+    let access = true;
+    const owner = connectModern(tasks, "user-1", () => access);
+    const { task } = await owner.call("send_prompt", {
+      sandboxId: SANDBOX,
+      prompt: "x",
+    });
+    const other = connectModern(tasks, "user-2");
+    for (const method of ["tasks/get", "tasks/cancel"]) {
+      const { error } = await other.rpc(method, { taskId: task.taskId });
+      expect(error?.code).toBe(-32602);
+    }
+    access = false;
+    const { error } = await owner.rpc("tasks/get", { taskId: task.taskId });
+    expect(error?.code).toBe(-32602);
   });
 });

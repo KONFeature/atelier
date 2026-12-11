@@ -22,7 +22,7 @@
     "@atelier/spec": "workspace:*",
     "@elysiajs/cors": "^1.4.2",
     "@elysiajs/openapi": "^1.4.16",
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/server": "^2.5.0",
     "@sinclair/typebox": "^0.34.52",
     "drizzle-orm": "^0.45.4",
     "elysia": "^1.4.30",
@@ -34,6 +34,8 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.5.0",
+    "@modelcontextprotocol/ext-tasks": "^0.2.3",
     "@types/bun": "^1.4.4",
     "@types/ssh2": "^1.15.6",
     "drizzle-kit": "^0.31.11",
