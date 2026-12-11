@@ -50,6 +50,7 @@ import { createChildLogger } from "../../shared/lib/logger.ts";
 import type { ServerContainer } from "../container.ts";
 import { publicBaseUrl } from "../oauth/base-url.ts";
 import { bearerChallenge } from "../oauth/challenge.ts";
+import { McpTasks } from "./task-extension.ts";
 import { registerAdminTools } from "./tools/admin.ts";
 import { registerSandboxTools } from "./tools/sandbox.ts";
 import { registerSystemTools } from "./tools/system.ts";
@@ -78,21 +79,29 @@ type RegisterTools = (
   server: McpServer,
   container: ServerContainer,
   user: AuthUser,
+  tasks: McpTasks,
 ) => void;
 
-const registerSandboxMcp: RegisterTools = (server, container, user) => {
+const registerSandboxMcp: RegisterTools = (server, container, user, tasks) => {
   registerSystemTools(server, container, user);
-  registerSandboxTools(server, container, user);
-  registerTaskTools(server, container, user);
+  registerSandboxTools(server, container, user, tasks);
+  registerTaskTools(server, container, user, tasks);
 };
 
+/** `modern`: a 2026-07-28 request, the only era the Tasks extension is
+ * defined on. */
 function createMcpServer(
   container: ServerContainer,
   user: AuthUser,
   register: RegisterTools,
+  era: "legacy" | "modern",
 ): McpServer {
-  const server = new McpServer({ name: "atelier-server", version });
-  register(server, container, user);
+  const tasks = new McpTasks(era === "modern");
+  const server = new McpServer(
+    { name: "atelier-server", version },
+    { extensions: era === "modern" ? [tasks.extension] : [] },
+  );
+  register(server, container, user, tasks);
   return server;
 }
 
@@ -177,7 +186,12 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
   // sessionful transport below, which this handler has no equivalent for.
   const modern = createMcpHandler(
     ({ authInfo }) =>
-      createMcpServer(container, userFrom(authInfo), endpoint.register),
+      createMcpServer(
+        container,
+        userFrom(authInfo),
+        endpoint.register,
+        "modern",
+      ),
     {
       legacy: "reject",
       onerror: (error) => log.warn({ error }, "MCP request rejected"),
@@ -275,7 +289,12 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
         if (request.method === "POST") {
           const body = await request.clone().json();
           if (isInitializeRequest(body)) {
-            const server = createMcpServer(container, user, endpoint.register);
+            const server = createMcpServer(
+              container,
+              user,
+              endpoint.register,
+              "legacy",
+            );
             // If `handleRequest` fails before the SDK fires
             // `onsessioninitialized`, the connected server is in no map and
             // nothing would ever close it — track registration so the catch

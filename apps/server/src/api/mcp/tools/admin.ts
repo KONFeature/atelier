@@ -10,6 +10,8 @@
  * `manage_toolbox` `action=refresh` runs a toolbox's update commands on the
  * server and returns at once; the outcome lands in `list` as `refresh.last`.
  * `manage_prebuilds` `create`/`refresh` return at once with a `jobId` too.
+ * A client with the MCP Tasks extension gets a task handle for those jobs
+ * (and for an image build, a toolbox capture), whose result is the outcome.
  */
 import {
   type PrebuildRecord,
@@ -20,7 +22,7 @@ import {
   type ToolboxVersion,
   toolboxArtifactName,
 } from "@atelier/spec";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import { NotFoundError, ValidationError } from "../../../shared/errors.ts";
@@ -32,7 +34,12 @@ import {
   startToolboxRefresh,
 } from "../../toolbox-refresh.ts";
 import { keepTail, safeTool, text } from "../format.ts";
+import { jobTaskId, jobTaskSource } from "../job-tasks.ts";
+import type { McpTasks } from "../task-extension.ts";
 import { parseSpec } from "../validate.ts";
+
+/** A bake or a build takes minutes. */
+const BUILD_POLL_MS = 5_000;
 
 /** The tail of an image build log returned by `manage_images`. */
 const LOG_CHARS = 8_000;
@@ -225,10 +232,71 @@ export function registerAdminTools(
   server: McpServer,
   container: ServerContainer,
   user: AuthUser,
+  mcpTasks: McpTasks,
 ): void {
   const { runtime, control, toolboxOps, sandboxOps, images } = container;
   const isRefreshing = (toolboxId: string) =>
     activeRefreshJob(container, toolboxId) !== undefined;
+
+  // What each job-backed call answers as a task, once its job succeeded.
+  mcpTasks.addSource(
+    jobTaskSource(container, user, {
+      prebuild: {
+        pollIntervalMs: BUILD_POLL_MS,
+        result: (job) => {
+          const ref = (job.result as { ref?: string } | undefined)?.ref;
+          const baked = runtime.listPrebuilds().find((p) => p.ref === ref);
+          return text({
+            status: "ready",
+            ...(baked ? prebuildView(baked) : { ref }),
+          });
+        },
+      },
+      "image-build": {
+        pollIntervalMs: BUILD_POLL_MS,
+        result: (job) => {
+          const image = images.getImage(job.target ?? "");
+          if (!image) throw new NotFoundError("Image", job.target ?? "");
+          return text({
+            name: image.name,
+            status: image.status,
+            ...(image.ref ? { ref: image.ref } : {}),
+          });
+        },
+      },
+      "toolbox-refresh": {
+        pollIntervalMs: BUILD_POLL_MS,
+        result: (job) =>
+          text({
+            id: job.metadata?.toolboxId,
+            ...(job.result as Record<string, unknown> | undefined),
+          }),
+      },
+      "toolset-capture": {
+        pollIntervalMs: BUILD_POLL_MS,
+        result: (job) => {
+          const version = job.result as ToolboxVersion;
+          return text({
+            id: job.metadata?.toolboxId,
+            versionId: version.id,
+            label: version.label,
+            ref: version.ref,
+            private: true,
+          });
+        },
+      },
+    }),
+  );
+  /** `result` (a job's immediate answer), or with the Tasks extension the
+   * task for `jobId`. */
+  const answer = (
+    ctx: ServerContext,
+    jobId: string | undefined,
+    result: ReturnType<typeof text>,
+  ) =>
+    jobId && mcpTasks.offered(ctx)
+      ? mcpTasks.handle(jobTaskId(jobId), result)
+      : result;
 
   // ── prebuilds ────────────────────────────────────────────────────────
   server.registerTool(
@@ -288,48 +356,60 @@ export function registerAdminTools(
         openWorldHint: false,
       },
     },
-    safeTool("manage_prebuilds", async ({ action, repo, spec, ref, force }) => {
-      switch (action) {
-        case "list":
-          return text({
-            prebuilds: runtime
-              .listPrebuilds()
-              .filter(
-                (p) =>
-                  !repo || p.spec?.repos?.some((r) => r.url.includes(repo)),
-              )
-              .map(prebuildView),
-          });
-        case "create": {
-          if (!spec) {
-            throw new ValidationError("action=create requires `spec`");
+    safeTool(
+      "manage_prebuilds",
+      async ({ action, repo, spec, ref, force }, ctx) => {
+        switch (action) {
+          case "list":
+            return text({
+              prebuilds: runtime
+                .listPrebuilds()
+                .filter(
+                  (p) =>
+                    !repo || p.spec?.repos?.some((r) => r.url.includes(repo)),
+                )
+                .map(prebuildView),
+            });
+          case "create": {
+            if (!spec) {
+              throw new ValidationError("action=create requires `spec`");
+            }
+            const prebuildSpec = parseSpec(
+              PrebuildSpecSchema,
+              spec,
+              "PrebuildSpec",
+            );
+            const job = sandboxOps.startPrebuild(user, prebuildSpec, { force });
+            return answer(
+              ctx,
+              job.id,
+              text({ jobId: job.id, status: "started" }),
+            );
           }
-          const prebuildSpec = parseSpec(
-            PrebuildSpecSchema,
-            spec,
-            "PrebuildSpec",
-          );
-          const job = sandboxOps.startPrebuild(user, prebuildSpec, { force });
-          return text({ jobId: job.id, status: "started" });
-        }
-        case "refresh": {
-          if (!ref) throw new ValidationError("action=refresh requires `ref`");
-          const recipe = runtime.listPrebuilds().find((p) => p.ref === ref);
-          if (!recipe) throw new NotFoundError("Prebuild", ref);
-          if (!recipe.spec) {
-            throw new ValidationError(`prebuild ${ref} has no stored recipe`);
+          case "refresh": {
+            if (!ref)
+              throw new ValidationError("action=refresh requires `ref`");
+            const recipe = runtime.listPrebuilds().find((p) => p.ref === ref);
+            if (!recipe) throw new NotFoundError("Prebuild", ref);
+            if (!recipe.spec) {
+              throw new ValidationError(`prebuild ${ref} has no stored recipe`);
+            }
+            const job = sandboxOps.startPrebuild(user, recipe.spec, {
+              force: true,
+            });
+            return answer(
+              ctx,
+              job.id,
+              text({ ref, jobId: job.id, status: "started" }),
+            );
           }
-          const job = sandboxOps.startPrebuild(user, recipe.spec, {
-            force: true,
-          });
-          return text({ ref, jobId: job.id, status: "started" });
+          case "delete":
+            if (!ref) throw new ValidationError("action=delete requires `ref`");
+            await runtime.deletePrebuild(ref);
+            return text({ ref, status: "deleted" });
         }
-        case "delete":
-          if (!ref) throw new ValidationError("action=delete requires `ref`");
-          await runtime.deletePrebuild(ref);
-          return text({ ref, status: "deleted" });
-      }
-    }),
+      },
+    ),
   );
 
   // ── toolboxes (+ versions — the toolset merge point) ──────────────────
@@ -446,21 +526,24 @@ export function registerAdminTools(
     },
     safeTool(
       "manage_toolbox",
-      async ({
-        action,
-        owner,
-        detail,
-        id,
-        config,
-        sandboxId,
-        note,
-        versionId,
-        from,
-        to,
-        toolboxIds,
-        secretIds,
-        dryRun,
-      }) => {
+      async (
+        {
+          action,
+          owner,
+          detail,
+          id,
+          config,
+          sandboxId,
+          note,
+          versionId,
+          from,
+          to,
+          toolboxIds,
+          secretIds,
+          dryRun,
+        },
+        ctx,
+      ) => {
         const roles = rolesOf(control, user.id);
 
         if (action === "list") {
@@ -562,11 +645,16 @@ export function registerAdminTools(
               trigger: "manual",
               userId: user.id,
             });
-            return text({
-              id,
-              jobId: job.id,
-              status: started ? "started" : "already-running",
-            });
+            // Already running: the task follows the refresh in flight.
+            return answer(
+              ctx,
+              job.id,
+              text({
+                id,
+                jobId: job.id,
+                status: started ? "started" : "already-running",
+              }),
+            );
           }
 
           case "pin_version": {
@@ -597,6 +685,17 @@ export function registerAdminTools(
             if (!sandboxId || !note) {
               throw new ValidationError(
                 "action=capture requires `sandboxId` and `note`",
+              );
+            }
+            if (mcpTasks.offered(ctx)) {
+              const job = toolboxOps.startCapture(user.id, id, {
+                sandboxId,
+                description: note,
+              });
+              return answer(
+                ctx,
+                job.id,
+                text({ id, jobId: job.id, status: "started" }),
               );
             }
             const version = await toolboxOps.captureAndWait(user.id, id, {
@@ -653,7 +752,7 @@ export function registerAdminTools(
         openWorldHint: true,
       },
     },
-    safeTool("manage_images", async ({ action, name, force }) => {
+    safeTool("manage_images", async ({ action, name, force }, ctx) => {
       switch (action) {
         case "list":
           return text({
@@ -675,7 +774,18 @@ export function registerAdminTools(
           if (!name)
             throw new ValidationError("action=rebuild requires `name`");
           const record = await images.buildSeed(name, { force });
-          return text({ name: record.name, status: record.status });
+          // The build's job, tracked when it started (`container.ts`).
+          const job =
+            record.status === "building"
+              ? container.jobs.findActive(
+                  (j) => j.kind === "image-build" && j.target === record.name,
+                )
+              : undefined;
+          return answer(
+            ctx,
+            job?.id,
+            text({ name: record.name, status: record.status }),
+          );
         }
         case "logs": {
           if (!name) throw new ValidationError("action=logs requires `name`");

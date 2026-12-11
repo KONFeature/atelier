@@ -68,7 +68,7 @@ function modernClient() {
  * each response carries. */
 function recordSessions(ids: (string | null)[]) {
   return async (url: string | URL, init?: RequestInit) => {
-    const res = await handle(new Request(url, init));
+    const res = await handle(new Request(String(url), init));
     ids.push(res.headers.get("mcp-session-id"));
     return res;
   };

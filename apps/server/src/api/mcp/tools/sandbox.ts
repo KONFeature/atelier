@@ -9,6 +9,9 @@
  * (`pause`/`resume`/`snapshot`), never holding the call for minutes: MCP
  * clients commonly give up on a request around 60s, and a timed-out retry
  * must not boot a second sandbox. `get_sandbox` long-polls the outcome.
+ * A client with the MCP Tasks extension gets a task handle for the job
+ * instead, whose result is the outcome itself (for a boot, the sandbox as
+ * `get_sandbox` shows it).
  *
  * Outputs are projections for an agent, not the runtime's wire types: the
  * generated credentials (agent password, pod IP, ssh host keys), annotation
@@ -23,7 +26,7 @@ import {
   type SandboxIdleSummary,
   withCheckout,
 } from "@atelier/spec";
-import type { McpServer } from "@modelcontextprotocol/server";
+import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import type { JobRecord } from "../../../runtime/index.ts";
@@ -36,6 +39,8 @@ import {
   requireSandboxAccess,
 } from "../../sandbox-guard.ts";
 import { rejectParams, safeTool, text } from "../format.ts";
+import { jobTaskId, jobTaskSource } from "../job-tasks.ts";
+import type { McpTasks } from "../task-extension.ts";
 import { parseSpec } from "../validate.ts";
 import { registerSandboxIoTools } from "./sandbox-io.ts";
 
@@ -140,11 +145,63 @@ export function registerSandboxTools(
   server: McpServer,
   container: ServerContainer,
   user: AuthUser,
+  mcpTasks: McpTasks,
 ): void {
   const { runtime, sandboxOps } = container;
   /** The access rule (control/sandbox-access.ts): a denied or unknown id is
    * a NOT_FOUND, like the HTTP routes. Every tool taking an id calls it. */
   const guard = (id: string) => requireSandboxAccess(container, user.id, id);
+  /** The sandbox as `get_sandbox` answers it, once it is up. */
+  const liveView = async (id: string) => {
+    guard(id);
+    return sandboxView(
+      await runtime.get(id),
+      false,
+      container.idle.summary(id),
+      setupView(sandboxOps.latestSetup(id)),
+    );
+  };
+  const snapshotRef = (job: JobRecord) =>
+    (job.result as { ref?: string } | undefined)?.ref;
+
+  // What each job-backed call answers as a task, once its job succeeded.
+  mcpTasks.addSource(
+    jobTaskSource(container, user, {
+      "sandbox-create": {
+        result: async (job) => {
+          const forkOf = job.metadata?.forkOf;
+          return text({
+            ...(await liveView(job.metadata?.sandboxId ?? "")),
+            ...(forkOf ? { forkOf } : {}),
+          });
+        },
+      },
+      "sandbox-resume": {
+        result: async (job) => text(await liveView(job.target ?? "")),
+      },
+      "sandbox-pause": {
+        result: (job) =>
+          text({
+            id: job.target,
+            status: "paused",
+            snapshot: snapshotRef(job),
+          }),
+      },
+      "sandbox-snapshot": {
+        result: (job) => text({ id: job.target, snapshot: snapshotRef(job) }),
+      },
+    }),
+  );
+  /** `result` (a job's immediate answer), or with the Tasks extension the
+   * task for `jobId`. */
+  const answer = (
+    ctx: ServerContext,
+    jobId: string | undefined,
+    result: ReturnType<typeof text>,
+  ) =>
+    jobId && mcpTasks.offered(ctx)
+      ? mcpTasks.handle(jobTaskId(jobId), result)
+      : result;
 
   server.registerTool(
     "get_sandbox",
@@ -372,10 +429,17 @@ export function registerSandboxTools(
     },
     safeTool(
       "create_sandbox",
-      async ({ spec, name, toolboxes, prebuild, repo, orgId }) => {
+      async ({ spec, name, toolboxes, prebuild, repo, orgId }, ctx) => {
         if (name) {
+          // Still booting: the retry follows the same job.
           const existing = sandboxOps.findNamed(user.id, name);
-          if (existing) return text({ ...existing, existing: true });
+          if (existing) {
+            return answer(
+              ctx,
+              existing.jobId,
+              text({ ...existing, existing: true }),
+            );
+          }
         }
         const annotations = spec.annotations;
         if (
@@ -405,11 +469,15 @@ export function registerSandboxTools(
           "CreateSandboxRequest",
         );
         const job = sandboxOps.startCreate(user, body);
-        return text({
-          id: job.metadata?.sandboxId,
-          status: "creating",
-          jobId: job.id,
-        });
+        return answer(
+          ctx,
+          job.id,
+          text({
+            id: job.metadata?.sandboxId,
+            status: "creating",
+            jobId: job.id,
+          }),
+        );
       },
     ),
   );
@@ -456,7 +524,7 @@ export function registerSandboxTools(
     },
     safeTool(
       "sandbox_lifecycle",
-      async ({ id, action, name, hours, waitSeconds }) => {
+      async ({ id, action, name, hours, waitSeconds }, ctx) => {
         guard(id);
         if (action !== "fork") rejectParams({ name }, "only applies to `fork`");
         if (action !== "keep_awake") {
@@ -482,12 +550,16 @@ export function registerSandboxTools(
           }
           case "fork": {
             const job = sandboxOps.startFork(user, id, { name });
-            return text({
-              id: job.metadata?.sandboxId,
-              status: "creating",
-              jobId: job.id,
-              forkOf: id,
-            });
+            return answer(
+              ctx,
+              job.id,
+              text({
+                id: job.metadata?.sandboxId,
+                status: "creating",
+                jobId: job.id,
+                forkOf: id,
+              }),
+            );
           }
           default: {
             const { job, done } = sandboxOps.startLifecycle(
@@ -495,6 +567,10 @@ export function registerSandboxTools(
               id,
               user.id,
             );
+            if (mcpTasks.offered(ctx)) {
+              const working = text({ id, status: "working", jobId: job.id });
+              return answer(ctx, job.id, working);
+            }
             const wait = (waitSeconds ?? LIFECYCLE_DEFAULT_WAIT_SECONDS) * 1000;
             const outcome = await settledWithin(done, wait);
             if (!outcome.settled) {

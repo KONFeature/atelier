@@ -19,7 +19,11 @@ import type { SandboxSpec } from "@atelier/spec";
 import type { AuthUser, ControlContainer } from "../../../control/index.ts";
 import { buildGitAttributionFiles } from "../../../shared/lib/git-attribution.ts";
 import type { ServerContainer } from "../../container.ts";
-import { connectMcp } from "./mcp.test-support.ts";
+import {
+  connectMcp,
+  connectModernMcp,
+  legacyTasks,
+} from "./mcp.test-support.ts";
 
 let dataDir: string;
 let control: ControlContainer;
@@ -340,11 +344,19 @@ async function setup(options: { serviceAccount?: boolean } = {}) {
     toolboxOps,
   } as unknown as ServerContainer;
   const mcp = await connectMcp((server) => {
-    registerSandboxTools(server, container, user);
+    registerSandboxTools(server, container, user, legacyTasks());
     registerSystemTools(server, container, user);
   });
   cleanups.push(() => mcp.close());
-  return { ...mcp, fake, user, jobs };
+  /** The same tools for a 2026-07-28 client with the Tasks extension. */
+  const modernAs = (as: AuthUser) => {
+    const modern = connectModernMcp((server, tasks) =>
+      registerSandboxTools(server, container, as, tasks),
+    );
+    cleanups.push(() => modern.close());
+    return modern;
+  };
+  return { ...mcp, fake, user, jobs, modern: modernAs(user), modernAs };
 }
 
 describe("create_sandbox", () => {
@@ -1278,5 +1290,113 @@ describe("expose_port", () => {
     );
     expect(rejected).toBe(true);
     expect(fake.calls.ports).toHaveLength(0);
+  });
+});
+
+describe("slow calls as MCP tasks", () => {
+  test("create_sandbox answers a task whose result is the sandbox, up", async () => {
+    const { fake, modern } = await setup();
+    const release = fake.holdCreate();
+    const { task } = await modern.call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+      name: "tasked",
+    });
+    expect(task).toMatchObject({ status: "working", pollIntervalMs: 2_000 });
+    expect(task.taskId).toMatch(/^job_[a-z0-9]+$/);
+    // A retry by name while it boots follows the same job.
+    const retry = await modern.call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+      name: "tasked",
+    });
+    expect(retry.task.taskId).toBe(task.taskId);
+
+    release();
+    const done = await modern.settle(task.taskId);
+    expect(done.status).toBe("completed");
+    const sandbox = JSON.parse(done.result.content[0].text);
+    expect(sandbox).toMatchObject({ id: "sbx-1", status: "running" });
+    expect(sandbox.urls).toEqual([
+      { name: "app", url: "https://app-sbx-1.example.test", ready: true },
+    ]);
+    expect(done.result.content[0].text).not.toContain(SECRET);
+  });
+
+  test("a boot that fails completes as a tool error", async () => {
+    const { fake, modern } = await setup();
+    fake.runtime.create = async () => {
+      throw new Error("no capacity left");
+    };
+    const { task } = await modern.call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+    });
+    const done = await modern.settle(task.taskId);
+    expect(done).toMatchObject({
+      status: "completed",
+      statusMessage: "no capacity left",
+    });
+    expect(done.result.isError).toBe(true);
+    expect(JSON.parse(done.result.content[0].text)).toEqual({
+      error: "JOB_FAILED",
+      message: "no capacity left",
+    });
+  });
+
+  test("pause, resume, snapshot and fork answer tasks with their outcome", async () => {
+    const { modern } = await setup();
+    const outcome = async (args: Record<string, unknown>) => {
+      const { task } = await modern.call("sandbox_lifecycle", {
+        id: "sbx-1",
+        ...args,
+      });
+      const done = await modern.settle(task.taskId);
+      expect(done.status).toBe("completed");
+      return JSON.parse(done.result.content[0].text);
+    };
+    expect(await outcome({ action: "pause" })).toEqual({
+      id: "sbx-1",
+      status: "paused",
+      snapshot: "snap-1",
+    });
+    expect(await outcome({ action: "snapshot" })).toEqual({
+      id: "sbx-1",
+      snapshot: "snap-2",
+    });
+    expect(await outcome({ action: "resume" })).toMatchObject({
+      id: "sbx-1",
+      status: "running",
+    });
+    expect(await outcome({ action: "fork", name: "copy" })).toMatchObject({
+      status: "running",
+      forkOf: "sbx-1",
+    });
+    // keep_awake is instant: no task.
+    const awake = await modern.call("sandbox_lifecycle", {
+      id: "sbx-1",
+      action: "keep_awake",
+      hours: 1,
+    });
+    expect(awake.task).toBeUndefined();
+  });
+
+  test("tasks/cancel is acknowledged; a lifecycle op runs to its end", async () => {
+    const { fake, modern } = await setup();
+    const release = fake.holdCreate();
+    const { task } = await modern.call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+    });
+    const ack = await modern.rpc("tasks/cancel", { taskId: task.taskId });
+    expect(ack.error).toBeUndefined();
+    release();
+    expect((await modern.settle(task.taskId)).status).toBe("completed");
+  });
+
+  test("someone who can't see the job doesn't find the task", async () => {
+    const { modern, modernAs } = await setup();
+    const { task } = await modern.call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+    });
+    const outsider = modernAs(newServiceAccount());
+    const { error } = await outsider.rpc("tasks/get", { taskId: task.taskId });
+    expect(error?.code).toBe(-32602);
   });
 });

@@ -39,7 +39,7 @@ export function text(value: unknown, isError = false) {
  * `SandboxError` is a bug or an outage: it is logged with the tool's name,
  * and in production the caller only gets a generic message (the same masking
  * as `api/index.ts`); elsewhere the message, with any agent token masked. */
-function errorResult(tool: string, error: unknown) {
+export function errorResult(tool: string, error: unknown) {
   if (error instanceof SandboxError) {
     return text({ error: error.code, message: error.message }, true);
   }
