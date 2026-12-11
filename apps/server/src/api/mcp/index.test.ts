@@ -2,11 +2,16 @@
  * The MCP endpoints over HTTP: `/mcp` for any authenticated user,
  * `/mcp/admin` for server admins only, and a session id the server does not
  * know (a deploy, an idle eviction) answers 404 so the client re-initializes.
+ * A 2026-07-28 client is served per request on the same URLs, no session.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
 import type { ServerContainer } from "../container.ts";
 
 let dataDir: string;
@@ -51,6 +56,23 @@ const INITIALIZE = {
     clientInfo: { name: "test", version: "0" },
   },
 };
+
+function modernClient() {
+  return new Client(
+    { name: "modern", version: "0" },
+    { versionNegotiation: { mode: { pin: "2026-07-28" } } },
+  );
+}
+
+/** The app's own `handle` as the transport's fetch, noting the session id
+ * each response carries. */
+function recordSessions(ids: (string | null)[]) {
+  return async (url: string | URL, init?: RequestInit) => {
+    const res = await handle(new Request(url, init));
+    ids.push(res.headers.get("mcp-session-id"));
+    return res;
+  };
+}
 
 function post(
   path: string,
@@ -100,6 +122,38 @@ describe("MCP endpoints", () => {
     const ok = await post("/mcp/admin", "tok-admin", INITIALIZE);
     expect(ok.status).toBe(200);
     expect(ok.headers.get("mcp-session-id")).toBeTruthy();
+  });
+
+  test("a 2026-07-28 client is served per request, without a session", async () => {
+    const sessionIds: (string | null)[] = [];
+    const client = modernClient();
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL("http://localhost/mcp"), {
+        fetch: recordSessions(sessionIds),
+        requestInit: { headers: { authorization: "Bearer tok-member" } },
+      }),
+    );
+    expect(client.getProtocolEra()).toBe("modern");
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("send_prompt");
+    expect(client.getServerVersion()?.name).toBe("atelier-server");
+    expect(sessionIds.every((id) => id === null)).toBe(true);
+    await client.close();
+  });
+
+  test("a 2026-07-28 client gets /mcp/admin only as a server admin", async () => {
+    const connect = (token: string) =>
+      modernClient().connect(
+        new StreamableHTTPClientTransport(
+          new URL("http://localhost/mcp/admin"),
+          {
+            fetch: recordSessions([]),
+            requestInit: { headers: { authorization: `Bearer ${token}` } },
+          },
+        ),
+      );
+    await expect(connect("tok-member")).rejects.toThrow(/403/);
+    await connect("tok-admin");
   });
 
   test("a /mcp session is unknown on /mcp/admin", async () => {

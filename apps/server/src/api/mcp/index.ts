@@ -14,26 +14,35 @@
  * data (secrets, toolboxes) is reachable from MCP exactly as it is from the
  * HTTP API.
  *
- * Sessions are kept in a map per endpoint (one stateful transport per
- * client), not a single global slot — required once callers carry distinct
- * identities: two developers' IDEs must not evict each other's session.
- * Still STATEFUL (`sessionIdGenerator` set): a stateless-mode experiment
- * caused a ~10s timeout-then-SSE-fallback in OpenCode's MCP client during
- * the `initialize → initialized → tools/list` handshake, so every session
- * keeps its own long-lived transport instance. Because sessions live in
- * memory, an unknown session id (a deploy, an idle eviction) answers 404:
- * the Streamable HTTP spec's cue for the client to initialize a new one.
+ * Two protocol eras on one URL, told apart per request by `isLegacyRequest`
+ * (a 2026-07-28 request carries the `_meta` envelope; nothing else does):
+ *  - 2026-07-28: stateless, one fresh `McpServer` per request
+ *    (`createMcpHandler`). No session, so a deploy or an idle eviction costs
+ *    the client nothing. Only this era may use the Tasks extension
+ *    (`tasks.ts`): SEP-2663 leaves it undefined on 2025-11-25.
+ *  - 2025-era (initialize handshake): sessions kept in a map per endpoint
+ *    (one stateful transport per client), not a single global slot, so two
+ *    developers' IDEs never evict each other's session. STATEFUL on purpose:
+ *    a stateless-mode experiment caused a ~10s timeout-then-SSE-fallback in
+ *    OpenCode's MCP client during the `initialize → initialized →
+ *    tools/list` handshake. Because sessions live in memory, an unknown
+ *    session id (a deploy, an idle eviction) answers 404: the Streamable
+ *    HTTP spec's cue for the client to initialize a new one.
  *
  * A 401 carries a `WWW-Authenticate` challenge pointing at the endpoint's
  * protected resource metadata (RFC 9728): how an MCP client finds Atelier's
  * OAuth authorization server from the URL alone (`api/oauth.routes.ts`).
  */
 import {
+  type AuthInfo,
+  createMcpHandler,
   isInitializeRequest,
+  isLegacyRequest,
   McpServer,
   WebStandardStreamableHTTPServerTransport,
 } from "@modelcontextprotocol/server";
 import { Elysia } from "elysia";
+import { version } from "../../../package.json";
 import type { AuthSurface, AuthUser } from "../../control/index.ts";
 import { ForbiddenError } from "../../shared/errors.ts";
 import { isAuthBypassed } from "../../shared/lib/config.ts";
@@ -82,9 +91,25 @@ function createMcpServer(
   user: AuthUser,
   register: RegisterTools,
 ): McpServer {
-  const server = new McpServer({ name: "atelier-server", version: "0.1.0" });
+  const server = new McpServer({ name: "atelier-server", version });
   register(server, container, user);
   return server;
+}
+
+/** How the user `resolveMcpUser` authenticated reaches the per-request
+ * factory of the 2026-07-28 handler: the SDK passes `authInfo` through
+ * untouched (it never reads a token itself). */
+const USER_KEY = "atelierUser";
+
+function authInfoFor(user: AuthUser, token: string): AuthInfo {
+  return { token, clientId: user.id, scopes: [], extra: { [USER_KEY]: user } };
+}
+
+function userFrom(authInfo: AuthInfo | undefined): AuthUser {
+  const user = authInfo?.extra?.[USER_KEY] as AuthUser | undefined;
+  // Every request reaches the handler through the auth gate below.
+  if (!user) throw new Error("MCP request without an authenticated user");
+  return user;
 }
 
 function bearerFrom(request: Request): string | undefined {
@@ -148,6 +173,16 @@ export function createMcpRoutes(container: ServerContainer) {
 
 function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
   const sessions = new Map<string, McpSession>();
+  // 2026-07-28 traffic only (`legacy: "reject"`): the 2025 era keeps the
+  // sessionful transport below, which this handler has no equivalent for.
+  const modern = createMcpHandler(
+    ({ authInfo }) =>
+      createMcpServer(container, userFrom(authInfo), endpoint.register),
+    {
+      legacy: "reject",
+      onerror: (error) => log.warn({ error }, "MCP request rejected"),
+    },
+  );
 
   function evictIdleSessions() {
     const now = Date.now();
@@ -201,6 +236,12 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
       }
 
       try {
+        if (!(await isLegacyRequest(request))) {
+          return await modern.fetch(request, {
+            authInfo: authInfoFor(user, bearerFrom(request) ?? MOCK_TOKEN),
+          });
+        }
+
         const sessionId = request.headers.get("mcp-session-id");
         if (sessionId) {
           const session = sessions.get(sessionId);
