@@ -583,15 +583,18 @@ the other.
 - **Result.** `tasks/get` returns what the tool would have answered had it
   waited: the reply, the running sandbox, the prebuild. A failed turn or job
   is `completed` with an `isError` tool result (`failed` is reserved for
-  JSON-RPC errors); a cancelled one is `cancelled`.
+  JSON-RPC errors); a cancelled one is `cancelled`. Once the sandbox a
+  finished boot or resume made can't be read (destroyed since), the task
+  answers what the job's row recorded of it, not an error.
 - **Cancel.** `tasks/cancel` is cooperative and always acknowledged. A
   running sandbox lifecycle job cannot be cancelled, and cancelling a turn
   leaves the agent task open.
 - **Access.** Checked on every `tasks/*` call with the record's own rules:
   sandbox access for turns, `api/job-access.ts` for jobs. An unknown id and
   another user's id both answer `-32602` "Task not found".
-- **Retention.** `ttlMs` is 7 days. There are no push notifications: clients
-  poll `tasks/get`.
+- **Retention.** `ttlMs` is 7 days. A server restart keeps only an agent
+  task's latest turn, so an earlier turn's task is then not found. There are
+  no push notifications: clients poll `tasks/get`.
 
 ### Agent tasks
 

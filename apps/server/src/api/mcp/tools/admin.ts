@@ -729,8 +729,8 @@ export function registerAdminTools(
         "embedded seeds that `rebuild` takes (e.g. after a dependency " +
         "update; a seed's parents must be ready). `rebuild` starts the " +
         "build and returns the image record (`building`); poll with `logs` " +
-        "or `list`. `logs` returns an image's build log tail. With the Tasks extension, `rebuild` returns a task to " +
-        "follow instead.",
+        "or `list`. `logs` returns an image's build log tail. With the " +
+        "Tasks extension, `rebuild` returns a task to follow instead.",
       inputSchema: z.object({
         action: z.enum(["list", "rebuild", "logs"]),
         name: z
