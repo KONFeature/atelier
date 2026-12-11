@@ -366,7 +366,8 @@ export function registerSandboxTools(
       description:
         "Start booting a sandbox and return at once `{id, status: " +
         "'creating', jobId}` (a minute or more to boot). Then `get_sandbox` " +
-        "with `waitSeconds` and `until=running`. Pass `name` to make a " +
+        "with `waitSeconds` and `until=running` (with the Tasks extension " +
+        "you get a task to follow instead). Pass `name` to make a " +
         "retry safe: your existing sandbox with that name is returned " +
         "(`existing: true`) instead of a second one. Your org's secrets " +
         "and auto-included toolboxes apply automatically; see `whoami` for " +
@@ -518,7 +519,9 @@ export function registerSandboxTools(
         "from idle auto-pause for `hours` (0 clears), within the server's " +
         "limit. pause/resume/snapshot wait up to `waitSeconds` and return " +
         "the result (`snapshot` ref, status); if still working you get " +
-        "`{id, status:'working', jobId}`: poll `get_sandbox` with `until`.",
+        "`{id, status:'working', jobId}`: poll `get_sandbox` with `until`. " +
+        "With the Tasks extension, fork/pause/resume/snapshot return a task " +
+        "to follow instead.",
       inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         action: z.enum(["pause", "resume", "snapshot", "fork", "keep_awake"]),

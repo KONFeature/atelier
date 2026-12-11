@@ -504,8 +504,19 @@ OAuth access token or a session JWT. A key or grant with the `mcp` scope opens
 `/mcp` only. A 401 carries a `WWW-Authenticate` challenge naming the protected
 resource metadata, which is how OAuth clients find the authorization server
 ([OAuth](oauth.md)). Agents shared by several
-people use a service account's key ([service accounts](service-accounts.md)). Each endpoint keeps its own session map; a session id from `/mcp` is
-unknown (404) on `/mcp/admin`.
+people use a service account's key ([service accounts](service-accounts.md)).
+
+Both URLs serve two protocol eras, told apart per request (`api/mcp/index.ts`),
+on the MCP SDK v2 (`@modelcontextprotocol/server`):
+
+- **2026-07-28**: stateless. Each request gets its own `McpServer`
+  (`createMcpHandler`) with the caller passed as `authInfo`; there is no
+  session, so a deploy costs the client nothing.
+- **2025 era** (an `initialize` handshake, e.g. OpenCode): one stateful
+  transport per client, unchanged. Each endpoint keeps its own session map; a
+  session id from `/mcp` is unknown (404) on `/mcp/admin`. An unknown session
+  answers 404 (the client initializes again), another user's session 401, and
+  a session idle for 30 minutes is evicted.
 
 - `/mcp` has 13 tools, in this order: `whoami`, `get_sandbox`,
   `create_sandbox`, `sandbox_lifecycle`, `destroy_sandbox`, `exec`,
@@ -534,7 +545,8 @@ Conventions (`api/mcp/format.ts`):
 - **Async by default.** `create_sandbox` returns `{id, status: "creating",
   jobId}` at once, and `get_sandbox` with `waitSeconds` (up to 50) waits for a
   status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
-  wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`.
+  wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`. A
+  client with the Tasks extension gets a task instead (below).
 - **Bounded output.** `exec` returns head and tail of each stream with an
   omitted marker; `read_files` caps bytes per file (default 32 KiB);
   `manage_process` logs and `get_task` replies take `maxChars`.
@@ -544,7 +556,42 @@ Conventions (`api/mcp/format.ts`):
 - **Annotations.** Every tool declares `readOnlyHint`, `destructiveHint`,
   `idempotentHint` and `openWorldHint`.
 - **Errors.** Unexpected failures are logged with the tool name. An unknown
-  session id answers 404.
+  session id answers 404 (2025-era clients).
+
+#### Tasks extension
+
+The MCP Tasks extension (`io.modelcontextprotocol/tasks`, SEP-2663) is defined
+for 2026-07-28 only. The SDK has no server side for it, so
+`api/mcp/task-extension.ts` is a hand-written `ServerExtension`: a `tools/call`
+middleware plus `tasks/get`, `tasks/update` and `tasks/cancel`. It applies
+when a 2026-07-28 request declares the extension in its `_meta` client
+capabilities. Then a slow tool answers a task handle (`CreateTaskResult`)
+instead of making the caller poll another tool. A client without the
+extension, and every 2025-era session, gets the unchanged tools
+(`get_task` and `get_sandbox` still long-poll with `waitSeconds`).
+
+| Tool | Task | Id | Poll |
+|------|------|----|------|
+| `send_prompt` | one per agent turn | `tsk_<agentTaskId>.<turnIndex>` | 5 s |
+| `create_sandbox`, `sandbox_lifecycle` `fork`/`pause`/`resume`/`snapshot` | one per job | `job_<jobId>` | 2 s |
+| `/mcp/admin` `manage_prebuilds` `create`/`refresh`, `manage_images` `rebuild`, `manage_toolbox` `refresh`/`capture` | one per job | `job_<jobId>` | 5 s |
+
+`keep_awake` has no task. Job tasks live in `api/mcp/job-tasks.ts`; the admin
+endpoint resolves admin job kinds only, so a job of one endpoint is unknown on
+the other.
+
+- **Result.** `tasks/get` returns what the tool would have answered had it
+  waited: the reply, the running sandbox, the prebuild. A failed turn or job
+  is `completed` with an `isError` tool result (`failed` is reserved for
+  JSON-RPC errors); a cancelled one is `cancelled`.
+- **Cancel.** `tasks/cancel` is cooperative and always acknowledged. A
+  running sandbox lifecycle job cannot be cancelled, and cancelling a turn
+  leaves the agent task open.
+- **Access.** Checked on every `tasks/*` call with the record's own rules:
+  sandbox access for turns, `api/job-access.ts` for jobs. An unknown id and
+  another user's id both answer `-32602` "Task not found".
+- **Retention.** `ttlMs` is 7 days. There are no push notifications: clients
+  poll `tasks/get`.
 
 ### Agent tasks
 

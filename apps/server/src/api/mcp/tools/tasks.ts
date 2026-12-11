@@ -290,7 +290,8 @@ export function registerTaskTools(
         "mid-turn: `idle`, `failed` or `cancelled`; otherwise wait, or " +
         "`manage_task` action=cancel first; a task holds at most 100 " +
         "turns). Then `get_task` with `waitSeconds` for the answer, or set " +
-        "`waitSeconds` here. The agent runs unattended: it never stops to " +
+        "`waitSeconds` here (with the Tasks extension you get a task to " +
+        "follow instead). The agent runs unattended: it never stops to " +
         "ask for a permission (the sandbox is its boundary). A follow-up " +
         "keeps the context even days later (a paused sandbox is resumed " +
         "first). " +

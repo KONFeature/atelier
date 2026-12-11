@@ -311,7 +311,8 @@ export function registerAdminTools(
         "{ref, createdAt, repos, metadata?, processes?, ports?}. `create` " +
         "and `refresh` (rebuild `ref` from its recipe, ignoring the cache) " +
         "bake in the background: they return `{jobId}` at once, then `list` " +
-        "shows the new `ref`. `delete` refuses a prebuild that a sandbox " +
+        "shows the new `ref` (with the Tasks extension you get a task to " +
+        "follow instead). `delete` refuses a prebuild that a sandbox " +
         "boots from or another is chained on.",
       inputSchema: z.object({
         action: z.enum(["list", "create", "refresh", "delete"]),
@@ -429,7 +430,9 @@ export function registerAdminTools(
         "`capture` a sandbox's toolbox paths as a new private version; " +
         "`refresh` (the server runs `config.refresh` commands over the " +
         "current version in a throwaway pod, saves and pins the result; " +
-        "returns `{jobId}` at once, outcome in `list` `refresh.last`); " +
+        "returns `{jobId}` at once, outcome in `list` `refresh.last`; with " +
+        "the Tasks extension, `refresh` and `capture` return a task to " +
+        "follow instead); " +
         "`pin_version` (null unpins), `publish`, `delete_version`; " +
         "`transfer` moves toolboxes/secrets between orgs you own/belong to " +
         "(`dryRun` previews). To roll a captured version out org-wide: " +
@@ -726,7 +729,8 @@ export function registerAdminTools(
         "embedded seeds that `rebuild` takes (e.g. after a dependency " +
         "update; a seed's parents must be ready). `rebuild` starts the " +
         "build and returns the image record (`building`); poll with `logs` " +
-        "or `list`. `logs` returns an image's build log tail.",
+        "or `list`. `logs` returns an image's build log tail. With the Tasks extension, `rebuild` returns a task to " +
+        "follow instead.",
       inputSchema: z.object({
         action: z.enum(["list", "rebuild", "logs"]),
         name: z
