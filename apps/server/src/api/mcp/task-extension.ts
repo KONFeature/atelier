@@ -117,7 +117,9 @@ export class McpTasks {
       ctx.use("tools/call", async (request, requestCtx, next) => {
         const result = await next(request, requestCtx);
         const taskId = this.takeHandle(result);
-        if (taskId === undefined) return result;
+        // Never a task to a client that didn't declare the extension, even
+        // from a tool that forgot to ask `offered` first.
+        if (taskId === undefined || !this.offered(requestCtx)) return result;
         const found = await this.lookup(taskId).catch((error: unknown) => {
           // The work started, its handle won't resolve: answer the tool's
           // own immediate result, which names what to poll.

@@ -252,7 +252,8 @@ function createMcpEndpoint(container: ServerContainer, endpoint: McpEndpoint) {
       try {
         if (!(await isLegacyRequest(request))) {
           return await modern.fetch(request, {
-            authInfo: authInfoFor(user, bearerFrom(request) ?? MOCK_TOKEN),
+            // Tools read the user, never the token (local mode has none).
+            authInfo: authInfoFor(user, bearerFrom(request) ?? ""),
           });
         }
 

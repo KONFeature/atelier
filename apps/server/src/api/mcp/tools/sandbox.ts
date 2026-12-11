@@ -30,7 +30,7 @@ import type { McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import type { JobRecord } from "../../../runtime/index.ts";
-import { ValidationError } from "../../../shared/errors.ts";
+import { NotFoundError, ValidationError } from "../../../shared/errors.ts";
 import type { RepoSetupResult } from "../../app/repo-setup.ts";
 import { settledWithin } from "../../app/sandbox-ops.ts";
 import type { ServerContainer } from "../../container.ts";
@@ -161,6 +161,28 @@ export function registerSandboxTools(
       setupView(sandboxOps.latestSetup(id)),
     );
   };
+  /** The sandbox a job made or woke, as `get_sandbox` shows it now. Once it
+   * can't be read (destroyed since, access lost), what the job's row
+   * recorded of it: a finished task never turns into an error. */
+  const madeView = async (id: string, job: JobRecord) => {
+    try {
+      return await liveView(id);
+    } catch (error) {
+      if (!(error instanceof NotFoundError)) throw error;
+      const recorded = (job.result ?? {}) as {
+        id?: string;
+        urls?: RawUrl[];
+        warnings?: string[];
+      };
+      const { urls, ssh } = splitUrls(recorded.urls ?? []);
+      return {
+        id: recorded.id ?? id,
+        urls,
+        ...(ssh ? { ssh } : {}),
+        ...(recorded.warnings ? { warnings: recorded.warnings } : {}),
+      };
+    }
+  };
   const snapshotRef = (job: JobRecord) =>
     (job.result as { ref?: string } | undefined)?.ref;
 
@@ -171,13 +193,13 @@ export function registerSandboxTools(
         result: async (job) => {
           const forkOf = job.metadata?.forkOf;
           return text({
-            ...(await liveView(job.metadata?.sandboxId ?? "")),
+            ...(await madeView(job.metadata?.sandboxId ?? "", job)),
             ...(forkOf ? { forkOf } : {}),
           });
         },
       },
       "sandbox-resume": {
-        result: async (job) => text(await liveView(job.target ?? "")),
+        result: async (job) => text(await madeView(job.target ?? "", job)),
       },
       "sandbox-pause": {
         result: (job) =>

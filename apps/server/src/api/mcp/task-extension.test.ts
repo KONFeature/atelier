@@ -53,6 +53,10 @@ function setup() {
           ? tasks.handle("fake_1", text({ status: "started" }))
           : text({ status: "baked" }),
     );
+    // A tool that tags its result without asking `offered` first.
+    server.registerTool("careless", { inputSchema: z.object({}) }, async () =>
+      tasks.handle("fake_1", text({ status: "started" })),
+    );
   });
   cleanups.push(() => mcp.close());
   return { ...mcp, states, cancelled };
@@ -85,6 +89,14 @@ describe("tools/call", () => {
     const answer = await call("bake", {}, { tasks: false });
     expect(answer.data).toEqual({ status: "baked" });
     expect(answer.result.resultType).toBe("complete");
+  });
+
+  test("strips a handle meant for a client that did not declare it", async () => {
+    const { call } = setup();
+    const answer = await call("careless", {}, { tasks: false });
+    expect(answer.result.resultType).toBe("complete");
+    expect(answer.data).toEqual({ status: "started" });
+    expect(answer.result._meta).not.toHaveProperty("dev.atelier/task");
   });
 
   test("never offers a task on the 2025 era", async () => {

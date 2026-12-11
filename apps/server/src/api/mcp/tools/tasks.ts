@@ -184,7 +184,7 @@ function turnProgress(view: TaskViewData): string | undefined {
 function turnTaskSource(
   container: ServerContainer,
   user: AuthUser,
-  accessibleTask: (taskId: string) => Promise<TaskViewData>,
+  requireAccess: (view: TaskViewData) => void,
 ): McpTaskSource {
   const { tasks } = container;
   const parse = (id: string) => {
@@ -194,8 +194,9 @@ function turnTaskSource(
   };
   const read = async (id: string) => {
     const { taskId, turn } = parse(id);
-    await accessibleTask(taskId);
-    return tasks.get(user.id, taskId, { turn });
+    const view = await tasks.get(user.id, taskId, { turn });
+    requireAccess(view);
+    return view;
   };
 
   return {
@@ -266,12 +267,14 @@ export function registerTaskTools(
    * task outlives a membership (it survives restarts for a week), so the
    * task owner is re-checked against the sandbox access rule on every use.
    * Looked up without waiting, so a denied caller never blocks. */
+  const requireAccess = (view: TaskViewData) =>
+    requireSandboxAccess(container, user.id, view.sandboxId);
   const accessibleTask = async (taskId: string): Promise<TaskViewData> => {
     const found = await tasks.get(user.id, taskId);
-    requireSandboxAccess(container, user.id, found.sandboxId);
+    requireAccess(found);
     return found;
   };
-  mcpTasks.addSource(turnTaskSource(container, user, accessibleTask));
+  mcpTasks.addSource(turnTaskSource(container, user, requireAccess));
 
   server.registerTool(
     "send_prompt",

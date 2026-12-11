@@ -156,6 +156,68 @@ describe("MCP endpoints", () => {
     await connect("tok-admin");
   });
 
+  test("a 2025 client keeps its session: stream, calls and close", async () => {
+    const seen: string[] = [];
+    const transport = new StreamableHTTPClientTransport(
+      new URL("http://localhost/mcp"),
+      {
+        fetch: async (url: string | URL, init?: RequestInit) => {
+          const res = await handle(new Request(String(url), init));
+          seen.push(`${init?.method ?? "GET"} ${res.status}`);
+          return res;
+        },
+        requestInit: { headers: { authorization: "Bearer tok-member" } },
+      },
+    );
+    // No version negotiation: the client speaks the 2025 revision.
+    const client = new Client({ name: "legacy", version: "0" });
+    await client.connect(transport);
+    expect(client.getProtocolEra()).toBe("legacy");
+    const sessionId = transport.sessionId;
+    expect(sessionId).toBeTruthy();
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain("send_prompt");
+
+    // The bodiless requests of a session (its event stream, its close) reach
+    // the session, not the 2026-07-28 handler: the client opened its stream
+    // (GET), and a second one is the session's own refusal.
+    expect(seen).toContain("GET 200");
+    const second = await handle(
+      new Request("http://localhost/mcp", {
+        headers: {
+          authorization: "Bearer tok-member",
+          accept: "text/event-stream",
+          "mcp-session-id": sessionId ?? "",
+          "mcp-protocol-version": "2025-06-18",
+        },
+      }),
+    );
+    expect(second.status).toBe(409);
+
+    await transport.terminateSession();
+    expect(seen.at(-1)).toBe("DELETE 200");
+    const after = await post(
+      "/mcp",
+      "tok-member",
+      { jsonrpc: "2.0", id: 9, method: "tools/list" },
+      sessionId,
+    );
+    expect(after.status).toBe(404);
+    await client.close();
+  });
+
+  test("another user's session is 401", async () => {
+    const init = await post("/mcp", "tok-member", INITIALIZE);
+    const sessionId = init.headers.get("mcp-session-id") ?? "";
+    const res = await post(
+      "/mcp",
+      "tok-admin",
+      { jsonrpc: "2.0", id: 2, method: "tools/list" },
+      sessionId,
+    );
+    expect(res.status).toBe(401);
+  });
+
   test("a /mcp session is unknown on /mcp/admin", async () => {
     const init = await post("/mcp", "tok-admin", INITIALIZE);
     const sessionId = init.headers.get("mcp-session-id") ?? "";

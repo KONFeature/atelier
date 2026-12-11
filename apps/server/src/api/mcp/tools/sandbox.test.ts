@@ -17,6 +17,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxSpec } from "@atelier/spec";
 import type { AuthUser, ControlContainer } from "../../../control/index.ts";
+import { NotFoundError } from "../../../shared/errors.ts";
 import { buildGitAttributionFiles } from "../../../shared/lib/git-attribution.ts";
 import type { ServerContainer } from "../../container.ts";
 import {
@@ -1319,6 +1320,23 @@ describe("slow calls as MCP tasks", () => {
       { name: "app", url: "https://app-sbx-1.example.test", ready: true },
     ]);
     expect(done.result.content[0].text).not.toContain(SECRET);
+
+    // Destroyed since: the task still says what the boot made.
+    await modern.call("destroy_sandbox", { id: "sbx-1" });
+    // The fake's destroy keeps nothing; the runtime then reads it as gone.
+    fake.runtime.get = async () => {
+      throw new NotFoundError("Sandbox", "sbx-1");
+    };
+    const later = await modern.rpc("tasks/get", { taskId: task.taskId });
+    expect(later.result.status).toBe("completed");
+    expect(later.result.result.isError).toBeUndefined();
+    const recorded = JSON.parse(later.result.result.content[0].text);
+    // The id the boot was given (the fake's `get` answers `sbx-1` for any).
+    expect(recorded.id).toMatch(/^[a-z0-9]{12}$/);
+    expect(recorded.urls).toEqual(sandbox.urls);
+    // From the job's row, not a live read.
+    expect(recorded.status).toBeUndefined();
+    expect(later.result.result.content[0].text).not.toContain(SECRET);
   });
 
   test("a boot that fails completes as a tool error", async () => {
