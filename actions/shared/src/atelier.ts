@@ -65,16 +65,19 @@ export class Atelier {
   private sessionId: string | undefined;
   private nextId = 1;
   private readonly fetch: typeof fetch;
+  private readonly retryDelaysMs: number[];
 
   /** `client` names the action, to the server (`clientInfo`) and in the log
-   * lines `log` gets. `options.fetch` stands in for the network in tests. */
+   * lines `log` gets. `options.fetch` and `options.retryDelaysMs` stand in
+   * for the network and the retry waits in tests. */
   constructor(
     private readonly url: string,
     private readonly apiKey: string,
     private readonly client: { name: string; log: (message: string) => void },
-    options: { fetch?: typeof fetch } = {},
+    options: { fetch?: typeof fetch; retryDelaysMs?: number[] } = {},
   ) {
     this.fetch = options.fetch ?? fetch;
+    this.retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS;
   }
 
   /** Calls a tool and returns its result's data; a tool error (`isError`)
@@ -132,7 +135,7 @@ export class Atelier {
     retried: boolean,
     send: () => Promise<JsonRpcResponse>,
   ): Promise<JsonRpcResponse> {
-    const delays = retried ? RETRY_DELAYS_MS : [];
+    const delays = retried ? this.retryDelaysMs : [];
     for (let attempt = 0; ; attempt++) {
       try {
         return await send();
