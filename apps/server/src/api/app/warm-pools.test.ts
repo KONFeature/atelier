@@ -182,9 +182,11 @@ describe("warm pools", () => {
       .list()
       .find((j) => j.kind === "prebuild" && j.metadata?.warmPool);
     expect(bake).toBeDefined();
+    // Nothing could claim the stale one (a spawn would bake): destroyed,
+    // and nothing boots meanwhile.
+    await h.warm.settled();
+    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
     expect((await h.settledJob(bake?.id as string)).status).toBe("succeeded");
-    // A stale recipe boots nothing and keeps what it has meanwhile.
-    expect(h.warmIds()).toEqual([stale as string]);
 
     await h.warm.reconcile();
     await h.warm.settled();
@@ -194,6 +196,74 @@ describe("warm pools", () => {
     expect(h.runtime.getStatus(stale as string)).toBeUndefined();
     const freshSource = (await h.runtime.get(fresh as string)).bootedFrom?.ref;
     expect(freshSource).not.toBe(ref);
+  });
+
+  const REPO_RECIPE: PrebuildSpec = {
+    source: { image: IMAGE },
+    repos: [{ url: "https://github.com/acme/app", clonePath: "app" }],
+  };
+  const rebakes = (h: ReturnType<typeof setup>) =>
+    h.jobs.list().filter((j) => j.kind === "prebuild" && j.metadata?.warmPool);
+
+  test("a repo HEAD that does not resolve holds the pool: no re-bake, nothing destroyed", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin, REPO_RECIPE);
+    await h.setPool(ref, 1);
+    const kept = h.warmIds();
+
+    h.head.value = "";
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(rebakes(h)).toEqual([]);
+    expect(h.warmIds()).toEqual(kept);
+    expect(h.runtime.getStatus(kept[0] as string)).toBe("running");
+  });
+
+  test("a failed re-bake backs off before the next", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin, REPO_RECIPE);
+    await h.setPool(ref, 1);
+    const bake = h.runtime.prebuild.bind(h.runtime);
+    h.runtime.prebuild = async () => {
+      throw new Error("build failed");
+    };
+
+    h.head.value = "2".repeat(40);
+    await h.warm.reconcile();
+    const [first] = rebakes(h);
+    expect((await h.settledJob(first?.id as string)).status).toBe("failed");
+    await h.warm.settled();
+    expect(h.rows()).toEqual([]);
+
+    // Past the 15-minute interval, but one failure doubles it.
+    h.clock.now += 16 * 60_000;
+    await h.warm.reconcile();
+    expect(rebakes(h)).toHaveLength(1);
+
+    h.clock.now += 15 * 60_000;
+    h.runtime.prebuild = bake;
+    await h.warm.reconcile();
+    expect(rebakes(h)).toHaveLength(2);
+    const [second] = rebakes(h);
+    expect((await h.settledJob(second?.id as string)).status).toBe("succeeded");
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows()).toHaveLength(1);
+  });
+
+  test("with prebuild.gitTracking off, a stale recipe is not re-baked and its warm sandboxes go", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin, REPO_RECIPE);
+    await h.setPool(ref, 1);
+    const [stale] = h.warmIds();
+    h.control.serverConfigService.set("prebuild.gitTracking", false);
+
+    h.head.value = "2".repeat(40);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(rebakes(h)).toEqual([]);
+    expect(h.rows()).toEqual([]);
+    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
   });
 
   test("a toolbox change replaces the stale warm sandboxes", async () => {

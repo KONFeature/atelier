@@ -85,6 +85,15 @@ interface StalePrebuild {
  * not the fresh build the spawn asked for. */
 export type SpawnPrebuild = SnapshotRef & { warning?: string };
 
+/** What a recipe resolves to without baking (`PrebuildService.lookup`):
+ * its stored snapshot; `unresolved` while a repo's HEAD did not resolve
+ * (the content key is partial: nothing is known); `stale` when every HEAD
+ * resolved and no snapshot has that content (it needs a bake). */
+export type PrebuildLookup =
+  | { state: "cached"; snapshot: SnapshotRef }
+  | { state: "unresolved"; repos: string[] }
+  | { state: "stale" };
+
 function hasSurface(surface: RuntimeSurface): boolean {
   return Boolean(surface.processes?.length || surface.ports?.length);
 }
@@ -274,15 +283,30 @@ export class PrebuildService {
     spec: PrebuildSpec,
     options: PrebuildOptions = {},
   ): Promise<SnapshotRef | undefined> {
+    const found = await this.lookup(spec, options);
+    return found.state === "cached" ? found.snapshot : undefined;
+  }
+
+  /** `cached`, telling a recipe that needs a bake from one whose repo
+   * HEADs did not all resolve (a warm pool re-bakes only the former). */
+  async lookup(
+    spec: PrebuildSpec,
+    options: PrebuildOptions = {},
+  ): Promise<PrebuildLookup> {
     const { hash, unresolvedRepos } = await this.resolveContentKey(
       spec,
       options.githubToken,
     );
-    if (unresolvedRepos.length > 0) return undefined;
+    if (unresolvedRepos.length > 0) {
+      return { state: "unresolved", repos: unresolvedRepos };
+    }
     const existing = this.snapshots.getByHash(hash);
-    if (!existing) return undefined;
+    if (!existing) return { state: "stale" };
     this.adoptCreator(existing, options);
-    return { ref: existing.ref, hash, parent: existing.parent };
+    return {
+      state: "cached",
+      snapshot: { ref: existing.ref, hash, parent: existing.parent },
+    };
   }
 
   /**

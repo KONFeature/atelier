@@ -253,9 +253,13 @@ ignored. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
 spec a spawn of the recipe in the pool's org would boot (`composeSpawnSpec`,
 shared with `SandboxOps`), minus the owner: the recipe's current snapshot,
 the org's auto-inject toolboxes, default resources. It never bakes itself: a
-recipe whose snapshot went stale (a push, a base image rebuild) gets the
-normal `prebuild` job (at most every 15 minutes per pool) and boots nothing
-meanwhile. A warm sandbox has no owner and carries the
+recipe whose snapshot went stale (a push, a base image rebuild, every repo
+HEAD resolved) gets the normal `prebuild` job while `prebuild.gitTracking`
+is on (at most every 15 minutes per pool, twice as long after each failed
+one, up to 6 hours), its warm sandboxes are destroyed (a spawn would bake,
+so none could be claimed) and nothing boots meanwhile. While a repo HEAD
+does not resolve, the pool is kept as it is. A warm sandbox has no owner and
+carries the
 `atelier.dev/warm-pool` metadata (the pool id; a caller's value is dropped),
 which makes it reachable by nobody, server admins and local mode included,
 so no list, `findNamed` or SSH key ever sees it. The idle reaper skips it.

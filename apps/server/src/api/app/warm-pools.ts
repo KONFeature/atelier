@@ -66,8 +66,10 @@ const log = createChildLogger("warm-pools");
 const BOOT_CONCURRENCY = 2;
 /** After a failed warm boot, its pool boots nothing for this long. */
 const BOOT_RETRY_MS = 5 * 60_000;
-/** A pool's stale recipe gets a re-bake job at most this often. */
+/** A pool's stale recipe gets a re-bake job at most this often; after each
+ * failed one, twice as long, up to `REBAKE_MAX_INTERVAL_MS`. */
 const REBAKE_INTERVAL_MS = 15 * 60_000;
+const REBAKE_MAX_INTERVAL_MS = 6 * 60 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 
 /** The job kinds whose success can move a pool's warm key: a bake (a new
@@ -121,10 +123,13 @@ export interface WarmPoolsDeps {
 }
 
 /** What one pass wants for a pool: `hold` keeps its sandboxes as they are
- * (its spec could not be resolved this time). */
+ * (its spec could not be resolved this time: a repo HEAD that did not
+ * resolve, an error); `stale` destroys them (the recipe needs a bake, so no
+ * spawn can claim them). */
 type PoolPlan =
   | { target: 0 }
   | { target: number; hold: true }
+  | { target: number; stale: true }
   | {
       target: number;
       spec: SandboxSpec;
@@ -145,6 +150,8 @@ export class WarmPools {
   private readonly work = new Set<Promise<unknown>>();
   private readonly bootFailedAt = new Map<string, number>();
   private readonly rebakedAt = new Map<string, number>();
+  /** Consecutive failed re-bakes per pool (cleared by a good one). */
+  private readonly rebakeFailures = new Map<string, number>();
   private pass: Promise<void> | undefined;
   private passAgain = false;
 
@@ -528,10 +535,28 @@ export class WarmPools {
   ): Promise<PoolPlan> {
     if (target === 0 || !recipe) return { target: 0 };
     try {
-      const resolved = await this.warmSpec(poolId, recipe, setting?.orgId);
-      return resolved
-        ? { target, ...resolved, recipe }
-        : { target, hold: true };
+      const creator = this.runtime.prebuildCreator(recipe);
+      const found = await this.runtime.lookupPrebuild(recipe, {
+        githubToken: creator
+          ? await this.control.gitCredentials.token(creator)
+          : undefined,
+      });
+      if (found.state === "unresolved") {
+        log.info(
+          { poolId, repos: found.repos },
+          "warm pool holds: a repo HEAD did not resolve",
+        );
+        return { target, hold: true };
+      }
+      if (found.state === "stale") {
+        // Like the scheduler's rebuilds of moved prebuilds.
+        if (this.control.serverConfigService.get("prebuild.gitTracking")) {
+          this.rebake(poolId, recipe, creator);
+        }
+        return { target, stale: true };
+      }
+      const spec = await this.warmSpec(found.snapshot.ref, setting?.orgId);
+      return { target, spec, key: warmKey(spec), recipe };
     } catch (err) {
       log.warn({ poolId, err }, "warm pool spec could not be resolved");
       return { target, hold: true };
@@ -563,6 +588,7 @@ export class WarmPools {
       const fresh: WarmSandbox[] = [];
       for (const s of alive) {
         if ("key" in plan && s.warmKey === plan.key) fresh.push(s);
+        else if ("stale" in plan) this.destroy(s.sandboxId, "recipe is stale");
         else this.destroy(s.sandboxId, "stale warm key or pool emptied");
       }
       fresh.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -639,27 +665,14 @@ export class WarmPools {
   }
 
   /**
-   * The spec a spawn of the recipe in the pool's org would boot, minus the
-   * owner: its current snapshot (cached only: a stale recipe gets a re-bake
-   * job and nothing boots meanwhile), default resources, the org's
-   * auto-inject toolboxes. Undefined while the recipe needs a bake.
+   * The spec a spawn of the recipe in the pool's org would boot from its
+   * current `snapshot`, minus the owner: default resources, the org's
+   * auto-inject toolboxes.
    */
   private async warmSpec(
-    poolId: string,
-    recipe: PrebuildSpec,
+    snapshot: string,
     orgId: string | undefined,
-  ): Promise<{ spec: SandboxSpec; key: string } | undefined> {
-    const creator = this.runtime.prebuildCreator(recipe);
-    const githubToken = creator
-      ? await this.control.gitCredentials.token(creator)
-      : undefined;
-    const snapshot = await this.runtime.cachedPrebuild(recipe, {
-      githubToken,
-    });
-    if (!snapshot) {
-      this.rebake(poolId, recipe, creator);
-      return undefined;
-    }
+  ): Promise<SandboxSpec> {
     const { spec } = await composeSpawnSpec(
       {
         runtime: this.runtime,
@@ -668,25 +681,30 @@ export class WarmPools {
       },
       {
         spec: {
-          source: { snapshot: snapshot.ref },
+          source: { snapshot },
           resources: { vcpus: defaultVcpus(), memoryMb: defaultMemoryMb() },
         },
         orgId,
         selectors: [],
       },
     );
-    return { spec, key: warmKey(spec) };
+    return spec;
   }
 
   /** The normal prebuild job for a pool whose recipe went stale (a push,
-   * a base image rebuild), with its creator's credentials, rate-limited. */
+   * a base image rebuild), with its creator's credentials, rate-limited and
+   * backed off after failures. */
   private rebake(
     poolId: string,
     recipe: PrebuildSpec,
     creator: string | undefined,
   ): void {
+    const wait = Math.min(
+      REBAKE_INTERVAL_MS * 2 ** (this.rebakeFailures.get(poolId) ?? 0),
+      REBAKE_MAX_INTERVAL_MS,
+    );
     const last = this.rebakedAt.get(poolId);
-    if (last !== undefined && this.now() - last < REBAKE_INTERVAL_MS) return;
+    if (last !== undefined && this.now() - last < wait) return;
     if (
       this.jobs.findActive(
         (job) => job.kind === "prebuild" && job.metadata?.warmPool === poolId,
@@ -702,15 +720,26 @@ export class WarmPools {
         target: prebuildJobTarget(recipe),
         metadata: { ...recipe.metadata, warmPool: poolId },
       },
-      async (signal, onLog) =>
-        this.runtime.prebuild(recipe, {
-          githubToken: creator
-            ? await this.control.gitCredentials.token(creator)
-            : undefined,
-          createdBy: creator,
-          signal,
-          onLog,
-        }),
+      async (signal, onLog) => {
+        try {
+          const snapshot = await this.runtime.prebuild(recipe, {
+            githubToken: creator
+              ? await this.control.gitCredentials.token(creator)
+              : undefined,
+            createdBy: creator,
+            signal,
+            onLog,
+          });
+          this.rebakeFailures.delete(poolId);
+          return snapshot;
+        } catch (err) {
+          this.rebakeFailures.set(
+            poolId,
+            (this.rebakeFailures.get(poolId) ?? 0) + 1,
+          );
+          throw err;
+        }
+      },
     );
   }
 

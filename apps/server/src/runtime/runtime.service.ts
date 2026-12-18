@@ -72,6 +72,7 @@ import { OpLock } from "./op-lock.ts";
 import { writePatchFiles } from "./patch-files.ts";
 import { buildPreviewHosts } from "./ports.ts";
 import {
+  type PrebuildLookup,
   type PrebuildOptions,
   PrebuildService,
   type SpawnPrebuild,
@@ -1266,6 +1267,13 @@ export class RuntimeService {
     options?: PrebuildOptions,
   ): Promise<SnapshotRef | undefined> {
     return this.prebuilds.cached(spec, options);
+  }
+
+  lookupPrebuild(
+    spec: PrebuildSpec,
+    options?: PrebuildOptions,
+  ): Promise<PrebuildLookup> {
+    return this.prebuilds.lookup(spec, options);
   }
 
   prebuildForSpawn(
