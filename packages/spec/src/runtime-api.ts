@@ -179,6 +179,12 @@ export const SANDBOX_ORG_ANNOTATION = "atelier.dev/org-id";
  * set by the server once the checkout or clone succeeded. */
 export const SANDBOX_CHECKOUT_ANNOTATION = "atelier.dev/checkout";
 
+/** Metadata marking a warm sandbox: booted ahead of any request for a
+ * prebuild recipe's warm pool (the value is the pool id), owned by nobody
+ * and reachable by nobody until a spawn claims it. Server-owned: a caller's
+ * value never survives. */
+export const SANDBOX_WARM_POOL_METADATA = "atelier.dev/warm-pool";
+
 /** Longest accepted sandbox display name, in characters. */
 export const SANDBOX_NAME_MAX_LENGTH = 64;
 

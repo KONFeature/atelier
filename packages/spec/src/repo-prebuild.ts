@@ -313,12 +313,16 @@ export function withoutSurface(
 /**
  * A prebuild's recipe identity: what all its snapshots share across re-bakes
  * (a git push busts the content key, not the recipe). Everything but the
- * runtime surface and the opaque metadata, canonical so key order never
- * matters. The server groups snapshots by it to share their dev servers;
+ * runtime surface, the warm pool size and the opaque metadata, canonical so
+ * key order never matters. The server groups snapshots by it to share their dev servers;
  * clients use it to tell which stored prebuild a copied recipe follows.
  */
 export function prebuildRecipeKey(spec: PrebuildSpec): string {
-  const { metadata: _metadata, ...recipe } = withoutSurface(spec);
+  const {
+    metadata: _metadata,
+    warmPool: _warmPool,
+    ...recipe
+  } = withoutSurface(spec);
   return canonicalJson(recipe);
 }
 
