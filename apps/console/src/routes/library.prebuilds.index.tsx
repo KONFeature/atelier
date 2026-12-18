@@ -11,6 +11,7 @@ import {
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { JobStatus } from "@/components/job-status";
 import { PrebuildContents } from "@/components/prebuild-contents";
+import { WarmPoolBadge, WarmPoolButton } from "@/components/prebuild-warm-pool";
 import { RepoCatalogCard } from "@/components/repos/repo-catalog-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -150,6 +151,7 @@ function StoredPrebuildRow({
         />
         {prebuild.parent ? <Badge variant="outline">chained</Badge> : null}
         {prebuild.inUse ? <Badge variant="secondary">in use</Badge> : null}
+        {prebuild.warmPool ? <WarmPoolBadge pool={prebuild.warmPool} /> : null}
         <span className="text-xs text-muted-foreground">
           {formatRelativeTime(prebuild.createdAt)}
         </span>
@@ -179,6 +181,12 @@ function StoredPrebuildRow({
               </Button>
             </>
           ) : null}
+          {isAdmin && spec ? (
+            <WarmPoolButton
+              prebuildRef={prebuild.ref}
+              pool={prebuild.warmPool}
+            />
+          ) : null}
           {isAdmin ? (
             <Button
               variant="outline"
@@ -187,7 +195,7 @@ function StoredPrebuildRow({
               loading={deleting}
               title={
                 prebuild.inUse
-                  ? "In use by a sandbox or a chained prebuild"
+                  ? "In use by a sandbox (a warm one too: set its warm pool to 0) or a chained prebuild"
                   : "Delete this snapshot"
               }
               onClick={onDelete}

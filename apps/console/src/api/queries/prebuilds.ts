@@ -125,6 +125,38 @@ export function useSavePrebuildSurface() {
 }
 
 /**
+ * Set the warm pool of a prebuild's recipe (PUT /v1/prebuilds/:ref/warm-pool,
+ * server admins): how many sandboxes of it stay booted for spawns to claim,
+ * and the org they run in. Every snapshot of the recipe shares it.
+ */
+export function useSetWarmPool() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      ref,
+      size,
+      orgId,
+    }: {
+      ref: string;
+      size: number;
+      orgId?: string;
+    }) => {
+      return unwrap(
+        await api.v1
+          .prebuilds({ ref })
+          ["warm-pool"].put({ size, ...(orgId ? { orgId } : {}) }),
+        "Failed to set the warm pool",
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.prebuilds.all });
+      toast.success("Warm pool saved");
+    },
+    onError: (error) => toast.error(error.message),
+  });
+}
+
+/**
  * Delete a stored prebuild snapshot (DELETE /v1/prebuilds/:ref). Refused
  * server-side when the snapshot is still in use (a sandbox boots from it or a
  * prebuild is chained on it) — the console only offers it for unused ones.
