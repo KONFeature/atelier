@@ -169,6 +169,67 @@ describe("warm pools", () => {
     expect(h.warmIds()).toEqual([warmId as string]);
   });
 
+  test("an identical spec in another org misses the pool without resolving", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds();
+    const other = h.control.organizationService.create("Other", "wp-other");
+    const user = h.person("both", h.team, "member");
+    h.control.orgMemberService.addMember(other.id, user.id, "member");
+    let checked = 0;
+    const hasReady = h.warm.hasReady.bind(h.warm);
+    h.warm.hasReady = (poolId) => {
+      checked++;
+      return hasReady(poolId);
+    };
+
+    for (const extra of [
+      { orgId: other.id },
+      { orgId: h.team, resources: { vcpus: 7 } },
+      { orgId: h.team, resources: { diskGb: 20 } },
+      { orgId: h.team, toolboxes: ["tb/none"] },
+    ]) {
+      const job = await h.ops.startCreate(user, h.request(extra));
+      expect(job.metadata?.warmPool).toBeUndefined();
+      expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    }
+    expect(checked).toBe(0);
+    expect(h.warmIds()).toEqual([warmId as string]);
+
+    // The pool's own org claims it.
+    const hit = await h.ops.startCreate(user, h.request({ orgId: h.team }));
+    expect(hit.metadata?.sandboxId).toBe(warmId);
+    await h.warm.settled();
+  });
+
+  test("a miss after resolving boots cold from that spec, not resolving again", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    let lookups = 0;
+    const cached = h.runtime.cachedPrebuild.bind(h.runtime);
+    h.runtime.cachedPrebuild = (spec, options) => {
+      lookups++;
+      return cached(spec, options);
+    };
+
+    // Its env is another warm key: resolved, then a miss.
+    const job = await h.ops.startCreate(
+      agent,
+      h.request({ env: { MODE: "cold" } }),
+    );
+    expect(job.metadata?.warmPool).toBeUndefined();
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    expect(lookups).toBe(1);
+    const id = job.metadata?.sandboxId as string;
+    expect(new stores.DrizzleSandboxStore().get(id)?.spec.env).toMatchObject({
+      MODE: "cold",
+    });
+    await h.warm.settled();
+  });
+
   test("a re-bake replaces the stale warm sandboxes", async () => {
     const h = setup();
     const recipe: PrebuildSpec = {

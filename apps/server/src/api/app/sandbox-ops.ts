@@ -305,9 +305,10 @@ export class SandboxOps {
     if (pending) return pending;
     const started = (async () => {
       const { options, run } = this.prepareCreate(user, req);
-      const claimed = await this.claimWarm(user, req, options);
-      return (
-        claimed ?? this.jobs.dispatch(options, (_signal, onLog) => run(onLog))
+      const warm = await this.claimWarm(user, req, options);
+      if ("job" in warm) return warm.job;
+      return this.jobs.dispatch(options, (_signal, onLog) =>
+        run(onLog, warm.resolved),
       );
     })();
     // Registered before the first await: the job exists once it settles.
@@ -338,8 +339,8 @@ export class SandboxOps {
         } as Record<string, string>,
         unpooled: true,
       },
-      run: (onLog: (msg: string) => void) =>
-        this.createForUser(user, req, id, onLog),
+      run: (onLog: (msg: string) => void, resolved?: ResolvedSpawn) =>
+        this.createForUser(user, req, id, onLog, resolved),
     };
   }
 
@@ -350,24 +351,32 @@ export class SandboxOps {
    * `CLAIM_RESOLVE_MS`, and claim the warm sandbox whose key matches. The
    * job is then a record of the claim (its `sandboxId` the claimed one,
    * succeeded at once). Anything else is a miss, logged with its reason, and
-   * the spawn boots cold as usual: a recipe that needs a bake, a branch
-   * switch or clone, another key (resources, toolboxes, org, env, files).
+   * the spawn boots cold as usual (from the spec resolved here, if it got
+   * that far): a recipe that needs a bake, a branch switch or clone, another
+   * key (resources, toolboxes, org, env, files). What a spawn alone decides
+   * (its org, resources, explicit toolboxes) is checked before anything is
+   * resolved.
    */
   private async claimWarm(
     user: SandboxActor,
     req: CreateSandboxRequest,
     options: ReturnType<SandboxOps["prepareCreate"]>["options"],
-  ): Promise<JobRecord | undefined> {
+  ): Promise<{ job: JobRecord } | { resolved?: ResolvedSpawn }> {
     const { warmPools } = this;
-    if (!warmPools || req.repo) return undefined;
+    if (!warmPools || req.repo) return {};
     const recipe =
       req.prebuild ??
       ("snapshot" in req.source
         ? this.runtime.prebuildSpec(req.source.snapshot)
         : undefined);
-    if (!recipe) return undefined;
+    if (!recipe) return {};
     const poolId = warmPoolId(recipe);
-    if (!warmPools.hasReady(poolId)) return undefined;
+    const cheapMiss = this.cheapWarmMiss(user, req, poolId);
+    if (cheapMiss) {
+      log.info({ poolId, reason: cheapMiss }, "warm pool miss");
+      return {};
+    }
+    if (!warmPools.hasReady(poolId)) return {};
     let resolved: ResolvedSpawn | undefined;
     try {
       const outcome = await settledWithin(
@@ -379,7 +388,7 @@ export class SandboxOps {
           { poolId, reason: "spec resolution too slow" },
           "warm pool miss",
         );
-        return undefined;
+        return {};
       }
       resolved = outcome.value;
     } catch (err) {
@@ -387,19 +396,19 @@ export class SandboxOps {
         { poolId, err, reason: "spec resolution failed" },
         "warm pool miss",
       );
-      return undefined;
+      return {};
     }
     if (!resolved || resolved.repoSetup) {
       log.info(
         { poolId, reason: resolved ? "repo setup" : "needs a bake" },
         "warm pool miss",
       );
-      return undefined;
+      return { resolved };
     }
     const created = await warmPools.claim(poolId, resolved.spec);
-    if (!created) return undefined;
+    if (!created) return { resolved };
     warmPools.saveDeclared(user.id, resolved.prebuild, resolved.orgId);
-    return this.jobs.dispatch(
+    const job = this.jobs.dispatch(
       {
         ...options,
         metadata: {
@@ -413,6 +422,31 @@ export class SandboxOps {
         return created;
       },
     );
+    return { job };
+  }
+
+  /** Why a spawn cannot match the pool's warm sandboxes, from what it alone
+   * decides: another org (secrets), resources other than the defaults,
+   * explicit toolboxes. Undefined: worth resolving. */
+  private cheapWarmMiss(
+    user: SandboxActor,
+    req: CreateSandboxRequest,
+    poolId: string,
+  ): string | undefined {
+    if (req.toolboxes && req.toolboxes.length > 0) {
+      return "explicit toolboxes";
+    }
+    const { vcpus, memoryMb, ...otherResources } = req.resources ?? {};
+    if (
+      (vcpus !== undefined && vcpus !== defaultVcpus()) ||
+      (memoryMb !== undefined && memoryMb !== defaultMemoryMb()) ||
+      Object.keys(otherResources).length > 0
+    ) {
+      return "resources";
+    }
+    const orgId = resolveOrgId(this.control, user.id, req.orgId);
+    if (orgId !== this.warmPools?.orgOf(poolId)) return "another org";
+    return undefined;
   }
 
   /**
@@ -592,19 +626,21 @@ export class SandboxOps {
   }
 
   /**
-   * Resolve the spawn (baking its prebuild if needed), record it on its
-   * recipe's warm pool, and boot.
+   * Resolve the spawn (baking its prebuild if needed), unless the warm fast
+   * path already did (`given`), record it on its recipe's warm pool, and
+   * boot.
    */
   private async createForUser(
     user: SandboxActor,
     body: CreateSandboxRequest,
     id: string,
     onProgress: (msg: string) => void,
+    given?: ResolvedSpawn,
   ) {
     const { runtime } = this;
-    const resolved = await this.resolveSpawn(user, body, onProgress, {
-      bake: true,
-    });
+    const resolved =
+      given ??
+      (await this.resolveSpawn(user, body, onProgress, { bake: true }));
     const { spec, warnings, prebuild, orgId } = resolved;
     this.warmPools?.noteSpawn(spec);
     this.warmPools?.saveDeclared(user.id, prebuild, orgId);

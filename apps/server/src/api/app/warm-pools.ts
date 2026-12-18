@@ -357,6 +357,12 @@ export class WarmPools {
 
   // ── claim ──────────────────────────────────────────────────────────────
 
+  /** The org the pool's warm sandboxes run in (a spawn in another one
+   * cannot match them). */
+  orgOf(poolId: string): string | undefined {
+    return this.control.warmPoolService.getSetting(poolId)?.orgId;
+  }
+
   /** Whether the pool has a warm sandbox a claim could take right now (a
    * cheap check before resolving a spawn's whole spec). */
   hasReady(poolId: string): boolean {

@@ -279,7 +279,9 @@ dev server moves it: the stale warm sandboxes are destroyed and replaced.
 
 **Claim.** `SandboxOps.startCreate` first checks whether the recipe the spawn
 names (an inline `prebuild`, or the prebuild its `source.snapshot` is) has a
-ready warm sandbox. If so it resolves the spawn's whole spec without baking
+ready warm sandbox, unless the spawn alone rules it out (another org than
+the pool's, resources other than the defaults, explicit toolboxes). If so it
+resolves the spawn's whole spec without baking
 (10 s at most) and takes the ready warm sandbox with the same key: picked
 and marked `claiming` in one synchronous step, so two spawns never take the
 same one. `RuntimeService.handOver` then makes it the requester's: it
@@ -290,7 +292,7 @@ restarts the idle clock. The `sandbox-create` job then names the claimed
 sandbox and succeeds at once, and `create_sandbox` answers its id with
 `status: "running"`. A recipe that needs a bake, a branch switch or clone,
 another key or a failed hand-over (the sandbox is destroyed) boots cold, as
-before. Hits and misses are logged with the reason. A `claiming` row that no
+before, from the spec resolved for the claim when it got that far. Hits and misses are logged with the reason. A `claiming` row that no
 claim in flight holds (its hand-over and then its destroy failed) is
 destroyed by the next pass, or dropped when the hand-over had stored the
 claimer's spec.
