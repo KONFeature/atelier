@@ -113,4 +113,51 @@ describe("create_sandbox with a warm pool", () => {
     expect(named).toHaveLength(1);
     await h.warm.settled();
   });
+
+  test("a service account's declared warmPool: 1 fills its pool, the next call claims", async () => {
+    const h = warmPoolHarness();
+    // Its own org, an mcp-scope key, not an admin: the recipe's creator.
+    const kratos = h.control.organizationService.create("Kratos", "kratos");
+    const agent = h.bot("kratos-agent", kratos.id);
+    const mcp = await connector(h)(agent);
+    const prebuild = {
+      ...RECIPE,
+      build: [...(RECIPE.build ?? []), "echo kratos"],
+      warmPool: 1,
+    };
+    const create = (session: string) =>
+      mcp.call("create_sandbox", {
+        name: `kratos-${session}`,
+        spec: { source: { image: "dev-base" }, metadata: { session } },
+        prebuild,
+      });
+
+    // The first call bakes the recipe, boots cold and saves the pool.
+    const first = await create("s1");
+    expect(first.data.status).toBe("creating");
+    expect((await h.settledJob(first.data.jobId)).status).toBe("succeeded");
+    expect(
+      (await mcp.call("exec", { id: first.data.id, command: "true" })).isError,
+    ).toBe(false);
+    await h.warm.settled();
+    expect(h.rows()).toHaveLength(1);
+    const [warmId] = h.warmIds();
+    expect(h.runtime.getLabels(warmId as string)?.annotations).toMatchObject({
+      "atelier.dev/org-id": kratos.id,
+    });
+
+    // The next one takes the warm sandbox and execs on it at once.
+    const second = await create("s2");
+    expect(second.data).toMatchObject({ id: warmId, status: "running" });
+    const ran = await mcp.call("exec", { id: warmId, command: "true" });
+    expect(ran.isError).toBe(false);
+    expect(h.runtime.getLabels(warmId as string)?.metadata).toEqual({
+      session: "s2",
+      "atelier.dev/owner-id": agent.id,
+    });
+    // And the pool refills.
+    await h.warm.settled();
+    expect(h.rows()).toHaveLength(1);
+    expect(h.warmIds()).not.toContain(warmId);
+  });
 });
