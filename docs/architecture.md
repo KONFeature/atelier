@@ -328,7 +328,10 @@ A pool whose size a creator declared, not a server admin, keeps at most
 every pool together: admin-set pools get their share first, then the
 declared ones; within each, a pool keeps the warm sandboxes it has, then the
 rest goes one per pool per round, and a pool with no share is not even
-checked for staleness. Lowering it destroys the newest warm sandboxes
+checked for staleness. A pool that cannot use its share in a pass (its
+recipe stale, its spec unresolved, its boots backing off or stopped) keeps
+only the warm sandboxes it has (none while stale), and the rest of its
+share goes to the next pools in the same pass. Lowering it destroys the newest warm sandboxes
 (never one being claimed) until they fit, and 0 turns warm pools off (no
 claim either). A pool whose org was deleted keeps none. A warm sandbox boots from its
 snapshot, so that prebuild cannot be deleted until its pool is set to 0.

@@ -755,6 +755,69 @@ describe("warm pools", () => {
     expect(h.rows().filter((s) => s.poolId === declared)).toHaveLength(1);
   });
 
+  test("a pool whose boots stopped leaves its share of the cap to the others", async () => {
+    const h = setup();
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 2);
+    const recipeA = { ...RECIPE, build: ["make"] };
+    const poolA = warmPoolId(recipeA);
+    const a = await h.bake(h.admin, recipeA);
+    const create = h.runtime.create.bind(h.runtime);
+    h.runtime.create = async (spec, options) => {
+      if (spec.metadata?.["atelier.dev/warm-pool"] === poolA) {
+        throw new Error("no capacity");
+      }
+      return create(spec, options);
+    };
+    // The admin pool wants the whole cap, and every boot of it fails.
+    await h.setPool(a.ref, 2);
+    for (let i = 0; i < 5; i++) {
+      h.clock.now += 2 * 60 * 60_000;
+      await h.warm.reconcile();
+      await h.warm.settled();
+    }
+    // Stopped: no retry until its warm key changes.
+    const failures = h.warm.status(poolA).bootFailures;
+    expect(failures?.count).toBeGreaterThanOrEqual(5);
+    expect(failures?.retryAt).toBeUndefined();
+
+    const creator = h.bot("creator");
+    const job = await h.ops.startCreate(
+      creator,
+      h.request({ prebuild: { ...RECIPE, warmPool: 1 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows().map((s) => s.poolId)).toEqual([warmPoolId(RECIPE)]);
+  });
+
+  test("a pool backing off after a failed boot leaves its share to the others", async () => {
+    const h = setup();
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 2);
+    const recipeA = { ...RECIPE, build: ["make"] };
+    const poolA = warmPoolId(recipeA);
+    const a = await h.bake(h.admin, recipeA);
+    const create = h.runtime.create.bind(h.runtime);
+    h.runtime.create = async (spec, options) => {
+      if (spec.metadata?.["atelier.dev/warm-pool"] === poolA) {
+        throw new Error("no capacity");
+      }
+      return create(spec, options);
+    };
+    await h.setPool(a.ref, 2);
+    expect(h.warm.status(poolA).bootFailures?.count).toBeGreaterThan(0);
+
+    const creator = h.bot("creator");
+    const job = await h.ops.startCreate(
+      creator,
+      h.request({ prebuild: { ...RECIPE, warmPool: 1 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows().map((s) => s.poolId)).toEqual([warmPoolId(RECIPE)]);
+  });
+
   test("lowering prebuild.warmPoolMaxTotal destroys the newest warm sandboxes", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

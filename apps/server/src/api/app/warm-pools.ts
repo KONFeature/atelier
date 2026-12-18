@@ -136,20 +136,19 @@ export interface WarmPoolsDeps {
   now?: () => number;
 }
 
-/** What one pass wants for a pool: `hold` keeps its sandboxes as they are
- * (its spec could not be resolved this time: a repo HEAD that did not
- * resolve, an error); `stale` destroys them (the recipe needs a bake, so no
- * spawn can claim them). */
-type PoolPlan =
-  | { target: 0 }
-  | { target: number; hold: true }
-  | { target: number; stale: true }
-  | {
-      target: number;
-      spec: SandboxSpec;
-      key: string;
-      recipe: PrebuildSpec;
-    };
+/** What one pass found for a pool with a share of the cap: `hold` keeps
+ * its sandboxes as they are (its spec could not be resolved this time: a
+ * repo HEAD that did not resolve, an error); `stale` destroys them (the
+ * recipe needs a bake, so no spawn can claim them); else the spec its warm
+ * sandboxes boot. */
+type PoolResolution =
+  | { hold: true }
+  | { stale: true }
+  | { spec: SandboxSpec; key: string; recipe: PrebuildSpec };
+
+/** What one pass wants for a pool: how many warm sandboxes (its share of
+ * the cap) and how they are kept. */
+type PoolPlan = { target: 0 } | ({ target: number } & PoolResolution);
 
 export class WarmPools {
   private readonly runtime: RuntimeService;
@@ -553,27 +552,46 @@ export class WarmPools {
         log.info({ poolId: setting.poolId }, "warm pool of a deleted recipe");
       }
     }
-    const targets = this.allocate(settings, recipes, rows);
-    // Admin-set pools first (`allocate`'s order), then the rest.
-    const poolIds = new Set([
-      ...targets.keys(),
-      ...settings.keys(),
-      ...rows.map((s) => s.poolId),
-    ]);
     // Resolve every pool's spec first (async), then act on a fresh read of
     // the table in one synchronous step: a claim may have run meanwhile.
     // Only a pool with a share of the cap is resolved (no ls-remote, no
-    // re-bake for the others).
+    // re-bake for the others). A pool that cannot use all of its share this
+    // pass (stale, held, its boots stopped or backing off) is limited to
+    // what it can use, and the rest goes to the next pools.
+    const resolved = new Map<string, PoolResolution>();
+    const limits = new Map<string, number>();
+    let targets = this.allocate(settings, recipes, rows, limits);
+    for (let again = true; again; ) {
+      again = false;
+      for (const [poolId, share] of targets) {
+        const recipe = recipes.get(poolId);
+        if (resolved.has(poolId) || !recipe) continue;
+        const resolution = await this.resolve(
+          poolId,
+          settings.get(poolId),
+          recipe,
+        );
+        resolved.set(poolId, resolution);
+        const usable = this.usable(poolId, resolution, rows);
+        if (usable === undefined) continue;
+        limits.set(poolId, usable);
+        if (usable < share) again = true;
+      }
+      if (again) targets = this.allocate(settings, recipes, rows, limits);
+    }
+    // Admin-set pools first (`allocate`'s order), then the rest.
     const plans = new Map<string, PoolPlan>();
-    for (const poolId of poolIds) {
+    for (const poolId of [
+      ...targets.keys(),
+      ...settings.keys(),
+      ...rows.map((s) => s.poolId),
+    ]) {
+      if (plans.has(poolId)) continue;
+      const target = targets.get(poolId) ?? 0;
+      const resolution = resolved.get(poolId);
       plans.set(
         poolId,
-        await this.plan(
-          poolId,
-          targets.get(poolId) ?? 0,
-          settings.get(poolId),
-          recipes.get(poolId),
-        ),
+        target > 0 && resolution ? { target, ...resolution } : { target: 0 },
       );
     }
     this.act(plans);
@@ -584,13 +602,15 @@ export class WarmPools {
    * being claimed), up to its `targetOf`: admin-set pools first, then the
    * declared ones. Within each, a pool first keeps the warm sandboxes it
    * has (a full cap does not churn), then the rest goes one per pool per
-   * round, so one pool cannot take it all. Pools with no share are absent,
+   * round, so one pool cannot take it all. A pool in `limits` wants at most
+   * that many (what it can use this pass). Pools with no share are absent,
    * in that order.
    */
   private allocate(
     settings: Map<string, WarmPoolSetting>,
     recipes: Map<string, PrebuildSpec>,
     rows: WarmSandbox[],
+    limits: Map<string, number>,
   ): Map<string, number> {
     const live = rows.filter((s) => !this.destroying.has(s.sandboxId));
     let free =
@@ -599,7 +619,10 @@ export class WarmPools {
       .filter((setting) => recipes.has(setting.poolId))
       .map((setting) => ({
         poolId: setting.poolId,
-        want: this.targetOf(setting),
+        want: Math.min(
+          this.targetOf(setting),
+          limits.get(setting.poolId) ?? Number.POSITIVE_INFINITY,
+        ),
         admin: this.isPoolAdmin(setting.updatedBy),
         have: live.filter(
           (s) => s.poolId === setting.poolId && s.state === "warm",
@@ -632,13 +655,11 @@ export class WarmPools {
     return targets;
   }
 
-  private async plan(
+  private async resolve(
     poolId: string,
-    target: number,
     setting: WarmPoolSetting | undefined,
-    recipe: PrebuildSpec | undefined,
-  ): Promise<PoolPlan> {
-    if (target === 0 || !recipe) return { target: 0 };
+    recipe: PrebuildSpec,
+  ): Promise<PoolResolution> {
     try {
       const creator = this.runtime.prebuildCreator(recipe);
       const found = await this.lookup(poolId, recipe, creator);
@@ -647,21 +668,47 @@ export class WarmPools {
           { poolId, repos: found.repos },
           "warm pool holds: a repo HEAD did not resolve",
         );
-        return { target, hold: true };
+        return { hold: true };
       }
       if (found.state === "stale") {
         // Like the scheduler's rebuilds of moved prebuilds.
         if (this.control.serverConfigService.get("prebuild.gitTracking")) {
           this.rebake(poolId, recipe, creator);
         }
-        return { target, stale: true };
+        return { stale: true };
       }
       const spec = await this.warmSpec(found.snapshot.ref, setting?.orgId);
-      return { target, spec, key: warmKey(spec), recipe };
+      return { spec, key: warmKey(spec), recipe };
     } catch (err) {
       log.warn({ poolId, err }, "warm pool spec could not be resolved");
-      return { target, hold: true };
+      return { hold: true };
     }
+  }
+
+  /** How many warm sandboxes a pool can use this pass, when it cannot
+   * boot more (undefined: no limit): none while its recipe is stale, the
+   * ones it has while it holds or while its boots are stopped or backing
+   * off (`act` boots nothing for it). */
+  private usable(
+    poolId: string,
+    resolution: PoolResolution,
+    rows: WarmSandbox[],
+  ): number | undefined {
+    if ("stale" in resolution) return 0;
+    const live = rows.filter(
+      (s) =>
+        s.poolId === poolId &&
+        s.state === "warm" &&
+        !this.destroying.has(s.sandboxId) &&
+        !this.destroyAfterBoot.has(s.sandboxId),
+    );
+    if ("hold" in resolution) return live.length;
+    const failed = this.bootFailures.get(poolId);
+    // Another key (a re-bake, a toolbox change) starts over (`act`).
+    if (!failed || failed.key !== resolution.key) return undefined;
+    const retryAt = this.bootRetryAt(failed);
+    if (retryAt !== undefined && this.now() >= retryAt) return undefined;
+    return live.filter((s) => s.warmKey === resolution.key).length;
   }
 
   /** Apply the plans: destroy dead, stale and surplus warm sandboxes, then
