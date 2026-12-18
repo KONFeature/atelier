@@ -457,7 +457,7 @@ export function registerSandboxTools(
       async ({ spec, name, toolboxes, prebuild, repo, orgId }, ctx) => {
         if (name) {
           // Still booting: the retry follows the same job.
-          const existing = sandboxOps.findNamed(user.id, name);
+          const existing = await sandboxOps.findNamed(user.id, name);
           if (existing) {
             return answer(
               ctx,

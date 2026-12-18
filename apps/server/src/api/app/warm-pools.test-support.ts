@@ -109,8 +109,9 @@ export function warmPoolHarness() {
   };
   const admin = person("root", adminsOrg.id, "owner");
   control.orgMemberService.addMember(team, admin.id, "member");
-  const bot = (name: string) =>
-    actor(control.serviceAccountService.create({ name, orgId: team }).id);
+  /** A service account, a member of `orgId` (default: the team org). */
+  const bot = (name: string, orgId: string = team) =>
+    actor(control.serviceAccountService.create({ name, orgId }).id);
 
   /** The warm sandboxes, booting or ready. */
   const rows = () =>

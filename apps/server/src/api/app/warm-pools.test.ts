@@ -73,7 +73,7 @@ describe("warm pools", () => {
       for (const user of [h.admin, member, agent]) {
         expect(h.control.canAccessSandbox(user.id, labels ?? {})).toBe(false);
       }
-      expect(h.ops.findNamed(agent.id, id)).toBeUndefined();
+      expect(await h.ops.findNamed(agent.id, id)).toBeUndefined();
       expect(h.control.warmPoolService.isWarm(id)).toBe(true);
     }
     expect(h.warm.decorate(h.runtime.listPrebuilds())[0]?.warmPool).toEqual({
@@ -120,7 +120,7 @@ describe("warm pools", () => {
     expect(h.control.canAccessSandbox(h.bot("other").id, labels ?? {})).toBe(
       false,
     );
-    expect(h.ops.findNamed(agent.id, "script-1")?.id).toBe(id);
+    expect((await h.ops.findNamed(agent.id, "script-1"))?.id).toBe(id);
     // Its config and files were pushed for the claimer.
     expect(h.pushed.map((p) => p.id)).toContain(id);
     expect(h.written.some((w) => w.id === id)).toBe(true);
@@ -349,6 +349,41 @@ describe("warm pools", () => {
     expect(h.control.warmPoolService.getSetting(poolId)?.size).toBe(2);
     await h.warm.settled();
   });
+
+  for (const [label, extra] of [
+    ["a warm hit", {}],
+    ["a cold miss", { resources: { vcpus: 3 } }],
+  ] as const) {
+    test(`same-name creates during a claim get one sandbox (${label})`, async () => {
+      const h = setup();
+      const agent = h.bot("agent");
+      const { ref } = await h.bake(agent);
+      await h.setPool(ref, 1);
+      const named = h.request({
+        ...extra,
+        annotations: { "atelier.dev/name": "script-1" },
+      });
+
+      const first = h.ops.startCreate(agent, named);
+      // Before the first create has a job: the retry and a lookup join it.
+      const [a, b, found] = await Promise.all([
+        first,
+        h.ops.startCreate(agent, named),
+        h.ops.findNamed(agent.id, "script-1"),
+      ]);
+      expect(b.id).toBe(a.id);
+      expect(found?.id).toBe(a.metadata?.sandboxId);
+      expect(found?.jobId).toBe(a.id);
+      expect((await h.settledJob(a.id)).status).toBe("succeeded");
+      const named1 = h.runtime
+        .list()
+        .filter((s) => s.annotations?.["atelier.dev/name"] === "script-1");
+      expect(named1.map((s) => s.id)).toEqual([
+        a.metadata?.sandboxId as string,
+      ]);
+      await h.warm.settled();
+    });
+  }
 
   test("concurrent spawns never claim the same warm sandbox", async () => {
     const h = setup();

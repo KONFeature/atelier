@@ -109,6 +109,11 @@ interface ResolvedSpawn {
   orgId?: string;
 }
 
+/** The key of a caller's named create in `SandboxOps.pendingNamed`. */
+function namedCreateKey(userId: string, name: string): string {
+  return `${userId}\u0000${name}`;
+}
+
 /** A short, human label for a sandbox-create job's queue row — the spec's
  * opaque name/workspace metadata when present, else its source. */
 function sandboxLabel(req: CreateSandboxRequest): string {
@@ -252,6 +257,11 @@ export class SandboxOps {
   /** When a wake-up resume of a sandbox last ended without the sandbox
    * running (the retry cooldown); cleared once one succeeds. */
   private readonly lastWake = new Map<string, number>();
+  /** Named creates whose job is not dispatched yet (a warm claim still
+   * resolving), by `namedCreateKey`: neither a job nor the sandbox's name
+   * annotation exists yet, so a same-name retry joins this one instead of
+   * starting a duplicate. */
+  private readonly pendingNamed = new Map<string, Promise<JobRecord>>();
   private readonly now: () => number;
 
   constructor(deps: SandboxOpsDeps) {
@@ -281,17 +291,32 @@ export class SandboxOps {
    *
    * A spawn of a prebuild recipe with a ready warm sandbox first tries to
    * claim it (`claimWarm`): then the job's sandbox is the claimed one,
-   * already running, and the job succeeds at once.
+   * already running, and the job succeeds at once. A named create (the
+   * `atelier.dev/name` annotation) made while another of the caller's with
+   * the same name has not dispatched its job yet gets that job.
    */
-  async startCreate(
+  startCreate(
     user: SandboxActor,
     req: CreateSandboxRequest,
   ): Promise<JobRecord> {
-    const { options, run } = this.prepareCreate(user, req);
-    const claimed = await this.claimWarm(user, req, options);
-    return (
-      claimed ?? this.jobs.dispatch(options, (_signal, onLog) => run(onLog))
-    );
+    const name = req.annotations?.[SANDBOX_NAME_ANNOTATION];
+    const key = name ? namedCreateKey(user.id, name) : undefined;
+    const pending = key ? this.pendingNamed.get(key) : undefined;
+    if (pending) return pending;
+    const started = (async () => {
+      const { options, run } = this.prepareCreate(user, req);
+      const claimed = await this.claimWarm(user, req, options);
+      return (
+        claimed ?? this.jobs.dispatch(options, (_signal, onLog) => run(onLog))
+      );
+    })();
+    // Registered before the first await: the job exists once it settles.
+    if (key) {
+      this.pendingNamed.set(key, started);
+      const done = () => this.pendingNamed.delete(key);
+      started.then(done, done);
+    }
+    return started;
   }
 
   private prepareCreate(user: SandboxActor, req: CreateSandboxRequest) {
@@ -746,13 +771,25 @@ export class SandboxOps {
 
   /**
    * The caller's sandbox called `name` (the `atelier.dev/name` annotation),
-   * or the create job still booting it: what makes a retried `create_sandbox`
-   * return the same sandbox instead of a duplicate.
+   * or the create job still booting it, or (awaited) the create that has
+   * not dispatched its job yet: what makes a retried `create_sandbox` return
+   * the same sandbox instead of a duplicate.
    */
-  findNamed(
+  async findNamed(
     userId: string,
     name: string,
-  ): { id: string; status: string; jobId?: string } | undefined {
+  ): Promise<{ id: string; status: string; jobId?: string } | undefined> {
+    const pending = this.pendingNamed.get(namedCreateKey(userId, name));
+    if (pending) {
+      // A failed create left nothing: look up as usual.
+      const job = await pending.catch(() => undefined);
+      const id = job?.metadata?.sandboxId;
+      if (job && id) {
+        // A claimed warm sandbox (its job names the pool) already runs.
+        const status = job.metadata?.warmPool ? "running" : "creating";
+        return { id, status, jobId: job.id };
+      }
+    }
     const existing = this.runtime
       .list()
       .find(
