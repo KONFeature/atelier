@@ -279,6 +279,10 @@ export const ExecRequestSchema = Type.Object(
     user: Type.Optional(
       Type.Union([Type.Literal("dev"), Type.Literal("root")]),
     ),
+    // Variables for this call only, layered over the sandbox's env (the call
+    // wins): the way to hand a command a secret without storing it. Names
+    // are `[A-Za-z_][A-Za-z0-9_]*`; values are never stored or logged.
+    env: Type.Optional(Type.Record(Type.String(), Type.String())),
   },
   { additionalProperties: false, $id: "ExecRequest" },
 );

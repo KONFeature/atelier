@@ -102,6 +102,14 @@ export function registerSandboxIoTools(
           .enum(["dev", "root"])
           .optional()
           .describe("Run as this user (default dev)"),
+        env: z
+          .record(z.string(), z.string())
+          .optional()
+          .describe(
+            "Variables for this call only (e.g. secrets), layered over the " +
+              "sandbox's env; names [A-Za-z_][A-Za-z0-9_]*. Never stored " +
+              "or logged.",
+          ),
         maxOutputChars: z
           .number()
           .int()

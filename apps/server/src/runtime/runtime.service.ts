@@ -931,6 +931,7 @@ export class RuntimeService {
       workdir: req.cwd,
       // Default to the sandbox's `dev` user (matches SSH); `root` is opt-in.
       user: req.user ?? "dev",
+      env: req.env,
     });
   }
 

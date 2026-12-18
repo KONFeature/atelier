@@ -26,6 +26,8 @@ let app: Elysia;
 let server: ReturnType<Elysia["listen"]>;
 const users: Record<string, AuthUser> = {};
 const calls: string[] = [];
+/** What `POST /v1/sandboxes/:id/exec` handed the runtime. */
+const execRequests: unknown[] = [];
 
 /** id → labels of the fake runtime's sandboxes. */
 let labels: Record<
@@ -109,8 +111,9 @@ beforeAll(async () => {
         )
         .map(([id, l]) => ({ id, status: "running", ...l })),
     get: async (id: string) => ({ id, status: "running" }),
-    exec: async (id: string) => {
+    exec: async (id: string, req: unknown) => {
       calls.push(`exec:${id}`);
+      execRequests.push(req);
       return { exitCode: 0, stdout: "", stderr: "" };
     },
     destroy: async (id: string) => {
@@ -281,6 +284,19 @@ describe("sandbox routes", () => {
       }
     });
   }
+
+  test("POST exec hands a per-call env to the runtime", async () => {
+    execRequests.length = 0;
+    const body = { command: "id", env: { ENVIO_TOKEN: "s3cret" } };
+    const res = await request(
+      "owner",
+      "POST",
+      "/v1/sandboxes/owned/exec",
+      body,
+    );
+    expect(res.status).toBe(200);
+    expect(execRequests).toEqual([body]);
+  });
 
   test("a sandbox with no recorded owner or org is a 404 for everyone", async () => {
     for (const who of ["stranger", "owner", "member"]) {

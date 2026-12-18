@@ -1,10 +1,11 @@
 import { version as serverVersion } from "../../../package.json";
-import { SandboxError } from "../../shared/errors.ts";
+import { SandboxError, ValidationError } from "../../shared/errors.ts";
 import { createChildLogger } from "../../shared/lib/logger.ts";
 import type { AgentActivityReport } from "../activity.ts";
 import type { AgentConfig } from "../agent-config.ts";
 import type { AgentEndpoint } from "../backend/backend.types.ts";
 import {
+  AGENT_FEATURE_EXEC_ENV,
   BUILD_TIMEOUT_MS,
   EXEC_DEFAULT_TIMEOUT_MS,
   EXEC_MARGIN_MS,
@@ -76,6 +77,43 @@ class AgentRequestError extends SandboxError {
   }
 }
 
+/** The sandbox's agent predates a feature the request needs: it would ignore
+ * the field instead of failing, so the request is refused before it is sent.
+ * The agent is baked into the base image, which is what has to be rebuilt. */
+class AgentOutdatedError extends SandboxError {
+  constructor(sandboxId: string, what: string, version: string | undefined) {
+    super(
+      `The agent in sandbox ${sandboxId} (version ${version ?? "unknown"}) ` +
+        `does not support ${what}. Rebuild its base image (console Images ` +
+        "page, or manage_images on the admin MCP), then create a new " +
+        "sandbox from it: an inline prebuild recipe re-bakes on the new image.",
+      "AGENT_OUTDATED",
+      409,
+    );
+    this.name = "AgentOutdatedError";
+  }
+}
+
+/** A shell-safe environment variable name (the agent checks the same). */
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/** Refuse a per-call exec env the agent would refuse, naming the variable,
+ * never its value (values are often secrets). */
+function assertExecEnv(env: Record<string, string>): void {
+  for (const [name, value] of Object.entries(env)) {
+    if (!ENV_NAME.test(name)) {
+      throw new ValidationError(
+        `env: \`${name}\` is not a valid variable name ([A-Za-z_][A-Za-z0-9_]*)`,
+      );
+    }
+    if (value.includes("\u0000")) {
+      throw new ValidationError(
+        `env: the value of \`${name}\` contains a NUL byte`,
+      );
+    }
+  }
+}
+
 interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "DELETE";
   body?: unknown;
@@ -96,6 +134,12 @@ export class AgentClient {
   private readonly tokens = new Map<string, string>();
   // Sandboxes already checked for an agent/server version mismatch.
   private readonly versionChecked = new Set<string>();
+  // What each sandbox's agent reported on `/health`: the binary is fixed for
+  // the compute's lifetime, so it is read once and dropped with the endpoint.
+  private readonly agentHealth = new Map<
+    string,
+    Pick<AgentHealth, "version" | "features">
+  >();
 
   constructor(
     private readonly resolveEndpoint: AgentEndpointResolver,
@@ -136,6 +180,31 @@ export class AgentClient {
     );
   }
 
+  /** Record what a `/health` answer says about the agent binary. */
+  private noteHealth(sandboxId: string, health: AgentHealth): void {
+    this.checkVersion(sandboxId, health.version);
+    this.agentHealth.set(sandboxId, {
+      version: health.version,
+      features: health.features,
+    });
+  }
+
+  /** Refuse when the sandbox's agent does not report `feature` on
+   * `/health` (asked once per compute, then cached). */
+  private async requireFeature(
+    sandboxId: string,
+    feature: string,
+    what: string,
+  ): Promise<void> {
+    let seen = this.agentHealth.get(sandboxId);
+    if (!seen) {
+      await this.health(sandboxId);
+      seen = this.agentHealth.get(sandboxId);
+    }
+    if (seen?.features?.includes(feature)) return;
+    throw new AgentOutdatedError(sandboxId, what, seen?.version);
+  }
+
   /**
    * Drop the cached endpoint for a sandbox. Callers invoke this whenever
    * compute is recreated or removed (restart/recover/destroy) — an explicit
@@ -144,6 +213,7 @@ export class AgentClient {
   invalidatePodIp(sandboxId: string): void {
     this.endpointCache.delete(sandboxId);
     this.versionChecked.delete(sandboxId);
+    this.agentHealth.delete(sandboxId);
   }
 
   private async getAgentUrl(sandboxId: string): Promise<string> {
@@ -241,7 +311,7 @@ export class AgentClient {
 
   async health(sandboxId: string): Promise<AgentHealth> {
     const health = await this.request<AgentHealth>(sandboxId, "/health");
-    this.checkVersion(sandboxId, health.version);
+    this.noteHealth(sandboxId, health);
     return health;
   }
 
@@ -354,7 +424,7 @@ export class AgentClient {
         // gates on the primary separately via waitForPrimary after reconcile.
         if (response.ok) {
           const health = (await response.json()) as AgentHealth;
-          this.checkVersion(sandboxId, health.version);
+          this.noteHealth(sandboxId, health);
           this.endpointCache.set(sandboxId, endpoint);
           log.info({ sandboxId, podIp: endpoint.host }, "Agent is alive");
           return { ready: true, podIp: endpoint.host };
@@ -545,6 +615,13 @@ export class AgentClient {
     );
   }
 
+  /**
+   * Run a one-shot command (`POST /exec`). `env` is layered over the pod env
+   * for this call only and may hold secrets: it is sent to the agent and
+   * nowhere else (never logged, never in an error). It needs an agent that
+   * reports {@link AGENT_FEATURE_EXEC_ENV}; an older one is refused with
+   * `AGENT_OUTDATED` rather than running the command without it.
+   */
   async exec(
     sandboxId: string,
     command: string,
@@ -552,9 +629,22 @@ export class AgentClient {
       timeout?: number;
       user?: "dev" | "root";
       workdir?: string;
+      env?: Record<string, string>;
       signal?: AbortSignal;
     } = {},
   ): Promise<ExecResult> {
+    const env =
+      options.env && Object.keys(options.env).length > 0
+        ? options.env
+        : undefined;
+    if (env) {
+      assertExecEnv(env);
+      await this.requireFeature(
+        sandboxId,
+        AGENT_FEATURE_EXEC_ENV,
+        "a per-call exec `env`",
+      );
+    }
     // Always name the timeout: the agent's own default is longer than the
     // client would wait, which turned a slow command into a 503.
     const timeout = options.timeout ?? EXEC_DEFAULT_TIMEOUT_MS;
@@ -566,6 +656,7 @@ export class AgentClient {
         timeout,
         user: options.user,
         workdir: options.workdir,
+        env,
       },
       timeout + EXEC_MARGIN_MS,
       options.signal,

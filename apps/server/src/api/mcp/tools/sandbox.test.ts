@@ -1113,6 +1113,22 @@ describe("exec", () => {
     expect(res.data.hint).toContain("read_files");
   });
 
+  test("env goes to the runtime for that call; a bad one never does, nor into the error", async () => {
+    const { call, fake } = await setup();
+    const secret = "envio-s3cret";
+    await call("exec", { id: "s", command: "x", env: { ENVIO_TOKEN: secret } });
+    expect(fake.calls.exec[0]?.req.env).toEqual({ ENVIO_TOKEN: secret });
+
+    const bad = await call("exec", {
+      id: "s",
+      command: "x",
+      env: { ENVIO_TOKEN: secret, N: 5 },
+    });
+    expect(bad.isError).toBe(true);
+    expect(bad.raw).not.toContain(secret);
+    expect(fake.calls.exec).toHaveLength(1);
+  });
+
   test("out-of-range timeouts never reach the runtime", async () => {
     const { call, fake } = await setup();
     const res = await call("exec", {
