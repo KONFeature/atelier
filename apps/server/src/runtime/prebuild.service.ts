@@ -221,7 +221,10 @@ export class PrebuildService {
     // recipe's first bake — whatever the caller declared.
     const known = this.recipeSnapshots(spec).length > 0;
     const surface = save || !known ? declared : this.recipeSurface(spec);
-    const toBake: PrebuildSpec = { ...withoutSurface(spec), ...surface };
+    // The warm pool size is a setting of the recipe the api/ layer keeps:
+    // a snapshot never stores it.
+    const { warmPool: _warmPool, ...baked } = withoutSurface(spec);
+    const toBake: PrebuildSpec = { ...baked, ...surface };
     // A save becomes the recipe's, on its older snapshots too — also when it
     // joins a bake another caller (a spawn) started.
     const saved = (snapshot: SnapshotRef): SnapshotRef => {
@@ -334,6 +337,13 @@ export class PrebuildService {
     this.assertMaySaveSurface(record.spec, runtimeSurfaceOf(surface), editor);
     this.writeRecipeSurface(record, runtimeSurfaceOf(surface));
     return this.snapshots.get(ref)?.spec ?? record.spec;
+  }
+
+  /** The user who created the recipe: the `createdBy` of its oldest
+   * snapshot (a rebuild by someone else never makes them the creator).
+   * Undefined when it was never baked or no creator was recorded. */
+  creatorOf(spec: PrebuildSpec): string | undefined {
+    return this.recipeSnapshots(spec).at(-1)?.createdBy;
   }
 
   /** The recipe a stored prebuild was baked from, or `undefined` for any

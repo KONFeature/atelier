@@ -16,6 +16,7 @@ import {
   type ActivitySignal,
   type AddPortRequest,
   type CreateSandboxResponse,
+  canonicalJson,
   type ExecRequest,
   gatingProcessNames,
   type PatchFilesRequest,
@@ -61,7 +62,8 @@ import {
   type SandboxActivityRecord,
 } from "./activity.ts";
 import type { HookPhase, WriteFilesResult } from "./agent/index.ts";
-import { AgentClient } from "./agent/index.ts";
+import { AgentClient, toFileWrites } from "./agent/index.ts";
+import { specToAgentConfig } from "./agent-config.ts";
 import { createSandboxBackend, type SandboxBackend } from "./backend/index.ts";
 import { provisionAgent } from "./boot-agent.ts";
 import { BuildPods, type OnLog } from "./build-pod.ts";
@@ -108,6 +110,20 @@ import {
 import { ToolsetService } from "./toolset.service.ts";
 
 const log = createChildLogger("runtime");
+
+/** What a boot fixes for a sandbox's life, canonical: `handOver` refuses a
+ * spec that would need another boot. */
+function bootShape(spec: SandboxSpec): string {
+  return canonicalJson({
+    source: spec.source,
+    toolsets: spec.toolsets ?? [],
+    resources: spec.resources,
+    processes: spec.processes ?? [],
+    ports: spec.ports ?? [],
+    hooks: spec.hooks ?? {},
+    caches: spec.caches ?? [],
+  });
+}
 
 export interface RuntimeCreateOptions {
   /** Externally-chosen sandbox id (control assigns it). Defaults to a nanoid. */
@@ -404,6 +420,51 @@ export class RuntimeService {
       this.sandboxes.update(id, { status: "error" });
       throw error;
     }
+  }
+
+  // ── hand-over ──────────────────────────────────────────────────────────
+
+  /**
+   * Give a running sandbox a new stored spec without booting it again (a
+   * warm sandbox taken by a spawn). What its boot fixed must be unchanged:
+   * source, toolsets, resources, processes, ports, hooks and caches
+   * (`ConflictError` otherwise). The rest is applied live: the resolved
+   * config (env) is pushed and the spec's files are written, git
+   * credentials included, then the spec and its metadata are stored. Its
+   * processes keep running: they never see a changed env or file, so a
+   * caller that cares compares those too. The sandbox counts as created
+   * now (`createdAt`, the idle clock).
+   */
+  async handOver(
+    id: string,
+    spec: SandboxSpec,
+  ): Promise<CreateSandboxResponse> {
+    rejectDuplicateToolsetRefs(spec);
+    return this.opLock.run(id, async () => {
+      const record = this.requireRunning(id);
+      if (bootShape(record.spec) !== bootShape(spec)) {
+        throw new ConflictError(
+          `Sandbox ${id} booted another source, toolsets, resources, ` +
+            "processes, ports, hooks or caches than this spec",
+        );
+      }
+      const bootSpec = await this.toBootSpec(spec);
+      await this.agent.putConfig(id, specToAgentConfig(id, bootSpec));
+      if (bootSpec.files && bootSpec.files.length > 0) {
+        await this.agent.writeFiles(id, toFileWrites(bootSpec.files));
+      }
+      this.sandboxes.update(id, {
+        spec,
+        metadata: spec.metadata ?? {},
+        createdAt: new Date().toISOString(),
+      });
+      this.activity.touch(id, "lifecycle");
+      return {
+        id,
+        urls: await this.urlsFor(id, spec),
+        generated: record.generated,
+      };
+    });
   }
 
   // ── read ───────────────────────────────────────────────────────────────
@@ -1224,6 +1285,10 @@ export class RuntimeService {
 
   prebuildSpec(ref: string): PrebuildSpec | undefined {
     return this.prebuilds.specOf(ref);
+  }
+
+  prebuildCreator(spec: PrebuildSpec): string | undefined {
+    return this.prebuilds.creatorOf(spec);
   }
 
   prebuildSurface(ref: string): RuntimeSurface {
