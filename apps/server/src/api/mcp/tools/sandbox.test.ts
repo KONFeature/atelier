@@ -809,6 +809,39 @@ describe("read tools", () => {
     expect(theirs.raw).not.toContain("build step failed");
   });
 
+  test("get_sandbox on a sandbox whose boot failed answers the create's error", async () => {
+    // Set up first: each setup empties the shared job feed.
+    const other = await setup();
+    const { call, fake, jobs } = await setup();
+    // The record exists from before the boot; the failed boot parks it in
+    // `error`.
+    fake.runtime.create = async () => {
+      fake.setStatus("error");
+      throw new Error("sandbox never became ready: pod evicted");
+    };
+    const get = fake.runtime.get;
+    fake.runtime.get = async () => ({ ...(await get()), status: "error" });
+    const created = await call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+    });
+    await settle(jobs);
+    const res = await call("get_sandbox", { id: created.data.id });
+    expect(res.isError).toBeFalsy();
+    expect(res.data).toMatchObject({
+      status: "error",
+      error: expect.stringContaining("pod evicted"),
+    });
+
+    // Someone else reading a sandbox in error (same job feed): not that
+    // create's error.
+    other.fake.setStatus("error");
+    const og = other.fake.runtime.get;
+    other.fake.runtime.get = async () => ({ ...(await og()), status: "error" });
+    const theirs = await other.call("get_sandbox", { id: created.data.id });
+    expect(theirs.data).toMatchObject({ status: "error" });
+    expect(theirs.data).not.toHaveProperty("error");
+  });
+
   test("get_sandbox waiting on a create that fails returns its error", async () => {
     const { call, fake, jobs } = await setup();
     fake.runtime.getLabels = () => undefined as never;

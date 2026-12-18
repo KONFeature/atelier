@@ -341,14 +341,24 @@ export function registerSandboxTools(
             if (failure) return failure;
             guard(id);
           }
-          return text(
-            sandboxView(
-              await runtime.get(id),
+          const state = await runtime.get(id);
+          // A boot that failed after the record was written parks it in
+          // `error`: the caller's own failed create says why.
+          const createError =
+            state.status === "error"
+              ? sandboxOps.failedCreate(user.id, id)
+              : undefined;
+          return text({
+            ...sandboxView(
+              state,
               verbose,
               container.idle.summary(id),
               setupView(sandboxOps.latestSetup(id)),
             ),
-          );
+            ...(createError
+              ? { error: createError.error ?? "create failed" }
+              : {}),
+          });
         }
 
         rejectParams(

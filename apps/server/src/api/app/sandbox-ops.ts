@@ -860,9 +860,10 @@ export class SandboxOps {
   }
 
   /** `userId`'s create of `id` that failed (a recipe that didn't build, a
-   * boot that never came up), among the recent jobs: the sandbox was never
-   * recorded, so without it the id reads as unknown. Only for an id the
-   * runtime doesn't know, so the scan stays off the common path. */
+   * boot that never came up), among the recent jobs: why the sandbox was
+   * never recorded (the id reads as unknown) or sits in `error`. Only for
+   * an id the runtime doesn't know or one in `error`, so the scan stays off
+   * the common path. */
   failedCreate(userId: string, id: string): JobRecord | undefined {
     return this.jobs
       .list(FAILED_CREATE_SCAN)
