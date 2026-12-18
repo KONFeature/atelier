@@ -482,6 +482,30 @@ describe("warm pools", () => {
     expect(h.warm.status(poolId).bootFailures).toBeUndefined();
   });
 
+  test("another size restarts a pool whose boots stopped", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const poolId = warmPoolId(RECIPE);
+    const create = h.runtime.create.bind(h.runtime);
+    h.runtime.create = async () => {
+      throw new Error("no capacity");
+    };
+    await h.setPool(ref, 1);
+    for (let i = 0; i < 5; i++) {
+      h.clock.now += 2 * 60 * 60_000;
+      await h.warm.reconcile();
+      await h.warm.settled();
+    }
+    expect(h.warm.status(poolId).bootFailures).toEqual({ count: 5 });
+
+    // The operator fixed the cause: set the pool again (to 0, then back).
+    h.runtime.create = create;
+    await h.setPool(ref, 0);
+    await h.setPool(ref, 1);
+    expect(h.warm.status(poolId).bootFailures).toBeUndefined();
+    expect(h.rows()).toHaveLength(1);
+  });
+
   test("a warm sandbox destroyed mid-boot is destroyed once its boot ends", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

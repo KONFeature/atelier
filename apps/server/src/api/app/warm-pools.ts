@@ -197,7 +197,8 @@ export class WarmPools {
    * A server admin sets the pool of the recipe behind prebuild `ref` (the
    * caller checks the admin part). The org defaults to the pool's current
    * one, else the default org, and the setter must be a member of it: its
-   * warm sandboxes boot with that org's secrets and toolboxes. Size 0 boots
+   * warm sandboxes boot with that org's secrets and toolboxes. Another size
+   * or org clears the pool's failed boots and re-bake backoff. Size 0 boots
    * nothing, so any admin may set it (before deleting the prebuild). The
    * routes
    * refuse a service account (its declared `warmPool` goes through
@@ -217,10 +218,9 @@ export class WarmPools {
     ) {
       throw new ValidationError(`Unknown organization ${req.orgId}`);
     }
+    const current = this.control.warmPoolService.getSetting(poolId);
     const orgId =
-      req.orgId ??
-      this.control.warmPoolService.getSetting(poolId)?.orgId ??
-      this.control.defaultOrg.defaultOrgId();
+      req.orgId ?? current?.orgId ?? this.control.defaultOrg.defaultOrgId();
     if (req.size > 0 && orgId !== undefined && !this.isMember(orgId, actorId)) {
       throw new ForbiddenError(
         `Only a member of organization ${orgId} can run a warm pool in it`,
@@ -232,7 +232,12 @@ export class WarmPools {
       new Date(this.now()),
     );
     log.info({ poolId, ref, size: req.size, orgId }, "warm pool set");
-    this.lookups.delete(poolId);
+    // Another size or org restarts a pool whose boots or re-bakes stopped.
+    if (current?.size !== req.size || current.orgId !== orgId) {
+      this.forget(poolId);
+    } else {
+      this.lookups.delete(poolId);
+    }
     void this.reconcile();
     return this.status(poolId);
   }
@@ -285,7 +290,7 @@ export class WarmPools {
       new Date(this.now()),
     );
     log.info({ poolId, size, orgId: org }, "declared warm pool saved");
-    this.lookups.delete(poolId);
+    this.forget(poolId);
     void this.reconcile();
   }
 

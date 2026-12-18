@@ -275,7 +275,9 @@ warm key. Boots run as `sandbox-create` jobs (unowned: admins see them), at
 most 2 at once. A pool whose boot failed waits 5 minutes before the next,
 twice as long after each further failure in a row (up to 2 hours), and after
 5 in a row stops until its warm key changes; `warmPool.bootFailures` in the
-prebuild list says so.
+prebuild list says so. Setting (or declaring) another size or org for a
+pool clears its failed boots and re-bake backoff: set it to 0 and back to
+restart a stopped pool.
 
 **Warm key.** A hash of what a claim cannot change in a booted sandbox: the
 snapshot, toolset refs, resources, processes, ports, hooks, caches, env and
