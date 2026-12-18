@@ -46,7 +46,11 @@ import type {
   WarmSandbox,
 } from "../../control/index.ts";
 import type { JobService, RuntimeService } from "../../runtime/index.ts";
-import { NotFoundError, ValidationError } from "../../shared/errors.ts";
+import {
+  ForbiddenError,
+  NotFoundError,
+  ValidationError,
+} from "../../shared/errors.ts";
 import { safeNanoid } from "../../shared/lib/id.ts";
 import { createChildLogger } from "../../shared/lib/logger.ts";
 import {
@@ -154,8 +158,14 @@ export class WarmPools {
 
   // ── settings ───────────────────────────────────────────────────────────
 
-  /** A server admin sets the pool of the recipe behind prebuild `ref`. The
-   * org defaults to the pool's current one, else the default org. */
+  /**
+   * A server admin sets the pool of the recipe behind prebuild `ref` (the
+   * caller checks the admin part). The org defaults to the pool's current
+   * one, else the default org, and the setter must be a member of it: its
+   * warm sandboxes boot with that org's secrets and toolboxes. The routes
+   * refuse a service account (its declared `warmPool` goes through
+   * `saveDeclared`).
+   */
   setPool(
     actorId: string,
     ref: string,
@@ -174,6 +184,11 @@ export class WarmPools {
       req.orgId ??
       this.control.warmPoolService.getSetting(poolId)?.orgId ??
       this.control.defaultOrg.defaultOrgId();
+    if (orgId !== undefined && !this.isMember(orgId, actorId)) {
+      throw new ForbiddenError(
+        `Only a member of organization ${orgId} can run a warm pool in it`,
+      );
+    }
     this.control.warmPoolService.setSetting(poolId, {
       size: req.size,
       orgId,
@@ -721,14 +736,24 @@ export class WarmPools {
     );
   }
 
+  /** Whether `userId` (absent: nobody) is a member of `orgId`. */
+  private isMember(orgId: string, userId: string | undefined): boolean {
+    return (
+      userId !== undefined &&
+      this.control.orgMemberService.getMembership(orgId, userId) !== undefined
+    );
+  }
+
   /** How many warm sandboxes the pool keeps now: its size while the recipe
    * was spawned (or the pool set) within `prebuild.warmPoolIdleDays`, else
-   * 0. A pool in an org that no longer exists keeps none. */
+   * 0. A pool in an org that no longer exists, or whose setter is no longer
+   * a member of it (they no longer get its secrets), keeps none. */
   private targetOf(setting: WarmPoolSetting | undefined): number {
     if (!setting || setting.size <= 0) return 0;
     if (
       setting.orgId &&
-      !this.control.organizationService.getById(setting.orgId)
+      (!this.control.organizationService.getById(setting.orgId) ||
+        !this.isMember(setting.orgId, setting.updatedBy))
     ) {
       return 0;
     }

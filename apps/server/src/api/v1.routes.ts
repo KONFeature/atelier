@@ -298,11 +298,13 @@ export function createV1Routes(container: ServerContainer) {
           }),
         },
       )
-      // The warm pool of the prebuild's recipe (server admins): how many
-      // sandboxes of it stay booted for spawns to claim, and their org.
+      // The warm pool of the prebuild's recipe (server admins, never a
+      // service account, members of its org): how many sandboxes of it stay
+      // booted for spawns to claim, and their org.
       .put(
         "/prebuilds/:ref/warm-pool",
         ({ params, body, user }) => {
+          refuseServiceAccount(user, "warm pools");
           control.defaultOrg.requireServerAdmin(user.id);
           return warmPools.setPool(user.id, params.ref, body);
         },

@@ -319,7 +319,8 @@ export function registerAdminTools(
         "boots from or another is chained on (a warm one too: set its pool " +
         "to 0 first). `warm_pool` sets how many sandboxes of `ref`'s recipe " +
         "stay booted for spawns to claim (`size`, 0 = none) and the org " +
-        "they run in (`orgId`, default: the pool's, else the default org); " +
+        "they run in (`orgId`, default: the pool's, else the default org; " +
+        "you must be a member of it); " +
         "a spawn in another org, or with other resources or toolboxes, " +
         "boots cold. `warmPool` in `list`: {size, target (0 while unused " +
         "for prebuild.warmPoolIdleDays), ready, booting, orgId}.",
@@ -429,6 +430,7 @@ export function registerAdminTools(
             await runtime.deletePrebuild(ref);
             return text({ ref, status: "deleted" });
           case "warm_pool": {
+            refuseServiceAccount(user, "warm pools");
             if (!ref || size === undefined) {
               throw new ValidationError(
                 "action=warm_pool requires `ref` and `size`",

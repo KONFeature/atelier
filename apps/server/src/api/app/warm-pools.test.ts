@@ -356,6 +356,57 @@ describe("warm pools", () => {
     expect(h.control.warmPoolService.listSandboxes()).toEqual([]);
   });
 
+  test("an admin sets a pool only in an org they are a member of", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const other = h.control.organizationService.create("Other", "wp-other");
+    // Explicit: another org's secrets would boot in its warm sandboxes.
+    expect(() =>
+      h.warm.setPool(h.admin.id, ref, { size: 1, orgId: other.id }),
+    ).toThrow("Only a member of organization");
+    expect(h.control.warmPoolService.getSetting(warmPoolId(RECIPE))).toBe(
+      undefined,
+    );
+
+    // Inherited: the pool's org stays, so its setter must be in it too.
+    await h.setPool(ref, 1);
+    const admin2 = h.person(
+      "root2",
+      h.control.defaultOrg.defaultOrgId() ?? "",
+      "owner",
+    );
+    expect(() => h.warm.setPool(admin2.id, ref, { size: 2 })).toThrow(
+      "Only a member of organization",
+    );
+    expect(
+      h.control.warmPoolService.getSetting(warmPoolId(RECIPE)),
+    ).toMatchObject({ size: 1, orgId: h.team });
+    await h.warm.settled();
+  });
+
+  test("a setter removed from the pool's org loses the pool", async () => {
+    const h = setup();
+    const creator = h.bot("creator");
+    const job = await h.ops.startCreate(
+      creator,
+      h.request({ prebuild: { ...RECIPE, warmPool: 1 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.settled();
+    const ids = h.warmIds();
+    expect(ids).toHaveLength(1);
+
+    h.control.orgMemberService.removeUnchecked(h.team, creator.id);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows()).toEqual([]);
+    for (const id of ids) expect(h.runtime.getStatus(id)).toBeUndefined();
+    expect(h.warm.status(warmPoolId(RECIPE))).toMatchObject({
+      size: 1,
+      target: 0,
+    });
+  });
+
   test("a declared warmPool is saved for the recipe's creator or an admin only", async () => {
     const h = setup();
     const creator = h.bot("creator");

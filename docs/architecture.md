@@ -238,8 +238,11 @@ re-bake of the recipe shares it: a size (default 0, no pool) and the org its
 sandboxes run in (its secrets and auto-included toolboxes). It lives in the
 `prebuild_warm_pools` table. A server admin sets it (`PUT
 /v1/prebuilds/:ref/warm-pool`, `/mcp/admin` `manage_prebuilds`
-`action: "warm_pool"`, the console's prebuild list), the org defaulting to the
-pool's, else the default org. A recipe can also declare `warmPool` (runtime
+`action: "warm_pool"`, the console's prebuild list; never a service
+account), the org defaulting to the pool's, else the default org. The setter
+must be a member of that org, since its warm sandboxes boot with the org's
+secrets and toolboxes, and a pool whose last setter has left the org keeps
+no warm sandbox. A recipe can also declare `warmPool` (runtime
 content: never in the snapshot or recipe key, never stored on a snapshot):
 a spawn or `POST /v1/prebuilds` saves it, in the org that call resolved, when
 the caller is the recipe's creator or a server admin. Anyone else's value is

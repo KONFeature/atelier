@@ -432,6 +432,13 @@ describe("an admin service account", () => {
     });
     expect(rebuild.data.error).toBe("FORBIDDEN");
     expect(calls.built).toEqual([]);
+    // Nor boot sandboxes with an org's secrets ahead of any spawn.
+    const warm = await call("manage_prebuilds", {
+      action: "warm_pool",
+      ref: "snap-web",
+      size: 1,
+    });
+    expect(warm.data.error).toBe("FORBIDDEN");
     // It can still read them.
     expect((await call("manage_toolbox", { action: "list" })).isError).toBe(
       false,
