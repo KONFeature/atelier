@@ -116,7 +116,7 @@ export function createServerContainer() {
     jobs,
     dispatch,
     policy: control.idlePolicyService,
-    isWarm: (id) => control.warmPoolService.isWarm(id),
+    warmIds: () => control.warmPoolService.warmIds(),
   });
   const sandboxOps = new SandboxOps({
     runtime,

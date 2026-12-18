@@ -77,7 +77,7 @@ describe("warm pools", () => {
         expect(h.control.canAccessSandbox(user.id, labels ?? {})).toBe(false);
       }
       expect(await h.ops.findNamed(agent.id, id)).toBeUndefined();
-      expect(h.control.warmPoolService.isWarm(id)).toBe(true);
+      expect(h.control.warmPoolService.warmIds().has(id)).toBe(true);
     }
     expect(
       h.warm.decorate(h.runtime.listPrebuilds(), h.admin.id)[0]?.warmPool,
@@ -129,7 +129,7 @@ describe("warm pools", () => {
     // Its config and files were pushed for the claimer.
     expect(h.pushed.map((p) => p.id)).toContain(id);
     expect(h.written.some((w) => w.id === id)).toBe(true);
-    expect(h.control.warmPoolService.isWarm(id)).toBe(false);
+    expect(h.control.warmPoolService.warmIds().has(id)).toBe(false);
 
     // Refilled to two, without the claimed one.
     await h.warm.settled();
@@ -651,7 +651,7 @@ describe("warm pools", () => {
     await restarted.adopt();
     await restarted.settled();
     expect(h.runtime.getStatus(id)).toBe("running");
-    expect(h.control.warmPoolService.isWarm(id)).toBe(false);
+    expect(h.control.warmPoolService.warmIds().has(id)).toBe(false);
   });
 
   test("a pool unused for prebuild.warmPoolIdleDays empties until a spawn", async () => {

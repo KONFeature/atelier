@@ -55,9 +55,10 @@ export class WarmPoolService {
     return this.repository.listSandboxes();
   }
 
-  /** Whether `sandboxId` is a warm sandbox (unclaimed, or being claimed). */
-  isWarm(sandboxId: string): boolean {
-    return this.listSandboxes().some((s) => s.sandboxId === sandboxId);
+  /** The ids of the warm sandboxes (unclaimed, or being claimed), in one
+   * read. */
+  warmIds(): Set<string> {
+    return new Set(this.listSandboxes().map((s) => s.sandboxId));
   }
 
   addSandbox(

@@ -114,7 +114,7 @@ function harness(config: Record<string, unknown> = {}) {
     jobs: jobs as never,
     dispatch,
     policy,
-    isWarm: (id) => warm.has(id),
+    warmIds: () => warm,
     now: () => clock.now,
   });
   const add = (id: string, status: SandboxStatus = "running") =>
