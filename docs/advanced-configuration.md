@@ -126,6 +126,8 @@ re-applies it.
 | `jobs.concurrency` | `ATELIER_JOBS_CONCURRENCY` | `4` (pooled build jobs at once) |
 | `prebuild.gitTracking` | `ATELIER_PREBUILD_GIT_TRACKING` | `true` |
 | `prebuild.pruneKeep` | `ATELIER_PREBUILD_PRUNE_KEEP` | `3` (superseded snapshots kept per recipe; the newest is always kept) |
+| `prebuild.warmPoolIdleDays` | `ATELIER_PREBUILD_WARM_POOL_IDLE_DAYS` | `7` (a prebuild's [warm pool](architecture.md#warm-pools) stays filled while the prebuild was spawned, or its pool set, within this many days; then it empties until the next spawn) |
+| `prebuild.warmPoolMaxTotal` | `ATELIER_PREBUILD_WARM_POOL_MAX_TOTAL` | `4` (most warm sandboxes server-wide, every prebuild together; each holds a sandbox's CPU and memory; `0` turns warm pools off) |
 | `snapshot.manualKeep` | `ATELIER_SNAPSHOT_MANUAL_KEEP` | `5` (manual snapshots kept per sandbox, never one something boots from) |
 | `toolbox.refreshKeep` | `ATELIER_TOOLBOX_REFRESH_KEEP` | `3` (versions saved by a toolbox refresh kept per toolbox; the pinned one is always kept) |
 | `sandbox.idle.*` | `ATELIER_IDLE_*` | see [Pause idle sandboxes](#pause-idle-sandboxes) |

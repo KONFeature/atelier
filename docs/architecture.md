@@ -141,6 +141,7 @@ the home and optionally CPU (measured by the in-pod agent, `GET /activity`).
 Open-but-idle connections do not count: bytes do, not sockets. A turn in
 flight, a job on the sandbox or a user's bounded keep-awake hold the pause.
 The reaper (`api/idle-reaper.ts`) runs every minute from `api/scheduler.ts`.
+A [warm sandbox](#warm-pools) is never paused.
 See [idle-autopause.md](idle-autopause.md).
 
 ### Prebuild Flow
@@ -225,6 +226,79 @@ spawn seam (`api/spawn-surface.ts`, `SandboxOps`): the prebuild's, then
 its toolboxes' (a toolbox beats a same-name prebuild entry, with a
 warning), then the spec's own. A `lazy` process starts on first access
 (the console's service gate).
+
+### Warm pools
+
+A prebuild can keep sandboxes booted ahead of any request, so a spawn of it
+takes one in a second or two instead of booting (`api/app/warm-pools.ts`).
+
+**The setting.** A warm pool belongs to the prebuild's *recipe*
+(`prebuildRecipeKey`, hashed into a pool id), like its dev servers, so every
+re-bake of the recipe shares it: a size (default 0, no pool) and the org its
+sandboxes run in (its secrets and auto-included toolboxes). It lives in the
+`prebuild_warm_pools` table. A server admin sets it (`PUT
+/v1/prebuilds/:ref/warm-pool`, `/mcp/admin` `manage_prebuilds`
+`action: "warm_pool"`, the console's prebuild list), the org defaulting to the
+pool's, else the default org. A recipe can also declare `warmPool` (runtime
+content: never in the snapshot or recipe key, never stored on a snapshot):
+a spawn or `POST /v1/prebuilds` saves it, in the org that call resolved, when
+the caller is the recipe's creator or a server admin. Anyone else's value is
+ignored. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
+`warmPool`: `size`, `target`, `ready`, `booting`, `orgId`.
+
+**Warm sandboxes.** The reconciler keeps `target` of them per pool: the
+spec a spawn of the recipe in the pool's org would boot (`composeSpawnSpec`,
+shared with `SandboxOps`), minus the owner: the recipe's current snapshot,
+the org's auto-inject toolboxes, default resources. It never bakes itself: a
+recipe whose snapshot went stale (a push, a base image rebuild) gets the
+normal `prebuild` job (at most every 15 minutes per pool) and boots nothing
+meanwhile. A warm sandbox has no owner and carries the
+`atelier.dev/warm-pool` metadata (the pool id; a caller's value is dropped),
+which makes it reachable by nobody, server admins and local mode included,
+so no list, `findNamed` or SSH key ever sees it. The idle reaper skips it.
+Each one has a row in `warm_sandboxes`, written before its boot, with its
+warm key. Boots run as `sandbox-create` jobs (unowned: admins see them), at
+most 2 at once, and a pool whose boot failed waits 5 minutes before the
+next.
+
+**Warm key.** A hash of what a claim cannot change in a booted sandbox: the
+snapshot, toolset refs, resources, processes, ports, hooks, caches, env and
+files (its processes started with them) and the org. A re-bake, a toolbox
+change (auto-inject set, pinned version, recipe), another default size or
+dev server moves it: the stale warm sandboxes are destroyed and replaced.
+
+**Claim.** `SandboxOps.startCreate` first checks whether the recipe the spawn
+names (an inline `prebuild`, or the prebuild its `source.snapshot` is) has a
+ready warm sandbox. If so it resolves the spawn's whole spec without baking
+(10 s at most) and takes the ready warm sandbox with the same key: picked
+and marked `claiming` in one synchronous step, so two spawns never take the
+same one. `RuntimeService.handOver` then makes it the requester's: it
+refuses a spec its boot did not make, pushes the resolved config, writes the
+spec's files (the owner's git credentials included), stores the requester's
+spec (owner, name, org, metadata, annotations; `$secret` refs kept) and
+restarts the idle clock. The `sandbox-create` job then names the claimed
+sandbox and succeeds at once, and `create_sandbox` answers its id with
+`status: "running"`. A recipe that needs a bake, a branch switch or clone,
+another key or a failed hand-over (the sandbox is destroyed) boots cold, as
+before. Hits and misses are logged with the reason.
+
+**Triggers.** A pass runs after a setting change, a claim (the refill), a
+toolbox change, a successful `prebuild`, `toolbox-refresh` or `image-build`
+job, and every minute from the scheduler.
+
+**Leak control.** A pool is only filled while its recipe was spawned
+(claimed or cold) or its pool set within `prebuild.warmPoolIdleDays` (7
+days); after that its warm sandboxes are destroyed until the next spawn.
+`prebuild.warmPoolMaxTotal` (4) caps every pool together, one boot per pool
+per round. A pool whose org was deleted keeps none. A warm sandbox boots
+from its snapshot, so that prebuild cannot be deleted until its pool is set
+to 0.
+
+**Restart.** At startup the server adopts the warm sandboxes that still run.
+One that is not running any more (its boot died with the server) is
+destroyed, and so is one left `claiming`, unless the hand-over had stored
+its claimer's spec (it is theirs then). A sandbox with the warm metadata and
+no row is destroyed too. Then the pools refill.
 
 ### Toolsets (content-addressed tool delivery)
 
@@ -562,8 +636,9 @@ Conventions (`api/mcp/format.ts`):
   `send_prompt` starts a task or continues one; `get_task` reads or lists.
   Params that apply to one mode only are rejected in the other.
 - **Async by default.** `create_sandbox` returns `{id, status: "creating",
-  jobId}` at once, and `get_sandbox` with `waitSeconds` (up to 50) waits for a
-  status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
+  jobId}` at once (`running` when it claimed a
+  [warm sandbox](#warm-pools)), and `get_sandbox` with `waitSeconds` (up to
+  50) waits for a status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
   wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`. A
   client with the Tasks extension gets a task instead (below).
 - **Per-call secrets.** `exec` takes `env`, variables for that one command.
