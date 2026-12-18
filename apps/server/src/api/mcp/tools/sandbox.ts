@@ -235,7 +235,9 @@ export function registerSandboxTools(
         "takes their `name`) and `bootedFrom`. Only a `running` sandbox " +
         "accepts commands (exec/files/prompts resume a `paused` one on " +
         "their own). `waitSeconds` + `until` long-poll for a status, e.g. " +
-        "after `create_sandbox`. `idle`: when the server auto-pauses it " +
+        "after `create_sandbox`; a create that failed (a recipe that " +
+        "doesn't build) answers `{id, status: 'error', error}`. " +
+        "`idle`: when the server auto-pauses it " +
         "(`pausesAt`; `mode: observe` = only would); " +
         "`sandbox_lifecycle` action=keep_awake postpones. `setup`: build " +
         "or setup steps still running after a branch switch or a clone " +
@@ -285,6 +287,7 @@ export function registerSandboxTools(
       outputSchema: z.object({
         id: z.string().optional(),
         status: z.string().optional(),
+        error: z.string().optional(),
         sandboxes: z.array(z.object({}).passthrough()).optional(),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -300,6 +303,22 @@ export function registerSandboxTools(
           // A create job that has not landed its record yet is `creating`,
           // not "not found".
           const pending = () => sandboxOps.pendingCreate(user.id, id);
+          // A create that failed left no sandbox: say why rather than "not
+          // found" (the caller's own job only).
+          const failed = () => {
+            const job = sandboxOps.failedCreate(user.id, id);
+            return job
+              ? text({
+                  id,
+                  status: "error",
+                  error: job.error ?? "create failed",
+                })
+              : undefined;
+          };
+          if (runtime.getLabels(id) === undefined && !pending()) {
+            const failure = failed();
+            if (failure) return failure;
+          }
           if (runtime.getLabels(id) !== undefined || !pending()) guard(id);
 
           const target = until ?? "running";
@@ -318,6 +337,8 @@ export function registerSandboxTools(
           }
           if (runtime.getStatus(id) === undefined) {
             if (pending()) return text({ id, status: "creating" });
+            const failure = failed();
+            if (failure) return failure;
             guard(id);
           }
           return text(

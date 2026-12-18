@@ -777,6 +777,64 @@ describe("read tools", () => {
     await settle(jobs);
   });
 
+  test("get_sandbox answers a failed create's error, to its caller only", async () => {
+    // Set up first: each setup empties the shared job feed.
+    const other = await setup();
+    const { call, fake, jobs, user } = await setup();
+    fake.runtime.getLabels = () => undefined as never;
+    fake.runtime.getStatus = () => undefined as never;
+    fake.runtime.create = async () => {
+      throw new Error("build step failed (exit 1): mkdir: Permission denied");
+    };
+    const created = await call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+    });
+    await settle(jobs);
+    const res = await call("get_sandbox", { id: created.data.id });
+    expect(res.isError).toBeFalsy();
+    expect(res.data).toEqual({
+      id: created.data.id,
+      status: "error",
+      error: expect.stringContaining("build step failed"),
+    });
+
+    // Someone else polling that id (same job feed) learns nothing about it.
+    expect(user.id).not.toBe(other.user.id);
+    expect(
+      other.jobs.list().some((j) => j.metadata?.sandboxId === created.data.id),
+    ).toBe(true);
+    other.fake.runtime.getLabels = () => undefined as never;
+    const theirs = await other.call("get_sandbox", { id: created.data.id });
+    expect(theirs.isError).toBe(true);
+    expect(theirs.raw).not.toContain("build step failed");
+  });
+
+  test("get_sandbox waiting on a create that fails returns its error", async () => {
+    const { call, fake, jobs } = await setup();
+    fake.runtime.getLabels = () => undefined as never;
+    fake.runtime.getStatus = () => undefined as never;
+    const release = fake.holdCreate();
+    const create = fake.runtime.create;
+    fake.runtime.create = async (...args: Parameters<typeof create>) => {
+      await create(...args);
+      throw new Error("sandbox never became ready");
+    };
+    const created = await call("create_sandbox", {
+      spec: { source: { image: "dev-base" } },
+    });
+    setTimeout(release, 100);
+    const res = await call("get_sandbox", {
+      id: created.data.id,
+      waitSeconds: 5,
+    });
+    expect(res.data).toEqual({
+      id: created.data.id,
+      status: "error",
+      error: expect.stringContaining("never became ready"),
+    });
+    await settle(jobs);
+  });
+
   test("get_sandbox waitSeconds + until long-polls the status", async () => {
     const { call, fake } = await setup();
     fake.setStatus("creating");
