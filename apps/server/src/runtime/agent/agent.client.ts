@@ -96,6 +96,9 @@ class AgentOutdatedError extends SandboxError {
 
 /** A shell-safe environment variable name (the agent checks the same). */
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** Rust: `command::CALL_ENV_PREFIX`, the agent's own copies of a call's
+ * variables (they let the call win over the login profile). */
+const RESERVED_ENV_PREFIX = "__ATELIER_ENV_";
 
 /** Refuse a per-call exec env the agent would refuse, naming the variable,
  * never its value (values are often secrets). */
@@ -104,6 +107,11 @@ function assertExecEnv(env: Record<string, string>): void {
     if (!ENV_NAME.test(name)) {
       throw new ValidationError(
         `env: \`${name}\` is not a valid variable name ([A-Za-z_][A-Za-z0-9_]*)`,
+      );
+    }
+    if (name.startsWith(RESERVED_ENV_PREFIX)) {
+      throw new ValidationError(
+        `env: \`${name}\` uses the reserved \`${RESERVED_ENV_PREFIX}\` prefix`,
       );
     }
     if (value.includes("\u0000")) {

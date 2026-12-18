@@ -32,8 +32,46 @@ pub struct ExecResult {
     pub stderr: String,
 }
 
+/// Prefix of the copy each per-call variable also travels under (see
+/// `with_call_env`). Names with it are refused in a call's env.
+pub const CALL_ENV_PREFIX: &str = "__ATELIER_ENV_";
+/// The per-call variable names, space-separated.
+const CALL_ENV_NAMES: &str = "__ATELIER_ENV_NAMES";
+/// Runs first in a call's shell, after the login profile: re-exports each
+/// per-call variable from its `__ATELIER_ENV_<name>` copy, then drops the
+/// copies. Fixed text: values reach the shell through the environment only.
+const CALL_ENV_PROLOGUE: &str = r#"for __n in ${__ATELIER_ENV_NAMES-}; do __v=__ATELIER_ENV_$__n; export "$__n=${!__v}"; unset "$__v"; done; unset __n __v __ATELIER_ENV_NAMES; "#;
+
+/// Layer a call's own variables (`call`, names already checked to be
+/// `[A-Za-z_][A-Za-z0-9_]*`) over `env` and return the command to run so
+/// they are what the command sees. Setting them on the process is not enough:
+/// `bash -l` sources the profile afterwards, which can reset them (Debian's
+/// `/etc/profile` sets PATH, `profile.d` sets LANG/LC_ALL and loads the
+/// sandbox secrets for `dev`), and `apply_user` forces HOME/USER for `dev`.
+/// So each also travels as `__ATELIER_ENV_<name>` and `CALL_ENV_PROLOGUE`
+/// re-exports it after the profile. The call wins for every name, HOME and
+/// USER included. No `call`, no prologue: the command is unchanged.
+pub fn with_call_env(
+    command: &str,
+    env: &mut HashMap<String, String>,
+    call: HashMap<String, String>,
+) -> String {
+    if call.is_empty() {
+        return command.to_string();
+    }
+    let mut names: Vec<String> = call.keys().cloned().collect();
+    names.sort();
+    for (name, value) in call {
+        env.insert(format!("{CALL_ENV_PREFIX}{name}"), value.clone());
+        env.insert(name, value);
+    }
+    env.insert(CALL_ENV_NAMES.to_string(), names.join(" "));
+    format!("{CALL_ENV_PROLOGUE}{command}")
+}
+
 /// Apply the spec's user model to a command: `dev` drops to uid/gid 1000 with a
-/// dev HOME; anything else runs as the agent's uid (root in-pod).
+/// dev HOME; anything else runs as the agent's uid (root in-pod). A per-call
+/// HOME/USER still wins: see `with_call_env`.
 pub fn apply_user(cmd: &mut Command, user: Option<&str>) {
     if user == Some("dev") {
         cmd.uid(1000).gid(1000);
@@ -298,6 +336,72 @@ mod tests {
         let out = run("echo $GREETING", 5000, None, None, &env, 4096).await;
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout.trim(), "hello");
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// A fresh HOME whose `.bash_profile` (read by `bash -l`, like Debian's
+    /// `/etc/profile` and `profile.d`) overrides PATH, LANG and HOME.
+    fn overriding_profile_home(name: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!("atelier-command-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(".bash_profile"),
+            "export PATH=/from/profile\nexport LANG=C.profile\nexport HOME=/from/profile\n",
+        )
+        .unwrap();
+        home
+    }
+
+    #[test]
+    fn with_call_env_leaves_a_call_without_env_unchanged() {
+        let mut env = vars(&[("A", "pod")]);
+        assert_eq!(with_call_env("echo hi", &mut env, HashMap::new()), "echo hi");
+        assert_eq!(env, vars(&[("A", "pod")]));
+    }
+
+    #[tokio::test]
+    async fn call_env_wins_over_the_login_profile() {
+        let home = overriding_profile_home("wins");
+        let home_str = home.to_str().unwrap();
+        let show = r#"printf '%s|%s|%s|%s' "$PATH" "$LANG" "$HOME" "${__ATELIER_ENV_NAMES-none}${__ATELIER_ENV_PATH-none}""#;
+
+        // Set on the process only, the profile has the last word.
+        let pod = vars(&[("HOME", home_str), ("PATH", "/from/pod"), ("LANG", "C.pod")]);
+        let out = run(show, 5000, None, None, &pod, 4096).await;
+        assert_eq!(out.stdout, "/from/profile|C.profile|/from/profile|nonenone", "{}", out.stderr);
+
+        // From the call, they win; the copies are gone.
+        let mut env = pod.clone();
+        let call = vars(&[("PATH", "/call/bin:/usr/bin:/bin"), ("LANG", "C.UTF-8"), ("HOME", home_str)]);
+        let command = with_call_env(show, &mut env, call);
+        let out = run(&command, 5000, None, None, &env, 4096).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, format!("/call/bin:/usr/bin:/bin|C.UTF-8|{home_str}|nonenone"));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn call_env_value_arrives_byte_exact_and_unexecuted() {
+        let home = overriding_profile_home("exact");
+        let marker = home.join("executed");
+        let marker = marker.to_str().unwrap();
+        let value = format!(
+            "a  b 'c' \"d\" $(touch {marker}) `touch {marker}` ${{HOME}} \\n; exit 3\nline2\n\n"
+        );
+        let mut env = vars(&[("HOME", home.to_str().unwrap())]);
+        let command = with_call_env(r#"printf '%s' "$V""#, &mut env, vars(&[("V", &value)]));
+        assert!(!command.contains(&value));
+        let out = run(&command, 5000, None, None, &env, 4096).await;
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(out.stdout, value);
+        assert!(!std::path::Path::new(marker).exists(), "the value was executed");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]

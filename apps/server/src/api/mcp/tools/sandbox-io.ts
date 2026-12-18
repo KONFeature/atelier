@@ -106,9 +106,10 @@ export function registerSandboxIoTools(
           .record(z.string(), z.string())
           .optional()
           .describe(
-            "Variables for this call only (e.g. secrets), layered over the " +
-              "sandbox's env; names [A-Za-z_][A-Za-z0-9_]*. Never stored " +
-              "or logged.",
+            "Variables for this call only (e.g. secrets). They win over " +
+              "the sandbox's env and its login profile (a PATH here " +
+              "replaces the sandbox's). Names [A-Za-z_][A-Za-z0-9_]*, not " +
+              "starting with __ATELIER_ENV_. Never stored or logged.",
           ),
         maxOutputChars: z
           .number()

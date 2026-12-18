@@ -454,8 +454,17 @@ when it is missing, instead of letting the older agent ignore the field.
 `exec` runs the command in its own process group and kills the group on
 timeout or output overflow. The server sends a 30 s timeout when the caller
 passes none. A per-call `env` is layered over the pod env for that command
-only (names `[A-Za-z_][A-Za-z0-9_]*`, no NUL in values; the agent refuses
-unknown `/exec` fields).
+only (names `[A-Za-z_][A-Za-z0-9_]*` without the reserved `__ATELIER_ENV_`
+prefix, no NUL in values; the agent refuses unknown `/exec` fields). The
+call wins over everything, the login shell included: `bash -l` sources the
+profile after the process starts, and Debian's resets PATH, `profile.d` sets
+LANG/LC_ALL and loads the sandbox secrets, and `user: dev` forces HOME/USER.
+So each variable also travels as `__ATELIER_ENV_<name>` (names listed in
+`__ATELIER_ENV_NAMES`), and a fixed prologue in front of the command
+re-exports them once the profile ran, then unsets the copies. Values never
+enter the script text. A per-call HOME, USER or PATH replaces the sandbox's
+for that command (a PATH must be complete). Without `env` the command runs
+unchanged.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐

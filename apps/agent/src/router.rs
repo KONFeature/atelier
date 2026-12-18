@@ -226,22 +226,31 @@ fn is_env_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-/// The env one exec runs under: the pod env with `extra` layered over it
-/// (`extra` wins). Errors name the variable, never its value.
-fn exec_env(
+/// The command and env one exec runs: `command` under the pod env with
+/// `extra` layered over it, the call winning even over the login profile
+/// (`command::with_call_env`). Errors name the variable, never its value.
+fn exec_call(
+    command: &str,
     mut env: HashMap<String, String>,
     extra: Option<HashMap<String, String>>,
-) -> Result<HashMap<String, String>, String> {
-    for (name, value) in extra.unwrap_or_default() {
-        if !is_env_name(&name) {
+) -> Result<(String, HashMap<String, String>), String> {
+    let extra = extra.unwrap_or_default();
+    for (name, value) in &extra {
+        if !is_env_name(name) {
             return Err(format!("env: `{name}` is not a valid variable name"));
+        }
+        if name.starts_with(command::CALL_ENV_PREFIX) {
+            return Err(format!(
+                "env: `{name}` uses the reserved `{}` prefix",
+                command::CALL_ENV_PREFIX
+            ));
         }
         if value.contains('\0') {
             return Err(format!("env: the value of `{name}` contains a NUL byte"));
         }
-        env.insert(name, value);
     }
-    Ok(env)
+    let command = command::with_call_env(command, &mut env, extra);
+    Ok((command, env))
 }
 
 async fn handle_exec<B>(req: Request<B>, store: &Arc<ConfigStore>) -> Resp
@@ -251,10 +260,10 @@ where
 {
     let _permit = EXEC_SEMAPHORE.acquire().await.expect("exec semaphore");
     json_call(req, MAX_REQUEST_BODY_BYTES, |p: ExecBody| async move {
-        let env = exec_env(pod_env(store), p.env)?;
+        let (command, env) = exec_call(&p.command, pod_env(store), p.env)?;
         Ok::<_, String>(
             command::run(
-                &p.command,
+                &command,
                 p.timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS),
                 p.user.as_deref(),
                 p.workdir.as_deref(),
@@ -613,24 +622,42 @@ mod tests {
     }
 
     #[test]
-    fn exec_env_layers_the_call_over_the_pod_env() {
+    fn exec_call_layers_the_call_over_the_pod_env() {
         let pod = vars(&[("KEEP", "pod"), ("TOKEN", "pod")]);
-        let env = exec_env(pod.clone(), Some(vars(&[("TOKEN", "call"), ("_X1", "")]))).unwrap();
+        let (command, env) =
+            exec_call("true", pod.clone(), Some(vars(&[("TOKEN", "call"), ("_X1", "")]))).unwrap();
+        assert!(command.ends_with("; true"), "{command}");
         assert_eq!(
             env,
-            vars(&[("KEEP", "pod"), ("TOKEN", "call"), ("_X1", "")])
+            vars(&[
+                ("KEEP", "pod"),
+                ("TOKEN", "call"),
+                ("_X1", ""),
+                ("__ATELIER_ENV_TOKEN", "call"),
+                ("__ATELIER_ENV__X1", ""),
+                ("__ATELIER_ENV_NAMES", "TOKEN _X1"),
+            ])
         );
-        assert_eq!(exec_env(pod.clone(), None).unwrap(), pod);
+        assert_eq!(
+            exec_call("true", pod.clone(), None).unwrap(),
+            ("true".to_string(), pod)
+        );
     }
 
     #[test]
-    fn exec_env_refuses_bad_names_and_nul_without_echoing_values() {
+    fn exec_call_refuses_bad_names_and_nul_without_echoing_values() {
         for name in ["", "1A", "A-B", "A B", "A=B", "\u{e9}"] {
-            let err = exec_env(HashMap::new(), Some(vars(&[(name, "s3cret")]))).unwrap_err();
+            let err = exec_call("true", HashMap::new(), Some(vars(&[(name, "s3cret")]))).unwrap_err();
             assert!(err.contains("not a valid variable name"), "{name}: {err}");
             assert!(!err.contains("s3cret"));
         }
-        let err = exec_env(HashMap::new(), Some(vars(&[("TOKEN", "s3c\0ret")]))).unwrap_err();
+        for name in ["__ATELIER_ENV_NAMES", "__ATELIER_ENV_X"] {
+            let err = exec_call("true", HashMap::new(), Some(vars(&[(name, "s3cret")]))).unwrap_err();
+            assert!(err.contains("reserved"), "{name}: {err}");
+            assert!(!err.contains("s3cret"));
+        }
+        let err =
+            exec_call("true", HashMap::new(), Some(vars(&[("TOKEN", "s3c\0ret")]))).unwrap_err();
         assert!(err.contains("`TOKEN`") && err.contains("NUL"), "{err}");
         assert!(!err.contains("s3c"));
     }

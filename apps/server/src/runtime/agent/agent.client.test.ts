@@ -176,12 +176,13 @@ describe("AgentClient exec env", () => {
     ]);
   });
 
-  test("a bad name or a NUL value is refused, naming the variable, never the value", async () => {
+  test("a bad or reserved name or a NUL value is refused, naming the variable, never the value", async () => {
     const { seen, client } = fakeAgent({ "/health": current, "/exec": EXEC });
     const agent = client();
     for (const [name, value] of [
       ["BAD-NAME", SECRET],
       ["1ST", SECRET],
+      ["__ATELIER_ENV_NAMES", SECRET],
       ["TOKEN", `${SECRET}\u0000`],
     ] as const) {
       const err = await agent
