@@ -12,6 +12,7 @@ import { resolve } from "node:path";
 import type { SandboxSpec } from "@atelier/spec";
 import type { AgentActivityReport } from "../activity.ts";
 import { specToAgentConfig } from "../agent-config.ts";
+import { AGENT_FEATURE_EXEC_ENV } from "./agent.contract.ts";
 import type {
   AgentHealth,
   AgentProcessState,
@@ -147,7 +148,10 @@ describe("agent wire contract", () => {
   });
 
   test("health", () => {
-    expectShape(fixture<AgentHealth>("health.json"), HEALTH_KEYS);
+    const health = fixture<AgentHealth>("health.json");
+    expectShape(health, HEALTH_KEYS);
+    // What `AgentClient` checks before sending an exec `env`.
+    expect(health.features).toContain(AGENT_FEATURE_EXEC_ENV);
   });
 
   test("process list", () => {
