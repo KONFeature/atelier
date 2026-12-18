@@ -551,6 +551,7 @@ export class WarmPools {
         settings.set(setting.poolId, setting);
       } else {
         this.control.warmPoolService.deleteSetting(setting.poolId);
+        this.forget(setting.poolId);
         log.info({ poolId: setting.poolId }, "warm pool of a deleted recipe");
       }
     }
@@ -1065,6 +1066,15 @@ export class WarmPools {
         }
       })(),
     );
+  }
+
+  /** Drop what this process remembers of a pool: its recipe lookup, failed
+   * boots and re-bake backoff. */
+  private forget(poolId: string): void {
+    this.lookups.delete(poolId);
+    this.bootFailures.delete(poolId);
+    this.rebakedAt.delete(poolId);
+    this.rebakeFailures.delete(poolId);
   }
 
   /** When a pool may boot again after `failed` boots in a row; undefined

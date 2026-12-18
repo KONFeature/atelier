@@ -570,6 +570,22 @@ describe("warm pools", () => {
     expect(h.control.warmPoolService.listSettings()).toEqual([]);
   });
 
+  test("a deleted recipe's pool leaves no failed boots behind", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const poolId = warmPoolId(RECIPE);
+    h.runtime.create = async () => {
+      throw new Error("no capacity");
+    };
+    await h.setPool(ref, 1);
+    expect(h.warm.status(poolId).bootFailures?.count).toBe(1);
+    // No warm sandbox boots from it: deleted with its pool still set.
+    await h.runtime.deletePrebuild(ref);
+    await h.warm.reconcile();
+    expect(h.control.warmPoolService.listSettings()).toEqual([]);
+    expect(h.warm.status(poolId).bootFailures).toBeUndefined();
+  });
+
   test("a restart adopts the running ones and cleans up the rest", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);
