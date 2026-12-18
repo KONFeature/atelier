@@ -524,6 +524,9 @@ export function registerSandboxTools(
           },
           "CreateSandboxRequest",
         );
+        // A same-name create that started since the lookup above: this
+        // call joins it, like a retry the lookup found.
+        const joined = !!name && sandboxOps.hasPendingCreate(user.id, name);
         const job = await sandboxOps.startCreate(user, body);
         return answer(
           ctx,
@@ -533,6 +536,7 @@ export function registerSandboxTools(
             // A claimed warm sandbox (its job names the pool) already runs.
             status: job.metadata?.warmPool ? "running" : "creating",
             jobId: job.id,
+            ...(joined ? { existing: true } : {}),
           }),
         );
       },

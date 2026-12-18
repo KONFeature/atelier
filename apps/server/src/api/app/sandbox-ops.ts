@@ -320,6 +320,12 @@ export class SandboxOps {
     return started;
   }
 
+  /** Whether a `startCreate` of `name` by `userId` would join one that has
+   * not dispatched its job yet (synchronous: check right before it). */
+  hasPendingCreate(userId: string, name: string): boolean {
+    return this.pendingNamed.has(namedCreateKey(userId, name));
+  }
+
   private prepareCreate(user: SandboxActor, req: CreateSandboxRequest) {
     // Checked up front for a synchronous 400/403/404, not a failed job.
     assertRepoRequest(req, () => this.runtime.listPrebuilds());

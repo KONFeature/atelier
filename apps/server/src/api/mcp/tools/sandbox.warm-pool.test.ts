@@ -114,6 +114,57 @@ describe("create_sandbox with a warm pool", () => {
     await h.warm.settled();
   });
 
+  test("a same-name call joining a create still claiming answers existing", async () => {
+    const h = warmPoolHarness();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds();
+    const mcp = await connector(h)(agent);
+    const args = {
+      spec: { source: { image: IMAGE } },
+      prebuild: RECIPE,
+      name: "script-1",
+    };
+    // The first create holds in its hand-over, its job not dispatched yet.
+    const handOver = h.runtime.handOver.bind(h.runtime);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let handingOver = false;
+    h.runtime.handOver = async (id, spec) => {
+      handingOver = true;
+      await gate;
+      return handOver(id, spec);
+    };
+    const first = mcp.call("create_sandbox", args);
+    for (let i = 0; i < 400 && !handingOver; i++) await Bun.sleep(5);
+    expect(handingOver).toBe(true);
+
+    // The retry's lookup ran before the first create started: it joins
+    // through startCreate.
+    h.ops.findNamed = async () => undefined;
+    const startCreate = h.ops.startCreate.bind(h.ops);
+    let joining = false;
+    h.ops.startCreate = (user, req) => {
+      joining = true;
+      return startCreate(user, req);
+    };
+    const retry = mcp.call("create_sandbox", args);
+    for (let i = 0; i < 400 && !joining; i++) await Bun.sleep(5);
+    release();
+    const [a, b] = await Promise.all([first, retry]);
+    expect(a.data).toMatchObject({ id: warmId, status: "running" });
+    expect(a.data.existing).toBeUndefined();
+    expect(b.data).toMatchObject({
+      id: warmId,
+      jobId: a.data.jobId,
+      existing: true,
+    });
+    await h.warm.settled();
+  });
+
   test("a service account's declared warmPool: 1 fills its pool, the next call claims", async () => {
     const h = warmPoolHarness();
     // Its own org, an mcp-scope key, not an admin: the recipe's creator.
