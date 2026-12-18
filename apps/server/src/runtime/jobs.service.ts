@@ -114,6 +114,14 @@ export class JobService {
     return this.store.list(limit);
   }
 
+  /** The newest job of `kind` in `status` whose metadata holds every pair
+   * of `metadata` (a targeted query, not a scan of the feed). */
+  findLatest(
+    query: Parameters<JobStore["findLatest"]>[0],
+  ): JobRecord | undefined {
+    return this.store.findLatest(query);
+  }
+
   /**
    * Retention sweep: delete terminal rows older than `olderThanMs` (the `jobs`
    * table is otherwise append-only — one row per op forever). Non-terminal

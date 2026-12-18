@@ -20,7 +20,7 @@ import type {
   SandboxStatus,
   ToolsetEntry,
 } from "@atelier/spec";
-import { and, desc, eq, inArray, lt } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, sql } from "drizzle-orm";
 import { getDatabase } from "../shared/lib/db.ts";
 import {
   images,
@@ -173,6 +173,13 @@ export interface JobStore {
   /** Newest first. `limit` caps the number of rows returned (the table is
    * unbounded history; callers/endpoints want a recent tail). */
   list(limit?: number): JobRecord[];
+  /** The newest row of `kind` in `status` whose metadata holds every pair
+   * of `metadata`: a targeted lookup, no scan of the feed. */
+  findLatest(query: {
+    kind: JobKind;
+    status: JobStatus;
+    metadata: Record<string, string>;
+  }): JobRecord | undefined;
   /** Bulk-settle every non-terminal row (`queued`/`running`) at boot — the
    * restart sweep (their in-memory promise + queue entry died with the
    * process). Returns the ids it transitioned so the caller can log/emit. */
@@ -677,6 +684,30 @@ export class DrizzleJobStore implements JobStore {
       limit === undefined ? base.all() : base.limit(limit).all()
     ) as JobRow[];
     return rows.map(jobRowToRecord);
+  }
+
+  findLatest(query: {
+    kind: JobKind;
+    status: JobStatus;
+    metadata: Record<string, string>;
+  }): JobRecord | undefined {
+    const row = getDatabase()
+      .select()
+      .from(jobs)
+      .where(
+        and(
+          eq(jobs.kind, query.kind),
+          eq(jobs.status, query.status),
+          ...Object.entries(query.metadata).map(
+            ([key, value]) =>
+              sql`json_extract(${jobs.metadata}, ${`$.${JSON.stringify(key)}`}) = ${value}`,
+          ),
+        ),
+      )
+      .orderBy(desc(jobs.createdAt))
+      .limit(1)
+      .get() as JobRow | undefined;
+    return row ? jobRowToRecord(row) : undefined;
   }
 
   deleteTerminalBefore(beforeIso: string): number {

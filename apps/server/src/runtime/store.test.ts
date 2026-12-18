@@ -140,4 +140,48 @@ describe("DrizzleJobStore", () => {
     expect(store.get("a")?.status).toBe("failed");
     expect(store.get("c")?.status).toBe("succeeded");
   });
+
+  test("findLatest matches kind, status and every metadata pair", () => {
+    const store = new stores.DrizzleJobStore();
+    const job = (
+      id: string,
+      createdAt: string,
+      patch: Partial<stores.JobRecord> = {},
+    ): stores.JobRecord => ({
+      id,
+      kind: "sandbox-create",
+      status: "failed",
+      metadata: { owner: "u-1", sandboxId: "sb-1" },
+      createdAt,
+      updatedAt: createdAt,
+      ...patch,
+    });
+    store.create(job("old", "2026-01-01T00:00:00Z"));
+    store.create(job("new", "2026-01-02T00:00:00Z"));
+    store.create(job("ok", "2026-01-03T00:00:00Z", { status: "succeeded" }));
+    store.create(
+      job("pause", "2026-01-03T00:00:00Z", { kind: "sandbox-pause" }),
+    );
+    store.create(
+      job("theirs", "2026-01-03T00:00:00Z", {
+        metadata: { owner: "u-2", sandboxId: "sb-1" },
+      }),
+    );
+    const query = {
+      kind: "sandbox-create" as const,
+      status: "failed" as const,
+      metadata: { owner: "u-1", sandboxId: "sb-1" },
+    };
+    expect(store.findLatest(query)?.id).toBe("new");
+    expect(
+      store.findLatest({
+        ...query,
+        metadata: { owner: "u-1", sandboxId: "x" },
+      }),
+    ).toBeUndefined();
+    // A key is matched as a whole name, never as a JSON path.
+    expect(
+      store.findLatest({ ...query, metadata: { "owner.x": "u-1" } }),
+    ).toBeUndefined();
+  });
 });

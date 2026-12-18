@@ -76,9 +76,6 @@ const OP_RESUME_WAIT_MS = 120_000;
 /** How long a spawn's warm fast path may spend resolving its spec (a cache
  * hit takes well under a second; past this, it boots cold). */
 const CLAIM_RESOLVE_MS = 10_000;
-/** How many recent jobs `failedCreate` reads: a caller polls the id it was
- * just given, well within the last few hundred jobs. */
-const FAILED_CREATE_SCAN = 500;
 
 /** The caller of an operation (the authenticated user). */
 export interface SandboxActor {
@@ -860,20 +857,14 @@ export class SandboxOps {
   }
 
   /** `userId`'s create of `id` that failed (a recipe that didn't build, a
-   * boot that never came up), among the recent jobs: why the sandbox was
-   * never recorded (the id reads as unknown) or sits in `error`. Only for
-   * an id the runtime doesn't know or one in `error`, so the scan stays off
-   * the common path. */
+   * boot that never came up): why the sandbox was never recorded (the id
+   * reads as unknown) or sits in `error`. */
   failedCreate(userId: string, id: string): JobRecord | undefined {
-    return this.jobs
-      .list(FAILED_CREATE_SCAN)
-      .find(
-        (j) =>
-          j.kind === "sandbox-create" &&
-          j.status === "failed" &&
-          j.metadata?.owner === userId &&
-          j.metadata?.sandboxId === id,
-      );
+    return this.jobs.findLatest({
+      kind: "sandbox-create",
+      status: "failed",
+      metadata: { owner: userId, sandboxId: id },
+    });
   }
 
   // ── lifecycle ──────────────────────────────────────────────────────────
