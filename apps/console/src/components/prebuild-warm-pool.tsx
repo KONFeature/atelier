@@ -22,18 +22,24 @@ import { NativeSelect } from "@/components/ui/native-select";
 export function WarmPoolBadge({ pool }: { pool: PrebuildWarmPool }) {
   if (pool.size === 0 && pool.ready + pool.booting === 0) return null;
   const dormant = pool.size > 0 && pool.target === 0;
+  const failed = pool.bootFailures;
   return (
     <Badge
       variant="outline"
       title={
-        dormant
-          ? "Warm pool asleep: the prebuild has not been spawned for a while; the next spawn refills it"
-          : "Sandboxes booted ahead: a spawn of this prebuild takes one instead of booting"
+        failed
+          ? failed.retryAt
+            ? `${failed.count} warm boots failed in a row; next try ${new Date(failed.retryAt).toLocaleString()}`
+            : `${failed.count} warm boots failed in a row; stopped until the prebuild or its toolboxes change`
+          : dormant
+            ? "Warm pool asleep: the prebuild has not been spawned for a while; the next spawn refills it"
+            : "Sandboxes booted ahead: a spawn of this prebuild takes one instead of booting"
       }
     >
       warm {pool.ready}/{pool.target}
       {pool.booting > 0 ? ` (+${pool.booting} booting)` : ""}
       {dormant ? " · asleep" : ""}
+      {failed ? (failed.retryAt ? " · boot failing" : " · boots stopped") : ""}
     </Badge>
   );
 }

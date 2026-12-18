@@ -265,8 +265,10 @@ which makes it reachable by nobody, server admins and local mode included,
 so no list, `findNamed` or SSH key ever sees it. The idle reaper skips it.
 Each one has a row in `warm_sandboxes`, written before its boot, with its
 warm key. Boots run as `sandbox-create` jobs (unowned: admins see them), at
-most 2 at once, and a pool whose boot failed waits 5 minutes before the
-next.
+most 2 at once. A pool whose boot failed waits 5 minutes before the next,
+twice as long after each further failure in a row (up to 2 hours), and after
+5 in a row stops until its warm key changes; `warmPool.bootFailures` in the
+prebuild list says so.
 
 **Warm key.** A hash of what a claim cannot change in a booted sandbox: the
 snapshot, toolset refs, resources, processes, ports, hooks, caches, env and

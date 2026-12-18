@@ -103,6 +103,19 @@ export const PrebuildWarmPoolSchema = Type.Object(
      * auto-included toolboxes): a spawn in another org boots cold. */
     orgId: Type.Optional(Type.String()),
     lastSpawnedAt: Type.Optional(Type.String()),
+    /** Its warm boots failing in a row: the next one waits until `retryAt`
+     * (5 minutes, doubling each time); without `retryAt` it stopped trying
+     * until what a warm sandbox boots changes (a re-bake, a toolbox
+     * change). */
+    bootFailures: Type.Optional(
+      Type.Object(
+        {
+          count: Type.Integer({ minimum: 1 }),
+          retryAt: Type.Optional(Type.String()),
+        },
+        { additionalProperties: false },
+      ),
+    ),
   },
   { additionalProperties: false, $id: "PrebuildWarmPool" },
 );

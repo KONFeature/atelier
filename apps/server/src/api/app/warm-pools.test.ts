@@ -320,6 +320,65 @@ describe("warm pools", () => {
     expect(h.runtime.getStatus(stale as string)).toBeUndefined();
   });
 
+  test("failed warm boots back off, then stop until the warm key changes", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const poolId = warmPoolId(RECIPE);
+    const create = h.runtime.create.bind(h.runtime);
+    let boots = 0;
+    h.runtime.create = async () => {
+      boots++;
+      throw new Error("no capacity");
+    };
+    const pass = async () => {
+      await h.warm.reconcile();
+      await h.warm.settled();
+    };
+
+    await h.setPool(ref, 1);
+    expect(boots).toBe(1);
+    expect(h.rows()).toEqual([]);
+    expect(h.warm.status(poolId).bootFailures).toEqual({
+      count: 1,
+      retryAt: new Date(h.clock.now + 5 * 60_000).toISOString(),
+    });
+    await pass();
+    expect(boots).toBe(1);
+
+    // 5, 10, 20, 40 minutes between them.
+    for (const [wait, count] of [
+      [5, 2],
+      [10, 3],
+      [20, 4],
+      [40, 5],
+    ] as const) {
+      h.clock.now += (wait - 1) * 60_000;
+      await pass();
+      expect(boots).toBe(count - 1);
+      h.clock.now += 60_000;
+      await pass();
+      expect(boots).toBe(count);
+    }
+    // Five in a row: stopped.
+    expect(h.warm.status(poolId).bootFailures).toEqual({ count: 5 });
+    h.clock.now += 24 * 60 * 60_000;
+    await pass();
+    expect(boots).toBe(5);
+
+    // A toolbox change moves the warm key: it tries again.
+    h.runtime.create = create;
+    h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "notes",
+      description: "a note",
+      build: [],
+      paths: [],
+      files: [{ path: "/home/dev/.note", content: "hi" }],
+    });
+    await pass();
+    expect(h.rows()).toHaveLength(1);
+    expect(h.warm.status(poolId).bootFailures).toBeUndefined();
+  });
+
   test("size 0 destroys the pool's warm sandboxes", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

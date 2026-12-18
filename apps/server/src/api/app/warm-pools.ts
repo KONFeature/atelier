@@ -68,8 +68,12 @@ const log = createChildLogger("warm-pools");
 
 /** Warm boots in flight at once, server-wide: a pool never stampedes. */
 const BOOT_CONCURRENCY = 2;
-/** After a failed warm boot, its pool boots nothing for this long. */
+/** After a failed warm boot, its pool boots nothing for this long, twice as
+ * long after each further failure in a row (up to `BOOT_RETRY_MAX_MS`);
+ * after `BOOT_MAX_FAILURES` in a row, nothing until its warm key changes. */
 const BOOT_RETRY_MS = 5 * 60_000;
+const BOOT_RETRY_MAX_MS = 2 * 60 * 60_000;
+const BOOT_MAX_FAILURES = 5;
 /** A pool's stale recipe gets a re-bake job at most this often; after each
  * failed one, twice as long, up to `REBAKE_MAX_INTERVAL_MS`. */
 const REBAKE_INTERVAL_MS = 15 * 60_000;
@@ -156,7 +160,11 @@ export class WarmPools {
   private readonly destroying = new Set<string>();
   /** Boots and destroys in flight (`settled` waits for them). */
   private readonly work = new Set<Promise<unknown>>();
-  private readonly bootFailedAt = new Map<string, number>();
+  /** Consecutive failed warm boots per pool, of the warm key they had. */
+  private readonly bootFailures = new Map<
+    string,
+    { count: number; at: number; key: string }
+  >();
   private readonly rebakedAt = new Map<string, number>();
   /** Consecutive failed re-bakes per pool (cleared by a good one). */
   private readonly rebakeFailures = new Map<string, number>();
@@ -277,11 +285,23 @@ export class WarmPools {
       .filter((s) => s.poolId === poolId && s.state === "warm");
     const live = rows.filter((s) => !this.destroying.has(s.sandboxId));
     const booting = live.filter((s) => !this.isReady(s)).length;
+    const failed = this.bootFailures.get(poolId);
+    const retryAt = failed && this.bootRetryAt(failed);
     return {
       size: setting?.size ?? 0,
       target: this.targetOf(setting),
       ready: live.length - booting,
       booting,
+      ...(failed
+        ? {
+            bootFailures: {
+              count: failed.count,
+              ...(retryAt !== undefined
+                ? { retryAt: new Date(retryAt).toISOString() }
+                : {}),
+            },
+          }
+        : {}),
       ...(setting?.orgId ? { orgId: setting.orgId } : {}),
       ...(setting?.lastSpawnedAt
         ? { lastSpawnedAt: setting.lastSpawnedAt }
@@ -612,8 +632,16 @@ export class WarmPools {
       if (need > 0) missing.set(poolId, need);
     }
     for (const poolId of missing.keys()) {
-      const failed = this.bootFailedAt.get(poolId);
-      if (failed !== undefined && this.now() - failed < BOOT_RETRY_MS) {
+      const failed = this.bootFailures.get(poolId);
+      const plan = plans.get(poolId);
+      if (!failed || !plan || !("key" in plan)) continue;
+      // Another key (a re-bake, a toolbox change) starts over.
+      if (failed.key !== plan.key) {
+        this.bootFailures.delete(poolId);
+        continue;
+      }
+      const retryAt = this.bootRetryAt(failed);
+      if (retryAt === undefined || this.now() < retryAt) {
         missing.delete(poolId);
       }
     }
@@ -807,13 +835,21 @@ export class WarmPools {
         this.track(
           (async () => {
             try {
-              return await this.runtime.create(spec, {
+              const created = await this.runtime.create(spec, {
                 id,
                 onProgress: onLog,
               });
+              this.bootFailures.delete(poolId);
+              return created;
             } catch (err) {
-              this.bootFailedAt.set(poolId, this.now());
-              log.warn({ poolId, id, err }, "warm boot failed");
+              const last = this.bootFailures.get(poolId);
+              const count = last?.key === plan.key ? last.count + 1 : 1;
+              this.bootFailures.set(poolId, {
+                count,
+                at: this.now(),
+                key: plan.key,
+              });
+              log.warn({ poolId, id, err, count }, "warm boot failed");
               this.destroy(id, "boot failed");
               throw err;
             } finally {
@@ -851,6 +887,19 @@ export class WarmPools {
           this.destroying.delete(id);
         }
       })(),
+    );
+  }
+
+  /** When a pool may boot again after `failed` boots in a row; undefined
+   * once it stopped (until its warm key changes). */
+  private bootRetryAt(failed: {
+    count: number;
+    at: number;
+  }): number | undefined {
+    if (failed.count >= BOOT_MAX_FAILURES) return undefined;
+    return (
+      failed.at +
+      Math.min(BOOT_RETRY_MS * 2 ** (failed.count - 1), BOOT_RETRY_MAX_MS)
     );
   }
 
