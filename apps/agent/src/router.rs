@@ -40,6 +40,14 @@ pub struct AppState {
     pub auth: Arc<Auth>,
 }
 
+/// What this agent supports beyond the routes every agent has, reported by
+/// `GET /health` (TS: `AGENT_FEATURE_*` in `agent.contract.ts`). The agent is
+/// baked into the base image, so a sandbox can run an agent older than the
+/// server; the server checks a feature here before relying on it instead of
+/// having an older agent silently ignore a field. `exec-env`: `POST /exec`
+/// takes a per-call `env`.
+pub const FEATURES: &[&str] = &["exec-env"];
+
 /// `GET /health` body (TS: `AgentHealth`). `healthy` reflects the spec's
 /// `primary` process readiness — the generic, harness-agnostic boot gate (any
 /// process can be `primary`). `version` lets the server flag an agent image
@@ -51,6 +59,7 @@ struct Health {
     uptime: f64,
     configured: bool,
     healthy: bool,
+    features: &'static [&'static str],
 }
 
 #[derive(Serialize)]
@@ -103,6 +112,7 @@ where
                 uptime: start.elapsed().as_secs_f64(),
                 configured: store.get().is_some(),
                 healthy: supervisor.is_healthy().await,
+                features: FEATURES,
             },
         ),
         (&Method::GET, "/config") => match store.get() {
@@ -193,12 +203,45 @@ fn pod_env(store: &Arc<ConfigStore>) -> HashMap<String, String> {
     store.get().map(|c| c.env.clone()).unwrap_or_default()
 }
 
+/// Unknown fields are refused (400) so a server never believes a field took
+/// effect on an agent that does not know it.
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExecBody {
     command: String,
     timeout: Option<u64>,
     user: Option<String>,
     workdir: Option<String>,
+    /// Variables for this call only, layered over the pod env. May carry
+    /// secrets: never logged, never echoed in an error.
+    env: Option<HashMap<String, String>>,
+}
+
+/// A shell-safe variable name: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The env one exec runs under: the pod env with `extra` layered over it
+/// (`extra` wins). Errors name the variable, never its value.
+fn exec_env(
+    mut env: HashMap<String, String>,
+    extra: Option<HashMap<String, String>>,
+) -> Result<HashMap<String, String>, String> {
+    for (name, value) in extra.unwrap_or_default() {
+        if !is_env_name(&name) {
+            return Err(format!("env: `{name}` is not a valid variable name"));
+        }
+        if value.contains('\0') {
+            return Err(format!("env: the value of `{name}` contains a NUL byte"));
+        }
+        env.insert(name, value);
+    }
+    Ok(env)
 }
 
 async fn handle_exec<B>(req: Request<B>, store: &Arc<ConfigStore>) -> Resp
@@ -208,13 +251,14 @@ where
 {
     let _permit = EXEC_SEMAPHORE.acquire().await.expect("exec semaphore");
     json_call(req, MAX_REQUEST_BODY_BYTES, |p: ExecBody| async move {
+        let env = exec_env(pod_env(store), p.env)?;
         Ok::<_, String>(
             command::run(
                 &p.command,
                 p.timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT_MS),
                 p.user.as_deref(),
                 p.workdir.as_deref(),
-                &pod_env(store),
+                &env,
                 command::MAX_COMMAND_OUTPUT_BYTES,
             )
             .await,
@@ -462,6 +506,7 @@ mod tests {
             uptime: 12.5,
             configured: true,
             healthy: true,
+            features: &["exec-env"],
         };
         assert_eq!(
             serde_json::to_value(health).unwrap(),
@@ -482,6 +527,7 @@ mod tests {
         assert_eq!(body["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(body["configured"], false);
         assert_eq!(body["healthy"], true);
+        assert_eq!(body["features"], serde_json::json!(FEATURES));
     }
 
     #[tokio::test]
@@ -557,6 +603,71 @@ mod tests {
             };
             assert_eq!(status, expected, "{method} {path}");
         }
+    }
+
+    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn exec_env_layers_the_call_over_the_pod_env() {
+        let pod = vars(&[("KEEP", "pod"), ("TOKEN", "pod")]);
+        let env = exec_env(pod.clone(), Some(vars(&[("TOKEN", "call"), ("_X1", "")]))).unwrap();
+        assert_eq!(
+            env,
+            vars(&[("KEEP", "pod"), ("TOKEN", "call"), ("_X1", "")])
+        );
+        assert_eq!(exec_env(pod.clone(), None).unwrap(), pod);
+    }
+
+    #[test]
+    fn exec_env_refuses_bad_names_and_nul_without_echoing_values() {
+        for name in ["", "1A", "A-B", "A B", "A=B", "\u{e9}"] {
+            let err = exec_env(HashMap::new(), Some(vars(&[(name, "s3cret")]))).unwrap_err();
+            assert!(err.contains("not a valid variable name"), "{name}: {err}");
+            assert!(!err.contains("s3cret"));
+        }
+        let err = exec_env(HashMap::new(), Some(vars(&[("TOKEN", "s3c\0ret")]))).unwrap_err();
+        assert!(err.contains("`TOKEN`") && err.contains("NUL"), "{err}");
+        assert!(!err.contains("s3c"));
+    }
+
+    #[tokio::test]
+    async fn exec_runs_with_the_per_call_env_over_the_pod_env() {
+        let state = state(Some(TOKEN));
+        state
+            .store
+            .set(serde_json::from_str(r#"{"sandboxId":"sb","env":{"A":"pod","B":"pod"}}"#).unwrap())
+            .await
+            .unwrap();
+        let body = serde_json::json!({
+            "command": "printf '%s|%s' \"$A\" \"$B\"",
+            "env": { "B": "call" },
+        });
+        let (status, result) =
+            call(&state, Method::POST, "/exec", Some(TOKEN), body.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["exitCode"], 0);
+        assert_eq!(result["stdout"], "pod|call");
+        // The call's env does not stick: the next exec sees the pod env.
+        let body = serde_json::json!({ "command": "printf '%s' \"$B\"" });
+        let (_, result) = call(&state, Method::POST, "/exec", Some(TOKEN), body.to_string()).await;
+        assert_eq!(result["stdout"], "pod");
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_a_bad_env_and_unknown_fields() {
+        let state = state(Some(TOKEN));
+        let body = r#"{"command":"true","env":{"BAD-NAME":"s3cret"}}"#;
+        let (status, result) = call(&state, Method::POST, "/exec", Some(TOKEN), body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!result["error"].as_str().unwrap().contains("s3cret"));
+        let body = r#"{"command":"true","bogus":1}"#;
+        let (status, _) = call(&state, Method::POST, "/exec", Some(TOKEN), body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

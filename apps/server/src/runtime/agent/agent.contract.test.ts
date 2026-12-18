@@ -45,6 +45,7 @@ const HEALTH_KEYS = {
   uptime: true,
   configured: true,
   healthy: true,
+  features: false,
 } satisfies Record<keyof AgentHealth, boolean>;
 
 const PROCESS_STATE_KEYS = {
