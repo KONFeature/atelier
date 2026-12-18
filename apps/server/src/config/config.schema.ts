@@ -407,6 +407,12 @@ const PrebuildConfigSchema = Type.Object(
      * (history for spawning older versions). 0 keeps only the newest;
      * in-use snapshots are never pruned. */
     pruneKeep: Type.Number({ default: 3, minimum: 0 }),
+    /** A recipe's warm pool stays filled while the recipe was spawned (or
+     * its pool set) within this many days; after that it empties until the
+     * next spawn. */
+    warmPoolIdleDays: Type.Number({ default: 7, minimum: 1 }),
+    /** Most warm sandboxes kept server-wide, every recipe together. */
+    warmPoolMaxTotal: Type.Number({ default: 4, minimum: 0 }),
   },
   { default: {} },
 );
@@ -529,6 +535,8 @@ export const ENV_VAR_MAPPING = {
   ATELIER_JOBS_CONCURRENCY: "jobs.concurrency",
   ATELIER_PREBUILD_GIT_TRACKING: "prebuild.gitTracking",
   ATELIER_PREBUILD_PRUNE_KEEP: "prebuild.pruneKeep",
+  ATELIER_PREBUILD_WARM_POOL_IDLE_DAYS: "prebuild.warmPoolIdleDays",
+  ATELIER_PREBUILD_WARM_POOL_MAX_TOTAL: "prebuild.warmPoolMaxTotal",
   ATELIER_SNAPSHOT_MANUAL_KEEP: "snapshot.manualKeep",
   ATELIER_TOOLBOX_REFRESH_KEEP: "toolbox.refreshKeep",
 

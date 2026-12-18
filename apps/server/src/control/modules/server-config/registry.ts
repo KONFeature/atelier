@@ -189,6 +189,24 @@ const CONFIG_SPECS = {
       "snapshots are never pruned.",
     validate: nonNegativeInt,
   },
+  "prebuild.warmPoolIdleDays": {
+    plane: true,
+    label: "Warm pool idle days",
+    description:
+      "A prebuild's warm pool stays filled while the prebuild was spawned " +
+      "(or its pool set) within this many days. After that its warm " +
+      "sandboxes are destroyed until the next spawn.",
+    validate: positiveInt,
+  },
+  "prebuild.warmPoolMaxTotal": {
+    plane: true,
+    label: "Warm pool maximum",
+    description:
+      "Most warm sandboxes kept booted server-wide, every prebuild " +
+      "together (each holds a sandbox's CPU and memory). 0 turns warm " +
+      "pools off.",
+    validate: nonNegativeInt,
+  },
   "snapshot.manualKeep": {
     plane: true,
     label: "Manual snapshot retention",

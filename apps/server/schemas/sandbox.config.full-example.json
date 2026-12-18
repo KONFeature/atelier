@@ -33,7 +33,9 @@
   },
   "prebuild": {
     "gitTracking": true,
-    "pruneKeep": 3
+    "pruneKeep": 3,
+    "warmPoolIdleDays": 7,
+    "warmPoolMaxTotal": 4
   },
   "snapshot": {
     "manualKeep": 5
