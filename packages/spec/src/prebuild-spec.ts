@@ -54,6 +54,13 @@ export const PrebuildSpecSchema = Type.Object(
      * call comes from the recipe's creator or a server admin (anyone
      * else's value is ignored). A creator who is not a server admin gets at
      * most `prebuild.warmPoolDeclaredMax` warm sandboxes.
+     *
+     * A claimed sandbox's processes and `postCreate`/`postStart` hooks ran
+     * at its warm boot, before anyone owned it: without the owner's git
+     * credentials, and with the org's secret values as they were then;
+     * long-running processes keep that environment. The claim writes the
+     * owner's files (git credentials included) and config, but restarts
+     * nothing. Only for recipes whose hooks and processes need neither.
      */
     warmPool: Type.Optional(Type.Integer({ minimum: 0 })),
     /** Opaque pass-through for observability. Never identifies what a

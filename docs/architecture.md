@@ -297,6 +297,17 @@ claim in flight holds (its hand-over and then its destroy failed) is
 destroyed by the next pass, or dropped when the hand-over had stored the
 claimer's spec.
 
+**What a claim does not change.** A claimed sandbox's processes and
+`postCreate`/`postStart` hooks ran at its warm boot, with no owner: no git
+credentials, and the org's secret values as they were at that boot.
+`handOver` writes the owner's files (git credentials included) and pushes
+the config, but restarts nothing, so a long-running process keeps the warm
+boot's environment. Give a warm pool only to recipes whose hooks and
+processes need neither the owner's credentials nor fresh secret values. A
+warm sandbox's public preview ports get their wake-only ingress at its warm
+boot, like any sandbox's; their hosts carry its id, which nobody can see
+until a claim hands it out.
+
 **Triggers.** A pass runs after a setting change, a claim (the refill), a
 toolbox change, a successful `prebuild`, `toolbox-refresh` or `image-build`
 job, and every minute from the scheduler. A pass with no pool and no warm
