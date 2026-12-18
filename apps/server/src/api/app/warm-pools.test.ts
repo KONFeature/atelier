@@ -644,6 +644,15 @@ describe("warm pools", () => {
     expect(h.rows()).toHaveLength(2);
   });
 
+  test("a pool set on the injected clock fills, however far it is from real time", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    h.clock.now += 30 * DAY;
+    await h.setPool(ref, 1);
+    expect(h.rows()).toHaveLength(1);
+    expect(h.rows()[0]?.createdAt).toBe(new Date(h.clock.now).toISOString());
+  });
+
   test("prebuild.warmPoolMaxTotal caps every pool together", async () => {
     const h = setup();
     const a = await h.bake(h.admin);

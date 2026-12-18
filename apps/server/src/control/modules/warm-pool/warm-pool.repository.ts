@@ -58,13 +58,13 @@ export class WarmPoolRepository {
     size: number;
     orgId?: string;
     updatedBy?: string;
+    updatedAt: string;
   }): void {
-    const updatedAt = new Date().toISOString();
     const values = {
       size: setting.size,
       orgId: setting.orgId ?? null,
       updatedBy: setting.updatedBy ?? null,
-      updatedAt,
+      updatedAt: setting.updatedAt,
     };
     getDatabase()
       .insert(prebuildWarmPools)
@@ -85,11 +85,8 @@ export class WarmPoolRepository {
     return getDatabase().select().from(warmSandboxes).all();
   }
 
-  addSandbox(sandbox: Omit<WarmSandbox, "createdAt">): void {
-    getDatabase()
-      .insert(warmSandboxes)
-      .values({ ...sandbox, createdAt: new Date().toISOString() })
-      .run();
+  addSandbox(sandbox: WarmSandbox): void {
+    getDatabase().insert(warmSandboxes).values(sandbox).run();
   }
 
   /** `warm` → `claiming`, only from `warm`: false when another claim (or a

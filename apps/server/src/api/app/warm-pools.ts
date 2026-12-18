@@ -225,11 +225,11 @@ export class WarmPools {
         `Only a member of organization ${orgId} can run a warm pool in it`,
       );
     }
-    this.control.warmPoolService.setSetting(poolId, {
-      size: req.size,
-      orgId,
-      updatedBy: actorId,
-    });
+    this.control.warmPoolService.setSetting(
+      poolId,
+      { size: req.size, orgId, updatedBy: actorId },
+      new Date(this.now()),
+    );
     log.info({ poolId, ref, size: req.size, orgId }, "warm pool set");
     this.lookups.delete(poolId);
     void this.reconcile();
@@ -276,11 +276,11 @@ export class WarmPools {
         ? current.orgId
         : orgId;
     if (current?.size === size && current.orgId === org) return;
-    this.control.warmPoolService.setSetting(poolId, {
-      size,
-      orgId: org,
-      updatedBy: userId,
-    });
+    this.control.warmPoolService.setSetting(
+      poolId,
+      { size, orgId: org, updatedBy: userId },
+      new Date(this.now()),
+    );
     log.info({ poolId, size, orgId: org }, "declared warm pool saved");
     this.lookups.delete(poolId);
     void this.reconcile();
@@ -913,7 +913,12 @@ export class WarmPools {
       metadata: { ...plan.spec.metadata, [SANDBOX_WARM_POOL_METADATA]: poolId },
     };
     // The row first: a restart mid-boot finds it and cleans the sandbox up.
-    this.control.warmPoolService.addSandbox(id, poolId, plan.key);
+    this.control.warmPoolService.addSandbox(
+      id,
+      poolId,
+      plan.key,
+      new Date(this.now()),
+    );
     this.booting.add(id);
     log.info({ poolId, id }, "booting a warm sandbox");
     this.jobs.dispatch(

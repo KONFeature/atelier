@@ -22,16 +22,21 @@ export class WarmPoolService {
     return this.repository.listSettings();
   }
 
-  /** Set a pool's size and org. Resets its idle clock: a pool just set
-   * fills at once, spawned or not. */
+  /** Set a pool's size and org, `at` that time. Resets its idle clock: a
+   * pool just set fills at once, spawned or not. */
   setSetting(
     poolId: string,
     setting: { size: number; orgId?: string; updatedBy?: string },
+    at: Date = new Date(),
   ): WarmPoolSetting {
     if (!Number.isInteger(setting.size) || setting.size < 0) {
       throw new ValidationError("warm pool size must be an integer >= 0");
     }
-    this.repository.putSetting({ poolId, ...setting });
+    this.repository.putSetting({
+      poolId,
+      ...setting,
+      updatedAt: at.toISOString(),
+    });
     return this.repository.getSetting(poolId) as WarmPoolSetting;
   }
 
@@ -50,8 +55,19 @@ export class WarmPoolService {
     return this.listSandboxes().some((s) => s.sandboxId === sandboxId);
   }
 
-  addSandbox(sandboxId: string, poolId: string, warmKey: string): void {
-    this.repository.addSandbox({ sandboxId, poolId, warmKey, state: "warm" });
+  addSandbox(
+    sandboxId: string,
+    poolId: string,
+    warmKey: string,
+    at: Date = new Date(),
+  ): void {
+    this.repository.addSandbox({
+      sandboxId,
+      poolId,
+      warmKey,
+      state: "warm",
+      createdAt: at.toISOString(),
+    });
   }
 
   /** Take a `warm` sandbox for a claim: false when it is no longer `warm`
