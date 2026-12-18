@@ -10,7 +10,8 @@
  * access its sandbox (the sandbox access rule). Image builds, whose logs
  * `/v1/images/:name/logs` already shows everyone, are visible to all.
  * Cancel is narrower: the owner or a server admin, or, for an ownerless job,
- * anyone who may access its sandbox.
+ * anyone who may access its sandbox. A warm pool's own jobs (`warmPool`, no
+ * owner) are for server admins only, even once a spawn claimed the sandbox.
  */
 import type { JobRecord } from "../runtime/index.ts";
 import type { ServerContainer } from "./container.ts";
@@ -61,6 +62,9 @@ export function createJobAccess({
   control,
 }: Pick<ServerContainer, "runtime" | "control">): JobAccess {
   const mayAccessSandbox = (userId: string, job: JobRecord): boolean => {
+    if (job.metadata?.warmPool && job.metadata.owner === undefined) {
+      return false;
+    }
     const sandboxId = jobSandboxId(job);
     const labels = sandboxId ? runtime.getLabels(sandboxId) : undefined;
     return labels !== undefined && control.canAccessSandbox(userId, labels);

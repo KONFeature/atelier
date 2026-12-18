@@ -118,7 +118,9 @@ registering it after the guard. A sandbox id arriving in a body or query needs
 an explicit `requireSandboxAccess`. Tool URLs apply the same rule
 (`/auth/forward` answers 403). The jobs feed is scoped in `api/job-access.ts`:
 a caller sees a job they own (`metadata.owner`), one on a sandbox they can
-access, or every job as a server admin; cancel is owner or admin.
+access, or every job as a server admin; cancel is owner or admin. A warm
+pool's own jobs (`metadata.warmPool`, no owner) are admin-only, even once
+their sandbox is claimed.
 
 ## Console sessions
 

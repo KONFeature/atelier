@@ -24,6 +24,7 @@ process.env.ATELIER_DEFAULT_ORG = "wp-admins";
 const stores = await import("../../runtime/store.ts");
 const { useTestDatabase } = await import("../../runtime/test-database.ts");
 const { WarmPools, warmPoolId } = await import("./warm-pools.ts");
+const { createJobAccess } = await import("../job-access.ts");
 const { IMAGE, RECIPE, warmPoolHarness } = await import(
   "./warm-pools.test-support.ts"
 );
@@ -134,6 +135,25 @@ describe("warm pools", () => {
     await h.warm.settled();
     expect(h.rows()).toHaveLength(2);
     expect(h.warmIds()).not.toContain(id);
+  });
+
+  test("the claimer sees their claim job, not the warm boot's", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    const claim = await h.ops.startCreate(agent, h.request());
+    const id = claim.metadata?.sandboxId as string;
+    const boot = h.jobs
+      .list()
+      .find((j) => j.metadata?.sandboxId === id && j.id !== claim.id);
+    if (!boot) throw new Error("no warm boot job");
+    const access = createJobAccess({ runtime: h.runtime, control: h.control });
+    expect(access.canSee(agent.id, claim)).toBe(true);
+    expect(access.canSee(agent.id, boot)).toBe(false);
+    expect(access.canCancel(agent.id, boot)).toBe(false);
+    expect(access.canSee(h.admin.id, boot)).toBe(true);
+    await h.warm.settled();
   });
 
   test("another spec (resources, a toolbox) boots cold", async () => {
