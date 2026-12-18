@@ -55,6 +55,10 @@ import {
 } from "./modules/toolbox-version/index.ts";
 import { UserRepository, UserService } from "./modules/user/index.ts";
 import {
+  WarmPoolRepository,
+  WarmPoolService,
+} from "./modules/warm-pool/index.ts";
+import {
   canAccessSandbox,
   type SandboxAccessDeps,
   type SandboxLabels,
@@ -94,6 +98,7 @@ export function createControlContainer(options: ControlContainerOptions = {}) {
   const toolboxVersionService = new ToolboxVersionService(
     toolboxVersionRepository,
   );
+  const warmPoolService = new WarmPoolService(new WarmPoolRepository());
   const ownershipTransferService = new OwnershipTransferService(
     new OwnershipTransferRepository(),
   );
@@ -168,6 +173,8 @@ export function createControlContainer(options: ControlContainerOptions = {}) {
     idlePolicyService,
     toolboxService,
     toolboxVersionService,
+    /** Warm pool settings per prebuild recipe and their warm sandboxes. */
+    warmPoolService,
     authService,
     /** The OAuth authorization server (clients, consent, codes, grants,
      * tokens); `sweep()` it periodically. */

@@ -255,6 +255,51 @@ export const toolboxVersions = sqliteTable(
   (t) => [index("idx_toolbox_versions_toolbox").on(t.toolboxId)],
 );
 
+/**
+ * The warm pool of a prebuild recipe (docs/architecture.md "Warm pools"):
+ * how many sandboxes of it the server keeps booted and unclaimed, and the
+ * org they run in. Keyed by the pool id, a hash of `prebuildRecipeKey`, so
+ * every snapshot of the recipe (each re-bake after a push) shares it.
+ */
+export const prebuildWarmPools = sqliteTable("prebuild_warm_pools", {
+  poolId: text("pool_id").primaryKey(),
+  size: integer("size").notNull(),
+  /** The org the warm sandboxes run in (its secrets and auto-included
+   * toolboxes). Null: no org (a spawn without one). */
+  orgId: text("org_id"),
+  /** Who set it last: a server admin, or the recipe's creator through a
+   * declared `warmPool`. */
+  updatedBy: text("updated_by"),
+  updatedAt: text("updated_at").notNull(),
+  /** The last spawn of the recipe (a claim or a cold boot): the pool stays
+   * filled while it is recent (`prebuild.warmPoolIdleDays`). */
+  lastSpawnedAt: text("last_spawned_at"),
+});
+
+const warmSandboxStateValues = ["warm", "claiming"] as const;
+export type WarmSandboxState = (typeof warmSandboxStateValues)[number];
+
+/**
+ * The sandboxes a warm pool booted and nobody has claimed yet. `warm` is
+ * booting or ready (the runtime's status tells); `claiming` is being handed
+ * to a spawn, so it is never handed to another, and after a restart it is
+ * destroyed unless the hand-over finished (it may hold the claimer's
+ * credentials). A claimed sandbox leaves the table.
+ */
+export const warmSandboxes = sqliteTable(
+  "warm_sandboxes",
+  {
+    sandboxId: text("sandbox_id").primaryKey(),
+    poolId: text("pool_id").notNull(),
+    /** Hash of what a claim cannot change after boot (snapshot, toolsets,
+     * resources, processes, ports, hooks, caches, env, files, org). */
+    warmKey: text("warm_key").notNull(),
+    state: text("state", { enum: warmSandboxStateValues }).notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (t) => [index("idx_warm_sandboxes_pool").on(t.poolId)],
+);
+
 export const serverConfig = sqliteTable("server_config", {
   key: text("key").primaryKey(),
   value: text("value", { mode: "json" }).notNull(),
