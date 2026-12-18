@@ -65,6 +65,12 @@ describe("sandboxSshKeys", () => {
       }),
     ).toEqual([owner.key]);
     expect(control.sandboxSshKeys({})).toEqual([]);
+    expect(
+      control.sandboxSshKeys({
+        metadata: { "atelier.dev/warm-pool": "pool-1" },
+        annotations: { "atelier.dev/org-id": org.id },
+      }),
+    ).toEqual([]);
   });
 });
 
@@ -104,6 +110,17 @@ describe("canAccessSandbox", () => {
     expect(
       canAccessSandbox(deps(), "alice", { metadata: {}, annotations: {} }),
     ).toBe(false);
+  });
+
+  test("a warm sandbox is reachable by nobody, whatever its labels", () => {
+    const warm = {
+      metadata: { "atelier.dev/warm-pool": "pool-1" },
+      annotations: { "atelier.dev/org-id": "acme" },
+    };
+    for (const user of ["bob", "bot", "admin", "mallory"]) {
+      expect(canAccessSandbox(deps(), user, warm)).toBe(false);
+      expect(canAccessSandbox(deps(true), user, warm)).toBe(false);
+    }
   });
 
   test("a service account reaches only what it owns, not its org's sandboxes", () => {

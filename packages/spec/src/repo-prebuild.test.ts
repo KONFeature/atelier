@@ -448,9 +448,10 @@ describe("recipe identity", () => {
     });
   });
 
-  test("the surface, metadata and key order never change the recipe", () => {
+  test("the surface, warm pool, metadata and key order never change the recipe", () => {
     const key = prebuildRecipeKey(base);
     expect(prebuildRecipeKey({ ...base, ...surface })).toBe(key);
+    expect(prebuildRecipeKey({ ...base, warmPool: 2 })).toBe(key);
     expect(prebuildRecipeKey({ ...base, metadata: { a: "b" } })).toBe(key);
     expect(
       prebuildRecipeKey({

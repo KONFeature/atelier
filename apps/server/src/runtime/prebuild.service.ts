@@ -85,6 +85,15 @@ interface StalePrebuild {
  * not the fresh build the spawn asked for. */
 export type SpawnPrebuild = SnapshotRef & { warning?: string };
 
+/** What a recipe resolves to without baking (`PrebuildService.lookup`):
+ * its stored snapshot; `unresolved` while a repo's HEAD did not resolve
+ * (the content key is partial: nothing is known); `stale` when every HEAD
+ * resolved and no snapshot has that content (it needs a bake). */
+export type PrebuildLookup =
+  | { state: "cached"; snapshot: SnapshotRef }
+  | { state: "unresolved"; repos: string[] }
+  | { state: "stale" };
+
 function hasSurface(surface: RuntimeSurface): boolean {
   return Boolean(surface.processes?.length || surface.ports?.length);
 }
@@ -221,7 +230,10 @@ export class PrebuildService {
     // recipe's first bake — whatever the caller declared.
     const known = this.recipeSnapshots(spec).length > 0;
     const surface = save || !known ? declared : this.recipeSurface(spec);
-    const toBake: PrebuildSpec = { ...withoutSurface(spec), ...surface };
+    // The warm pool size is a setting of the recipe the api/ layer keeps:
+    // a snapshot never stores it.
+    const { warmPool: _warmPool, ...baked } = withoutSurface(spec);
+    const toBake: PrebuildSpec = { ...baked, ...surface };
     // A save becomes the recipe's, on its older snapshots too — also when it
     // joins a bake another caller (a spawn) started.
     const saved = (snapshot: SnapshotRef): SnapshotRef => {
@@ -271,15 +283,30 @@ export class PrebuildService {
     spec: PrebuildSpec,
     options: PrebuildOptions = {},
   ): Promise<SnapshotRef | undefined> {
+    const found = await this.lookup(spec, options);
+    return found.state === "cached" ? found.snapshot : undefined;
+  }
+
+  /** `cached`, telling a recipe that needs a bake from one whose repo
+   * HEADs did not all resolve (a warm pool re-bakes only the former). */
+  async lookup(
+    spec: PrebuildSpec,
+    options: PrebuildOptions = {},
+  ): Promise<PrebuildLookup> {
     const { hash, unresolvedRepos } = await this.resolveContentKey(
       spec,
       options.githubToken,
     );
-    if (unresolvedRepos.length > 0) return undefined;
+    if (unresolvedRepos.length > 0) {
+      return { state: "unresolved", repos: unresolvedRepos };
+    }
     const existing = this.snapshots.getByHash(hash);
-    if (!existing) return undefined;
+    if (!existing) return { state: "stale" };
     this.adoptCreator(existing, options);
-    return { ref: existing.ref, hash, parent: existing.parent };
+    return {
+      state: "cached",
+      snapshot: { ref: existing.ref, hash, parent: existing.parent },
+    };
   }
 
   /**
@@ -334,6 +361,13 @@ export class PrebuildService {
     this.assertMaySaveSurface(record.spec, runtimeSurfaceOf(surface), editor);
     this.writeRecipeSurface(record, runtimeSurfaceOf(surface));
     return this.snapshots.get(ref)?.spec ?? record.spec;
+  }
+
+  /** The user who created the recipe: the `createdBy` of its oldest
+   * snapshot (a rebuild by someone else never makes them the creator).
+   * Undefined when it was never baked or no creator was recorded. */
+  creatorOf(spec: PrebuildSpec): string | undefined {
+    return this.recipeSnapshots(spec).at(-1)?.createdBy;
   }
 
   /** The recipe a stored prebuild was baked from, or `undefined` for any

@@ -141,6 +141,7 @@ the home and optionally CPU (measured by the in-pod agent, `GET /activity`).
 Open-but-idle connections do not count: bytes do, not sockets. A turn in
 flight, a job on the sandbox or a user's bounded keep-awake hold the pause.
 The reaper (`api/idle-reaper.ts`) runs every minute from `api/scheduler.ts`.
+A [warm sandbox](#warm-pools) is never paused.
 See [idle-autopause.md](idle-autopause.md).
 
 ### Prebuild Flow
@@ -225,6 +226,125 @@ spawn seam (`api/spawn-surface.ts`, `SandboxOps`): the prebuild's, then
 its toolboxes' (a toolbox beats a same-name prebuild entry, with a
 warning), then the spec's own. A `lazy` process starts on first access
 (the console's service gate).
+
+### Warm pools
+
+A prebuild can keep sandboxes booted ahead of any request, so a spawn of it
+takes one in a second or two instead of booting (`api/app/warm-pools.ts`).
+
+**The setting.** A warm pool belongs to the prebuild's *recipe*
+(`prebuildRecipeKey`, hashed into a pool id), like its dev servers, so every
+re-bake of the recipe shares it: a size (default 0, no pool) and the org its
+sandboxes run in (its secrets and auto-included toolboxes). It lives in the
+`prebuild_warm_pools` table, until the recipe's last snapshot is deleted. A
+server admin sets it (`PUT
+/v1/prebuilds/:ref/warm-pool`, `/mcp/admin` `manage_prebuilds`
+`action: "warm_pool"`, the console's prebuild list; never a service
+account), the org defaulting to the pool's, else the default org. The setter
+must be a member of that org, since its warm sandboxes boot with the org's
+secrets and toolboxes (not to set size 0, which boots nothing: any admin can
+empty a pool before deleting its prebuild), and a pool whose last setter has left the org keeps
+no warm sandbox. A recipe can also declare `warmPool` (runtime
+content: never in the snapshot or recipe key, never stored on a snapshot):
+a spawn or `POST /v1/prebuilds` saves it when the caller is the recipe's
+creator or a server admin, in the pool's org while the caller is a member
+of it (a creator spawning from two orgs does not flip it), else the org that
+call resolved. Anyone else's value is ignored, and so is a creator's over a
+pool a server admin set. A service account is never an admin here, even one
+owning the default org: it declares like a creator, on its own recipes
+only, and its pool is capped and ranked as a declared one. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
+`warmPool`: `size`, `target`, `ready`, `booting`, and `orgId` and
+`lastSpawnedAt` for a server admin or a member of that org only.
+
+**Warm sandboxes.** The reconciler keeps `target` of them per pool: the
+spec a spawn of the recipe in the pool's org would boot (`composeSpawnSpec`,
+shared with `SandboxOps`), minus the owner: the recipe's current snapshot,
+the org's auto-inject toolboxes, default resources. It never bakes itself: a
+recipe whose snapshot went stale (a push, a base image rebuild, every repo
+HEAD resolved) gets the normal `prebuild` job while `prebuild.gitTracking`
+is on (at most every 15 minutes per pool, twice as long after each failed
+one, up to 6 hours), its warm sandboxes are destroyed (a spawn would bake,
+so none could be claimed) and nothing boots meanwhile. While a repo HEAD
+does not resolve, the pool is kept as it is. A warm sandbox has no owner and
+carries the
+`atelier.dev/warm-pool` metadata (the pool id; a caller's value is dropped),
+which makes it reachable by nobody, server admins and local mode included,
+so no list, `findNamed` or SSH key ever sees it. The idle reaper skips it.
+Each one has a row in `warm_sandboxes`, written before its boot, with its
+warm key. Boots run as `sandbox-create` jobs (unowned: admins see them), at
+most 2 at once. A pool whose boot failed waits 5 minutes before the next,
+twice as long after each further failure in a row (up to 2 hours), and after
+5 in a row stops until its warm key changes; `warmPool.bootFailures` in the
+prebuild list says so. Setting (or declaring) another size or org for a
+pool clears its failed boots and re-bake backoff: set it to 0 and back to
+restart a stopped pool.
+
+**Warm key.** A hash of what a claim cannot change in a booted sandbox: the
+snapshot, toolset refs, resources, processes, ports, hooks, caches, env and
+files (its processes started with them) and the org. A re-bake, a toolbox
+change (auto-inject set, pinned version, recipe), another default size or
+dev server moves it: the stale warm sandboxes are destroyed and replaced.
+
+**Claim.** `SandboxOps.startCreate` first checks whether the recipe the spawn
+names (an inline `prebuild`, or the prebuild its `source.snapshot` is) has a
+ready warm sandbox, unless the spawn alone rules it out (another org than
+the pool's, resources other than the defaults, explicit toolboxes). If so it
+resolves the spawn's whole spec without baking
+(10 s at most) and takes the ready warm sandbox with the same key: picked
+and marked `claiming` in one synchronous step, so two spawns never take the
+same one. `RuntimeService.handOver` then makes it the requester's: it
+refuses a spec its boot did not make, pushes the resolved config, writes the
+spec's files (the owner's git credentials included), stores the requester's
+spec (owner, name, org, metadata, annotations; `$secret` refs kept) and
+restarts the idle clock. The `sandbox-create` job then names the claimed
+sandbox and succeeds at once, and `create_sandbox` answers its id with
+`status: "running"`. A recipe that needs a bake, a branch switch or clone,
+another key or a failed hand-over (the sandbox is destroyed) boots cold, as
+before, from the spec resolved for the claim when it got that far. Hits and misses are logged with the reason. A `claiming` row that no
+claim in flight holds (its hand-over and then its destroy failed) is
+destroyed by the next pass, or dropped when the hand-over had stored the
+claimer's spec.
+
+**What a claim does not change.** A claimed sandbox's processes and
+`postCreate`/`postStart` hooks ran at its warm boot, with no owner: no git
+credentials, and the org's secret values as they were at that boot.
+`handOver` writes the owner's files (git credentials included) and pushes
+the config, but restarts nothing, so a long-running process keeps the warm
+boot's environment. Give a warm pool only to recipes whose hooks and
+processes need neither the owner's credentials nor fresh secret values. A
+warm sandbox's public preview ports get their wake-only ingress at its warm
+boot, like any sandbox's; their hosts carry its id, which nobody can see
+until a claim hands it out.
+
+**Triggers.** A pass runs after a setting change, a claim (the refill), a
+toolbox change, a successful `prebuild`, `toolbox-refresh` or `image-build`
+job, and every minute from the scheduler. A pass with no pool and no warm
+sandbox returns at once, and a pool's recipe lookup (its repos'
+`ls-remote`) is reused for 3 minutes: one of those jobs or a setting change
+drops it sooner.
+
+**Leak control.** A pool is only filled while its recipe was spawned
+(claimed or cold) or its pool set within `prebuild.warmPoolIdleDays` (7
+days); after that its warm sandboxes are destroyed until the next spawn.
+A pool whose size a creator declared, not a server admin, keeps at most
+`prebuild.warmPoolDeclaredMax` (1). `prebuild.warmPoolMaxTotal` (4) caps
+every pool together: admin-set pools get their share first, then the
+declared ones; within each, a pool keeps the warm sandboxes it has, then the
+rest goes one per pool per round, and a pool with no share is not even
+checked for staleness. A pool that cannot use its share in a pass (its
+recipe stale, its spec unresolved, its boots backing off or stopped) keeps
+only the warm sandboxes it has (none while stale), and the rest of its
+share goes to the next pools in the same pass. Lowering it destroys the newest warm sandboxes
+(never one being claimed) until they fit, not counting one already being
+destroyed or due to be once its boot ends, and 0 turns warm pools off (no
+claim either). A pool whose org was deleted keeps none. A warm sandbox boots from its
+snapshot, so that prebuild cannot be deleted until its pool is set to 0.
+
+**Restart.** At startup the server adopts the warm sandboxes that still run.
+One that is not running any more (its boot died with the server) is
+destroyed, and so is one left `claiming`, unless the hand-over had stored
+its claimer's spec (it is theirs then). A sandbox with the warm metadata and
+no row is destroyed too, unless it has an owner (logged and left alone). Then the pools refill.
 
 ### Toolsets (content-addressed tool delivery)
 
@@ -562,8 +682,9 @@ Conventions (`api/mcp/format.ts`):
   `send_prompt` starts a task or continues one; `get_task` reads or lists.
   Params that apply to one mode only are rejected in the other.
 - **Async by default.** `create_sandbox` returns `{id, status: "creating",
-  jobId}` at once, and `get_sandbox` with `waitSeconds` (up to 50) waits for a
-  status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
+  jobId}` at once (`running` when it claimed a
+  [warm sandbox](#warm-pools)), and `get_sandbox` with `waitSeconds` (up to
+  50) waits for a status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
   wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`. A
   client with the Tasks extension gets a task instead (below).
 - **Per-call secrets.** `exec` takes `env`, variables for that one command.

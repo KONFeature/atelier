@@ -235,7 +235,9 @@ export function registerSandboxTools(
         "takes their `name`) and `bootedFrom`. Only a `running` sandbox " +
         "accepts commands (exec/files/prompts resume a `paused` one on " +
         "their own). `waitSeconds` + `until` long-poll for a status, e.g. " +
-        "after `create_sandbox`. `idle`: when the server auto-pauses it " +
+        "after `create_sandbox`; a create that failed (a recipe that " +
+        "doesn't build) answers `{id, status: 'error', error}`. " +
+        "`idle`: when the server auto-pauses it " +
         "(`pausesAt`; `mode: observe` = only would); " +
         "`sandbox_lifecycle` action=keep_awake postpones. `setup`: build " +
         "or setup steps still running after a branch switch or a clone " +
@@ -285,6 +287,7 @@ export function registerSandboxTools(
       outputSchema: z.object({
         id: z.string().optional(),
         status: z.string().optional(),
+        error: z.string().optional(),
         sandboxes: z.array(z.object({}).passthrough()).optional(),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -300,6 +303,22 @@ export function registerSandboxTools(
           // A create job that has not landed its record yet is `creating`,
           // not "not found".
           const pending = () => sandboxOps.pendingCreate(user.id, id);
+          // A create that failed left no sandbox: say why rather than "not
+          // found" (the caller's own job only).
+          const failed = () => {
+            const job = sandboxOps.failedCreate(user.id, id);
+            return job
+              ? text({
+                  id,
+                  status: "error",
+                  error: job.error ?? "create failed",
+                })
+              : undefined;
+          };
+          if (runtime.getLabels(id) === undefined && !pending()) {
+            const failure = failed();
+            if (failure) return failure;
+          }
           if (runtime.getLabels(id) !== undefined || !pending()) guard(id);
 
           const target = until ?? "running";
@@ -318,16 +337,28 @@ export function registerSandboxTools(
           }
           if (runtime.getStatus(id) === undefined) {
             if (pending()) return text({ id, status: "creating" });
+            const failure = failed();
+            if (failure) return failure;
             guard(id);
           }
-          return text(
-            sandboxView(
-              await runtime.get(id),
+          const state = await runtime.get(id);
+          // A boot that failed after the record was written parks it in
+          // `error`: the caller's own failed create says why.
+          const createError =
+            state.status === "error"
+              ? sandboxOps.failedCreate(user.id, id)
+              : undefined;
+          return text({
+            ...sandboxView(
+              state,
               verbose,
               container.idle.summary(id),
               setupView(sandboxOps.latestSetup(id)),
             ),
-          );
+            ...(createError
+              ? { error: createError.error ?? "create failed" }
+              : {}),
+          });
         }
 
         rejectParams(
@@ -365,7 +396,8 @@ export function registerSandboxTools(
       title: "Create sandbox",
       description:
         "Start booting a sandbox and return at once `{id, status: " +
-        "'creating', jobId}` (a minute or more to boot). Then `get_sandbox` " +
+        "'creating', jobId}` (a minute or more to boot; `running` at once " +
+        "when a warm sandbox of the `prebuild` was ready). Then `get_sandbox` " +
         "with `waitSeconds` and `until=running` (with the Tasks extension " +
         "you get a task to follow instead). Pass `name` to make a " +
         "retry safe: your existing sandbox with that name is returned " +
@@ -456,7 +488,7 @@ export function registerSandboxTools(
       async ({ spec, name, toolboxes, prebuild, repo, orgId }, ctx) => {
         if (name) {
           // Still booting: the retry follows the same job.
-          const existing = sandboxOps.findNamed(user.id, name);
+          const existing = await sandboxOps.findNamed(user.id, name);
           if (existing) {
             return answer(
               ctx,
@@ -492,14 +524,19 @@ export function registerSandboxTools(
           },
           "CreateSandboxRequest",
         );
-        const job = sandboxOps.startCreate(user, body);
+        // A same-name create that started since the lookup above: this
+        // call joins it, like a retry the lookup found.
+        const joined = !!name && sandboxOps.hasPendingCreate(user.id, name);
+        const job = await sandboxOps.startCreate(user, body);
         return answer(
           ctx,
           job.id,
           text({
             id: job.metadata?.sandboxId,
-            status: "creating",
+            // A claimed warm sandbox (its job names the pool) already runs.
+            status: job.metadata?.warmPool ? "running" : "creating",
             jobId: job.id,
+            ...(joined ? { existing: true } : {}),
           }),
         );
       },

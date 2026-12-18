@@ -116,7 +116,9 @@ Anyone with access to the sandbox may set it.
 `api/idle-reaper.ts`, run every minute by `Bun.cron` in `api/scheduler.ts`
 (try/catch-guarded like the other crons), in every server mode; the
 `sandbox.idle.mode` key decides what it does. For each running sandbox,
-8 at a time:
+8 at a time (except a prebuild's warm sandboxes, booted ahead and waiting
+for a spawn to claim them: never polled nor paused, see
+[architecture.md](architecture.md#warm-pools)):
 
 1. Polls the agent's `/activity` and folds it into the runtime's activity
    recorder with the configured thresholds.

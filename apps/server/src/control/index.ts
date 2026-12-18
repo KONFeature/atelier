@@ -39,4 +39,8 @@ export {
 } from "./modules/secret/index.ts";
 export { ServerConfigService } from "./modules/server-config/index.ts";
 export { recipeFingerprint } from "./modules/toolbox-version/index.ts";
+export type {
+  WarmPoolSetting,
+  WarmSandbox,
+} from "./modules/warm-pool/index.ts";
 export type * from "./types.ts";

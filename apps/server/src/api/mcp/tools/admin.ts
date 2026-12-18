@@ -92,6 +92,7 @@ function prebuildView(p: PrebuildRecord) {
           })),
         }
       : {}),
+    ...(p.warmPool ? { warmPool: p.warmPool } : {}),
   };
 }
 
@@ -234,7 +235,8 @@ export function registerAdminTools(
   user: AuthUser,
   mcpTasks: McpTasks,
 ): void {
-  const { runtime, control, toolboxOps, sandboxOps, images } = container;
+  const { runtime, control, toolboxOps, sandboxOps, images, warmPools } =
+    container;
   const isRefreshing = (toolboxId: string) =>
     activeRefreshJob(container, toolboxId) !== undefined;
 
@@ -308,14 +310,22 @@ export function registerAdminTools(
         "sandbox's expensive one-time setup (cloned repos, installs), baked " +
         "once and shared server-wide (`ref` goes in `spec.source.snapshot` " +
         "of `create_sandbox`). `list` returns `{prebuilds}` newest first: " +
-        "{ref, createdAt, repos, metadata?, processes?, ports?}. `create` " +
+        "{ref, createdAt, repos, metadata?, processes?, ports?, warmPool?}. " +
+        "`create` " +
         "and `refresh` (rebuild `ref` from its recipe, ignoring the cache) " +
         "bake in the background: they return `{jobId}` at once, then `list` " +
         "shows the new `ref` (with the Tasks extension you get a task to " +
         "follow instead). `delete` refuses a prebuild that a sandbox " +
-        "boots from or another is chained on.",
+        "boots from or another is chained on (a warm one too: set its pool " +
+        "to 0 first). `warm_pool` sets how many sandboxes of `ref`'s recipe " +
+        "stay booted for spawns to claim (`size`, 0 = none) and the org " +
+        "they run in (`orgId`, default: the pool's, else the default org; " +
+        "you must be a member of it); " +
+        "a spawn in another org, or with other resources or toolboxes, " +
+        "boots cold. `warmPool` in `list`: {size, target (0 while unused " +
+        "for prebuild.warmPoolIdleDays), ready, booting, orgId}.",
       inputSchema: z.object({
-        action: z.enum(["list", "create", "refresh", "delete"]),
+        action: z.enum(["list", "create", "refresh", "delete", "warm_pool"]),
         repo: z
           .string()
           .optional()
@@ -336,19 +346,30 @@ export function registerAdminTools(
         ref: z
           .string()
           .optional()
-          .describe("action=refresh|delete: the prebuild ref"),
+          .describe("action=refresh|delete|warm_pool: the prebuild ref"),
         force: z
           .boolean()
           .optional()
           .describe(
             "action=create: rebuild even if an identical one is cached",
           ),
+        size: z
+          .number()
+          .int()
+          .min(0)
+          .optional()
+          .describe("action=warm_pool: warm sandboxes to keep (0 = none)"),
+        orgId: z
+          .string()
+          .optional()
+          .describe("action=warm_pool: the org the warm sandboxes run in"),
       }),
       outputSchema: z.object({
         prebuilds: z.array(z.object({}).passthrough()).optional(),
         jobId: z.string().optional(),
         status: z.string().optional(),
         ref: z.string().optional(),
+        warmPool: z.object({}).passthrough().optional(),
       }),
       annotations: {
         readOnlyHint: false,
@@ -359,12 +380,12 @@ export function registerAdminTools(
     },
     safeTool(
       "manage_prebuilds",
-      async ({ action, repo, spec, ref, force }, ctx) => {
+      async ({ action, repo, spec, ref, force, size, orgId }, ctx) => {
         switch (action) {
           case "list":
             return text({
-              prebuilds: runtime
-                .listPrebuilds()
+              prebuilds: warmPools
+                .decorate(runtime.listPrebuilds(), user.id)
                 .filter(
                   (p) =>
                     !repo || p.spec?.repos?.some((r) => r.url.includes(repo)),
@@ -408,6 +429,19 @@ export function registerAdminTools(
             if (!ref) throw new ValidationError("action=delete requires `ref`");
             await runtime.deletePrebuild(ref);
             return text({ ref, status: "deleted" });
+          case "warm_pool": {
+            refuseServiceAccount(user, "warm pools");
+            if (!ref || size === undefined) {
+              throw new ValidationError(
+                "action=warm_pool requires `ref` and `size`",
+              );
+            }
+            const warmPool = warmPools.setPool(user.id, ref, {
+              size,
+              ...(orgId ? { orgId } : {}),
+            });
+            return text({ ref, status: "set", warmPool });
+          }
         }
       },
     ),

@@ -4,7 +4,8 @@
  * workspace snapshot (docs/archive/design.md §2 "Layered prebuilds").
  *
  * Snapshot key = hash(source ⊕ prebuild files ⊕ build[] ⊕ repos). Runtime
- * content (files/env/processes/ports/postStart) never enters the key.
+ * content (files/env/processes/ports/postStart) and the warm pool size never
+ * enter the key.
  */
 import { type Static, Type } from "@sinclair/typebox";
 import {
@@ -45,6 +46,23 @@ export const PrebuildSpecSchema = Type.Object(
      */
     processes: Type.Optional(SurfaceProcessesSchema),
     ports: Type.Optional(SurfacePortsSchema),
+    /**
+     * How many sandboxes of this recipe the server keeps booted and
+     * unclaimed, so a spawn takes one instead of booting (0: none). A
+     * setting of the recipe, like the runtime surface: never in the
+     * snapshot key, never stored on a snapshot, and saved only when the
+     * call comes from the recipe's creator or a server admin (anyone
+     * else's value is ignored). A creator who is not a server admin gets at
+     * most `prebuild.warmPoolDeclaredMax` warm sandboxes.
+     *
+     * A claimed sandbox's processes and `postCreate`/`postStart` hooks ran
+     * at its warm boot, before anyone owned it: without the owner's git
+     * credentials, and with the org's secret values as they were then;
+     * long-running processes keep that environment. The claim writes the
+     * owner's files (git credentials included) and config, but restarts
+     * nothing. Only for recipes whose hooks and processes need neither.
+     */
+    warmPool: Type.Optional(Type.Integer({ minimum: 0 })),
     /** Opaque pass-through for observability. Never identifies what a
      * prebuild contains: `repos` does (see `prebuildRepos`). */
     metadata: Type.Optional(Type.Record(Type.String(), Type.String())),
@@ -74,6 +92,56 @@ export const SnapshotRefSchema = Type.Object(
 );
 export type SnapshotRef = Static<typeof SnapshotRefSchema>;
 
+/** The warm pool of a prebuild's recipe, as `GET /v1/prebuilds` shows it on
+ * each of the recipe's snapshots. */
+export const PrebuildWarmPoolSchema = Type.Object(
+  {
+    /** The setting: how many warm sandboxes the recipe asks for. */
+    size: Type.Integer({ minimum: 0 }),
+    /** What the pool wants right now: `size` (at most
+     * `prebuild.warmPoolDeclaredMax` unless a server admin set it), or 0
+     * while the recipe has not been spawned for `prebuild.warmPoolIdleDays`.
+     * `prebuild.warmPoolMaxTotal` may keep fewer. */
+    target: Type.Integer({ minimum: 0 }),
+    /** Booted and unclaimed, on the recipe's current snapshot. */
+    ready: Type.Integer({ minimum: 0 }),
+    booting: Type.Integer({ minimum: 0 }),
+    /** The organization the warm sandboxes run in (its secrets and
+     * auto-included toolboxes): a spawn in another org boots cold. */
+    orgId: Type.Optional(Type.String()),
+    lastSpawnedAt: Type.Optional(Type.String()),
+    /** Its warm boots failing in a row: the next one waits until `retryAt`
+     * (5 minutes, doubling each time); without `retryAt` it stopped trying
+     * until what a warm sandbox boots changes (a re-bake, a toolbox
+     * change). */
+    bootFailures: Type.Optional(
+      Type.Object(
+        {
+          count: Type.Integer({ minimum: 1 }),
+          retryAt: Type.Optional(Type.String()),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+  },
+  { additionalProperties: false, $id: "PrebuildWarmPool" },
+);
+export type PrebuildWarmPool = Static<typeof PrebuildWarmPoolSchema>;
+
+/** `PUT /v1/prebuilds/:ref/warm-pool` (server admins): the warm pool of the
+ * prebuild's recipe. `orgId` defaults to the pool's current org, else the
+ * default org. */
+export const SetPrebuildWarmPoolRequestSchema = Type.Object(
+  {
+    size: Type.Integer({ minimum: 0 }),
+    orgId: Type.Optional(Type.String({ minLength: 1 })),
+  },
+  { additionalProperties: false, $id: "SetPrebuildWarmPoolRequest" },
+);
+export type SetPrebuildWarmPoolRequest = Static<
+  typeof SetPrebuildWarmPoolRequestSchema
+>;
+
 /** A stored prebuild snapshot, as returned by `GET /v1/prebuilds`. Carries
  * the base image, the original spec (its `repos` say what it contains),
  * opaque metadata and creation time so clients can list prebuilds and
@@ -92,6 +160,8 @@ export const PrebuildRecordSchema = Type.Object(
     /** True when a sandbox boots from this snapshot or a prebuild is chained
      * on it — such a snapshot cannot be deleted. */
     inUse: Type.Optional(Type.Boolean()),
+    /** The recipe's warm pool, when it has one (added by the API). */
+    warmPool: Type.Optional(PrebuildWarmPoolSchema),
     createdAt: Type.String(),
   },
   { additionalProperties: false, $id: "PrebuildRecord" },

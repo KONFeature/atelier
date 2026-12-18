@@ -13,11 +13,15 @@
  * A service account reaches only the sandboxes it owns (also when auth is
  * bypassed): another member's sandbox holds that person's git token. A
  * sandbox with neither label is reachable by nobody (every create path
- * records the owner).
+ * records the owner), and neither is a warm sandbox (the warm-pool
+ * metadata), whatever its labels: it waits for a spawn to claim it.
  * Callers turn a denial into `NotFoundError` so a sandbox's existence is not
  * revealed.
  */
-import { SANDBOX_ORG_ANNOTATION } from "@atelier/spec";
+import {
+  SANDBOX_ORG_ANNOTATION,
+  SANDBOX_WARM_POOL_METADATA,
+} from "@atelier/spec";
 import { OWNER_ID_METADATA } from "../shared/lib/git-attribution.ts";
 import type { SshKeyService } from "./modules/ssh-key/index.ts";
 
@@ -40,12 +44,18 @@ function sandboxOwnerId(labels: SandboxLabels): string | undefined {
   return labels.metadata?.[OWNER_ID_METADATA];
 }
 
+/** A warm sandbox nobody claimed yet: reachable by nobody. */
+function isWarm(labels: SandboxLabels): boolean {
+  return labels.metadata?.[SANDBOX_WARM_POOL_METADATA] !== undefined;
+}
+
 /** Owner or member of the sandbox's org (the non-trivial half of the rule). */
 function isOwnerOrOrgMember(
   deps: Pick<SandboxAccessDeps, "isOrgMember">,
   userId: string,
   labels: SandboxLabels,
 ): boolean {
+  if (isWarm(labels)) return false;
   const orgId = labels.annotations?.[SANDBOX_ORG_ANNOTATION];
   return (
     sandboxOwnerId(labels) === userId ||
@@ -58,6 +68,7 @@ export function canAccessSandbox(
   userId: string,
   labels: SandboxLabels,
 ): boolean {
+  if (isWarm(labels)) return false;
   const ownerId = sandboxOwnerId(labels);
   // Before the bypass: a service account never reaches a person's sandbox,
   // local mode included.

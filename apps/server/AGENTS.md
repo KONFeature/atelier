@@ -41,6 +41,7 @@ Rules in one place: `scripts/check-boundaries.ts`. Run it with
 |------|----------|
 | Sandbox create, fork, pause, resume, snapshot, destroy flow | `api/app/sandbox-ops.ts` (jobs, validation), `runtime/runtime.service.ts` (mechanism) |
 | Prebuild keys, last-good fallback, retention | `runtime/prebuild.service.ts` |
+| Prebuild warm pools: reconciler, claim, restart adoption | `api/app/warm-pools.ts`, `control/modules/warm-pool/`, `RuntimeService.handOver` |
 | Toolset build and capture | `runtime/toolset.service.ts`, `runtime/build-pod.ts` |
 | Toolbox authoring, pin, publish, transfer | `api/app/toolbox-ops.ts`, `control/modules/toolbox*` |
 | Auto-resume on access | `api/forward-auth.ts`, `api/auth.routes.ts` (`/auth/wake`), `SandboxOps.ensureRunning` |
@@ -107,7 +108,7 @@ address a sandbox id: the owner (`atelier.dev/owner-id`), a person who is a
 member of its org (`atelier.dev/org-id`), or a server admin when the owner is
 a service account. A service account reaches ONLY the sandboxes it owns, in
 local mode too: an org member's sandbox holds that person's git token.
-Auth-bypassed mode is open to people, and a sandbox with neither label is reachable by nobody. SSH keeps the
+Auth-bypassed mode is open to people, and a sandbox with neither label is reachable by nobody, nor is a warm one (`atelier.dev/warm-pool` metadata), whatever its labels. SSH keeps the
 plain owner/org rule (`sandboxSshKeys`). `api/sandbox-guard.ts` binds it: one
 `onBeforeHandle` guard per router whose `:id` is a sandbox, `requireSandboxAccess`
 in WS `open` handlers and in every MCP tool taking a sandbox id, and
@@ -117,7 +118,9 @@ registering it after the guard. A sandbox id arriving in a body or query needs
 an explicit `requireSandboxAccess`. Tool URLs apply the same rule
 (`/auth/forward` answers 403). The jobs feed is scoped in `api/job-access.ts`:
 a caller sees a job they own (`metadata.owner`), one on a sandbox they can
-access, or every job as a server admin; cancel is owner or admin.
+access, or every job as a server admin; cancel is owner or admin. A warm
+pool's own jobs (`metadata.warmPool`, no owner) are admin-only, even once
+their sandbox is claimed.
 
 ## Console sessions
 
@@ -133,9 +136,10 @@ A test that signs a JWT for a person must store a token for them
 
 A server admin is an owner of the org named by `auth.defaultOrg`
 (`control/default-org.ts`). Admin-only: `PUT /api/config`, image build,
-register and delete, toolset publish and remove, prebuild delete, and the
-whole `/mcp/admin` endpoint. A prebuild's dev servers (`surface`) can be
-changed by its creator or an admin, and `GET /v1/prebuilds` masks `env` values
+register and delete, toolset publish and remove, prebuild delete, a
+prebuild's warm pool, and the whole `/mcp/admin` endpoint. A prebuild's dev
+servers (`surface`) and a declared `warmPool` can be changed by its creator
+or an admin, and `GET /v1/prebuilds` masks `env` values
 and file contents for everyone else. The default org's slug is reserved: it
 cannot be renamed, deleted or created through the API (only
 `joinDefaultOrg` creates it on a fresh install). In local mode, or when

@@ -53,6 +53,13 @@ container.images.reconcileOnStartup();
 // AbortController, so any `running` row is a ghost — fail it "rebooted".
 container.jobs.reconcileOnStartup();
 
+// Warm pools: clean up the warm sandboxes a restart interrupted (a boot, a
+// claim), adopt the running ones, then refill; from now on, a finished bake,
+// toolbox refresh or image build re-checks them. Not awaited: a destroy may
+// take a while and the API need not wait for it.
+void container.warmPools.adopt();
+container.warmPools.watchJobs(new AbortController().signal);
+
 // Declared service accounts exist before the first request (the scheduler
 // repeats this; an org that doesn't exist yet is picked up then).
 container.control.reconcileServiceAccounts();

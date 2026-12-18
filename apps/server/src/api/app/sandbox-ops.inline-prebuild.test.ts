@@ -1,5 +1,5 @@
 /**
- * `SandboxOps.create` with an inline `prebuild` recipe that clones no repo
+ * `SandboxOps.startCreate` with an inline `prebuild` recipe that clones no repo
  * (a base image, files and build steps: an agent's scripts environment, as
  * `create_sandbox` passes it), over the real RuntimeService and the runtime
  * test doubles. The first create bakes the recipe and boots from its
@@ -7,15 +7,16 @@
  * without baking again.
  */
 import { beforeAll, describe, expect, test } from "bun:test";
-import type { PrebuildSpec } from "@atelier/spec";
+import type { CreateSandboxRequest, PrebuildSpec } from "@atelier/spec";
 import type { ControlContainer } from "../../control/index.ts";
 import type { ExecResult } from "../../runtime/agent/agent.types.ts";
-import type { RuntimeService } from "../../runtime/index.ts";
+import type { JobService, RuntimeService } from "../../runtime/index.ts";
 import type { SandboxActor, SandboxOps } from "./sandbox-ops.ts";
 
 let control: ControlContainer;
 let runtime: RuntimeService;
 let ops: SandboxOps;
+let jobs: JobService;
 /** Commands the agent ran, across build pods and sandboxes. */
 const commands: string[] = [];
 /** Snapshots taken: one per bake. */
@@ -53,7 +54,7 @@ beforeAll(async () => {
     sandboxToolsetRefs: new stores.DrizzleSandboxToolsetRefStore(),
   });
   control = createControlContainer();
-  const jobs = new JobService();
+  jobs = new JobService();
   const toolboxes = new ToolboxOps({ runtime, control, jobs });
   ops = new SandboxOps({
     runtime,
@@ -79,6 +80,25 @@ function serviceAccount(): SandboxActor {
   };
 }
 
+/** `startCreate`, awaited: the created sandbox's id once its job succeeded. */
+async function create(
+  user: SandboxActor,
+  request: CreateSandboxRequest,
+): Promise<{ id: string }> {
+  const job = await ops.startCreate(user, request);
+  for (let i = 0; i < 400; i++) {
+    const settled = jobs.get(job.id);
+    if (settled.status === "succeeded") {
+      return { id: settled.metadata?.sandboxId as string };
+    }
+    if (settled.status !== "queued" && settled.status !== "running") {
+      throw new Error(`job ${job.id} ${settled.status}: ${settled.error}`);
+    }
+    await Bun.sleep(5);
+  }
+  throw new Error(`job ${job.id} did not settle`);
+}
+
 const BUILD_STEP = "cd /home/dev/scripts && bun install";
 
 const recipe: PrebuildSpec = {
@@ -92,7 +112,7 @@ const recipe: PrebuildSpec = {
   build: [BUILD_STEP],
 };
 
-describe("SandboxOps.create with a repo-less inline prebuild", () => {
+describe("SandboxOps.startCreate with a repo-less inline prebuild", () => {
   test("bakes the recipe once, boots from it, and reuses it on the next create", async () => {
     const user = serviceAccount();
     const request = {
@@ -100,7 +120,7 @@ describe("SandboxOps.create with a repo-less inline prebuild", () => {
       prebuild: recipe,
     };
 
-    const first = await ops.create(user, request);
+    const first = await create(user, request);
     expect(snapshotsTaken).toHaveLength(1);
     expect(commands.filter((c) => c.includes(BUILD_STEP))).toHaveLength(1);
     const baked = runtime.listPrebuilds();
@@ -113,7 +133,7 @@ describe("SandboxOps.create with a repo-less inline prebuild", () => {
       kind: "prebuild",
     });
 
-    const second = await ops.create(user, request);
+    const second = await create(user, request);
     expect(second.id).not.toBe(first.id);
     expect(snapshotsTaken).toHaveLength(1);
     expect(runtime.listPrebuilds()).toHaveLength(1);
