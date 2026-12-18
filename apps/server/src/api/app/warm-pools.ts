@@ -614,7 +614,11 @@ export class WarmPools {
     rows: WarmSandbox[],
     limits: Map<string, number>,
   ): Map<string, number> {
-    const live = rows.filter((s) => !this.destroying.has(s.sandboxId));
+    const live = rows.filter(
+      (s) =>
+        !this.destroying.has(s.sandboxId) &&
+        !this.destroyAfterBoot.has(s.sandboxId),
+    );
     let free =
       this.maxTotal() - live.filter((s) => s.state === "claiming").length;
     const wants = [...settings.values()]
@@ -768,10 +772,15 @@ export class WarmPools {
     }
     this.sweepClaims();
     // Every warm sandbox counts against the cap until it is destroyed or
-    // claimed, a `claiming` one included.
+    // claimed, a `claiming` one included; not one already doomed (being
+    // destroyed, or destroyed once its boot ends).
     const live = this.control.warmPoolService
       .listSandboxes()
-      .filter((s) => !this.destroying.has(s.sandboxId));
+      .filter(
+        (s) =>
+          !this.destroying.has(s.sandboxId) &&
+          !this.destroyAfterBoot.has(s.sandboxId),
+      );
     let total = live.length;
     const max = this.maxTotal();
     // A lowered cap (0: warm pools off): the newest warm sandboxes go, never

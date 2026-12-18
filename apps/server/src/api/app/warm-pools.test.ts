@@ -835,6 +835,55 @@ describe("warm pools", () => {
     expect((kept?.createdAt ?? "") <= (gone?.createdAt ?? "")).toBe(true);
   });
 
+  test("a lowered cap spares a healthy warm sandbox over one destroyed after its boot", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const create = h.runtime.create.bind(h.runtime);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let first = true;
+    h.runtime.create = async (spec, options) => {
+      if (first) {
+        first = false;
+        await gate;
+      }
+      return create(spec, options);
+    };
+    h.warm.setPool(h.admin.id, ref, { size: 1, orgId: h.team });
+    await h.warm.reconcile();
+    const [doomed] = h.warmIds() as [string];
+
+    // A toolbox change moves the warm key mid-boot: the booting one is
+    // destroyed after its boot, a fresh (newer) one boots meanwhile.
+    h.clock.now += 1000;
+    h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "notes",
+      description: "a note",
+      build: [],
+      paths: [],
+      files: [{ path: "/home/dev/.note", content: "hi" }],
+    });
+    await h.warm.reconcile();
+    let healthy: string | undefined;
+    for (let i = 0; i < 400 && !healthy; i++) {
+      healthy = h
+        .warmIds()
+        .find((id) => id !== doomed && h.runtime.getStatus(id) === "running");
+      if (!healthy) await Bun.sleep(5);
+    }
+    if (!healthy) throw new Error("no fresh warm sandbox");
+
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 1);
+    await h.warm.reconcile();
+    release();
+    await h.warm.settled();
+    expect(h.runtime.getStatus(doomed)).toBeUndefined();
+    expect(h.runtime.getStatus(healthy)).toBe("running");
+    expect(h.warmIds()).toEqual([healthy]);
+  });
+
   test("prebuild.warmPoolMaxTotal 0 empties every pool and spawns boot cold", async () => {
     const h = setup();
     const agent = h.bot("agent");
