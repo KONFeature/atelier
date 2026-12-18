@@ -504,6 +504,37 @@ describe("warm pools", () => {
     expect(h.rows()).toHaveLength(3);
   });
 
+  test("a restart destroys a stray warm sandbox, never an owned one", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const spec = {
+      source: { image: IMAGE },
+      resources: { vcpus: 1, memoryMb: 512 },
+    };
+    const stray = await h.runtime.create({
+      ...spec,
+      metadata: { "atelier.dev/warm-pool": "p1" },
+    });
+    const owned = await h.runtime.create({
+      ...spec,
+      metadata: {
+        "atelier.dev/warm-pool": "p1",
+        "atelier.dev/owner-id": agent.id,
+      },
+    });
+
+    const restarted = new WarmPools({
+      runtime: h.runtime,
+      control: h.control,
+      jobs: h.jobs,
+      toolboxes: h.toolboxes,
+    });
+    await restarted.adopt();
+    await restarted.settled();
+    expect(h.runtime.getStatus(stray.id)).toBeUndefined();
+    expect(h.runtime.getStatus(owned.id)).toBe("running");
+  });
+
   test("a claim that finished before the restart stays its owner's", async () => {
     const h = setup();
     const agent = h.bot("agent");

@@ -55,6 +55,7 @@ import {
   NotFoundError,
   ValidationError,
 } from "../../shared/errors.ts";
+import { OWNER_ID_METADATA } from "../../shared/lib/git-attribution.ts";
 import { safeNanoid } from "../../shared/lib/id.ts";
 import { createChildLogger } from "../../shared/lib/logger.ts";
 import {
@@ -474,7 +475,8 @@ export class WarmPools {
    * died with the server, or its pod did) is destroyed, and so is one left
    * `claiming` unless its hand-over finished (it may hold some of a
    * requester's credentials). A sandbox carrying the warm metadata with no
-   * row is destroyed too. The rest are adopted as they are.
+   * row is destroyed too, unless it has an owner. The rest are adopted as
+   * they are.
    */
   async adopt(): Promise<void> {
     const rows = this.control.warmPoolService.listSandboxes();
@@ -496,9 +498,17 @@ export class WarmPools {
       }
     }
     for (const s of this.runtime.list()) {
-      if (s.metadata[SANDBOX_WARM_POOL_METADATA] && !known.has(s.id)) {
-        this.destroy(s.id, "warm sandbox without a pool row");
+      if (!s.metadata[SANDBOX_WARM_POOL_METADATA] || known.has(s.id)) continue;
+      // Someone's sandbox carrying the key (a warm boot never has an owner):
+      // not ours to destroy.
+      if (s.metadata[OWNER_ID_METADATA]) {
+        log.warn(
+          { id: s.id, owner: s.metadata[OWNER_ID_METADATA] },
+          "an owned sandbox carries the warm pool metadata; left alone",
+        );
+        continue;
       }
+      this.destroy(s.id, "warm sandbox without a pool row");
     }
     await Promise.allSettled([...this.work]);
     await this.reconcile();

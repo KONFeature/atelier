@@ -319,7 +319,7 @@ snapshot, so that prebuild cannot be deleted until its pool is set to 0.
 One that is not running any more (its boot died with the server) is
 destroyed, and so is one left `claiming`, unless the hand-over had stored
 its claimer's spec (it is theirs then). A sandbox with the warm metadata and
-no row is destroyed too. Then the pools refill.
+no row is destroyed too, unless it has an owner (logged and left alone). Then the pools refill.
 
 ### Toolsets (content-addressed tool delivery)
 
