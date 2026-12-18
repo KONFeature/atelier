@@ -81,8 +81,10 @@ export function registerSandboxIoTools(
         "normal result. Runs as the `dev` user in its home by default. " +
         "Each stream keeps its beginning and end when over " +
         "`maxOutputChars` (`truncated: true`): write big output to a file " +
-        "and fetch it with `read_files`. For anything long-running use " +
-        "`manage_process` or `send_prompt`, not a long `timeoutMs`.",
+        "and fetch it with `read_files`. A command that finishes (a build, " +
+        "a script) may take up to `timeoutMs`; a server or watcher that " +
+        "never exits belongs in `manage_process`, an agent's work in " +
+        "`send_prompt`.",
       inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         command: z.string().describe("Shell command line"),
