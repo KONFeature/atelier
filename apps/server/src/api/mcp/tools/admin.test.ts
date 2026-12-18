@@ -30,6 +30,7 @@ let registerAdminTools: typeof import("./admin.ts").registerAdminTools;
 let SandboxOps: typeof import("../../app/sandbox-ops.ts").SandboxOps;
 let JobService: typeof import("../../../runtime/jobs.service.ts").JobService;
 let ToolboxOps: typeof import("../../app/toolbox-ops.ts").ToolboxOps;
+let WarmPools: typeof import("../../app/warm-pools.ts").WarmPools;
 
 beforeAll(async () => {
   dataDir = await mkdtemp(join(tmpdir(), "atelier-mcp-config-"));
@@ -43,6 +44,7 @@ beforeAll(async () => {
   ({ SandboxOps } = await import("../../app/sandbox-ops.ts"));
   ({ JobService } = await import("../../../runtime/jobs.service.ts"));
   ({ ToolboxOps } = await import("../../app/toolbox-ops.ts"));
+  ({ WarmPools } = await import("../../app/warm-pools.ts"));
 });
 
 afterAll(async () => {
@@ -227,6 +229,12 @@ async function connectAs(user: AuthUser) {
       jobs,
       toolboxes: toolboxOps,
       idle: { setKeepAwake: () => undefined },
+    } as never),
+    warmPools: new WarmPools({
+      runtime: fake.runtime,
+      control,
+      jobs,
+      toolboxes: toolboxOps,
     } as never),
     images: fake.images,
   } as unknown as ServerContainer;
