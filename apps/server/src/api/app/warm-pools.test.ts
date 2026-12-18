@@ -539,6 +539,17 @@ describe("warm pools", () => {
     ).toBe(false);
   });
 
+  test("a deleted recipe takes its pool setting along", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    // A warm sandbox boots from it: the pool goes to 0 before the delete.
+    await h.setPool(ref, 0);
+    await h.runtime.deletePrebuild(ref);
+    await h.warm.reconcile();
+    expect(h.control.warmPoolService.listSettings()).toEqual([]);
+  });
+
   test("a restart adopts the running ones and cleans up the rest", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

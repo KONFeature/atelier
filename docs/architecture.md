@@ -236,7 +236,8 @@ takes one in a second or two instead of booting (`api/app/warm-pools.ts`).
 (`prebuildRecipeKey`, hashed into a pool id), like its dev servers, so every
 re-bake of the recipe shares it: a size (default 0, no pool) and the org its
 sandboxes run in (its secrets and auto-included toolboxes). It lives in the
-`prebuild_warm_pools` table. A server admin sets it (`PUT
+`prebuild_warm_pools` table, until the recipe's last snapshot is deleted. A
+server admin sets it (`PUT
 /v1/prebuilds/:ref/warm-pool`, `/mcp/admin` `manage_prebuilds`
 `action: "warm_pool"`, the console's prebuild list; never a service
 account), the org defaulting to the pool's, else the default org. The setter

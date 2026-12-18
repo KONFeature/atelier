@@ -40,6 +40,11 @@ export class WarmPoolService {
     return this.repository.getSetting(poolId) as WarmPoolSetting;
   }
 
+  /** Forget a pool's setting (its recipe has no snapshot left). */
+  deleteSetting(poolId: string): void {
+    this.repository.deleteSetting(poolId);
+  }
+
   /** Record a spawn of the pool's recipe (a claim or a cold boot). No-op
    * for a recipe without a pool. */
   noteSpawn(poolId: string, at: Date = new Date()): void {

@@ -73,6 +73,13 @@ export class WarmPoolRepository {
       .run();
   }
 
+  deleteSetting(poolId: string): void {
+    getDatabase()
+      .delete(prebuildWarmPools)
+      .where(eq(prebuildWarmPools.poolId, poolId))
+      .run();
+  }
+
   setLastSpawnedAt(poolId: string, at: string): void {
     getDatabase()
       .update(prebuildWarmPools)

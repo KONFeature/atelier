@@ -539,8 +539,18 @@ export class WarmPools {
     const rows = this.control.warmPoolService.listSandboxes();
     // The common case: no pool anywhere, nothing to list.
     if (listed.length === 0 && rows.length === 0) return;
-    const settings = new Map(listed.map((s) => [s.poolId, s]));
     const recipes = this.currentRecipes();
+    // A recipe whose every snapshot was deleted takes its setting along
+    // (its warm sandboxes, if any, go below: no recipe, no target).
+    const settings = new Map<string, WarmPoolSetting>();
+    for (const setting of listed) {
+      if (recipes.has(setting.poolId)) {
+        settings.set(setting.poolId, setting);
+      } else {
+        this.control.warmPoolService.deleteSetting(setting.poolId);
+        log.info({ poolId: setting.poolId }, "warm pool of a deleted recipe");
+      }
+    }
     const targets = this.allocate(settings, recipes, rows);
     // Admin-set pools first (`allocate`'s order), then the rest.
     const poolIds = new Set([
