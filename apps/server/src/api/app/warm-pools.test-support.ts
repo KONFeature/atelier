@@ -114,9 +114,13 @@ export function warmPoolHarness() {
   };
   const admin = person("root", adminsOrg.id, "owner");
   control.orgMemberService.addMember(team, admin.id, "member");
-  /** A service account, a member of `orgId` (default: the team org). */
-  const bot = (name: string, orgId: string = team) =>
-    actor(control.serviceAccountService.create({ name, orgId }).id);
+  /** A service account with `role` (default: member) in `orgId` (default:
+   * the team org); an owner of the default org is a server admin. */
+  const bot = (
+    name: string,
+    orgId: string = team,
+    role: "owner" | "member" = "member",
+  ) => actor(control.serviceAccountService.create({ name, orgId, role }).id);
 
   /** The warm sandboxes, booting or ready. */
   const rows = () =>
@@ -160,6 +164,7 @@ export function warmPoolHarness() {
     ops,
     toolboxes,
     team,
+    adminsOrg: adminsOrg.id,
     admin,
     bot,
     person,

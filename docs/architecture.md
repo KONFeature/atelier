@@ -249,7 +249,9 @@ a spawn or `POST /v1/prebuilds` saves it when the caller is the recipe's
 creator or a server admin, in the pool's org while the caller is a member
 of it (a creator spawning from two orgs does not flip it), else the org that
 call resolved. Anyone else's value is ignored, and so is a creator's over a
-pool a server admin set. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
+pool a server admin set. A service account is never an admin here, even one
+owning the default org: it declares like a creator, on its own recipes
+only, and its pool is capped and ranked as a declared one. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
 `warmPool`: `size`, `target`, `ready`, `booting`, and `orgId` and
 `lastSpawnedAt` for a server admin or a member of that org only.
 

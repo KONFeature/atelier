@@ -944,6 +944,61 @@ describe("warm pools", () => {
     await h.warm.settled();
   });
 
+  /** A service account owning the default org: a server admin. */
+  const adminBot = (h: ReturnType<typeof setup>, name: string) => {
+    const bot = h.bot(name, h.adminsOrg, "owner");
+    expect(h.control.defaultOrg.isServerAdmin(bot.id)).toBe(true);
+    return bot;
+  };
+
+  test("an admin service account's declaration never overrides a human admin's pool", async () => {
+    const h = setup();
+    const bot = adminBot(h, "ops");
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const poolId = warmPoolId(RECIPE);
+
+    const job = await h.ops.startCreate(
+      bot,
+      h.request({ prebuild: { ...RECIPE, warmPool: 3 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    expect(h.control.warmPoolService.getSetting(poolId)).toMatchObject({
+      size: 1,
+      orgId: h.team,
+      updatedBy: h.admin.id,
+    });
+    await h.warm.settled();
+  });
+
+  test("an admin service account's own declared pool is capped and comes after admin pools", async () => {
+    const h = setup();
+    const bot = adminBot(h, "ops");
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 2);
+    const job = await h.ops.startCreate(
+      bot,
+      h.request({ prebuild: { ...RECIPE, warmPool: 3 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.settled();
+    const declared = warmPoolId(RECIPE);
+    expect(h.control.warmPoolService.getSetting(declared)).toMatchObject({
+      size: 3,
+      updatedBy: bot.id,
+    });
+    expect(h.warm.status(declared)).toMatchObject({ size: 3, target: 1 });
+    expect(h.rows().map((s) => s.poolId)).toEqual([declared]);
+
+    // A human admin's pool takes the cap first.
+    const recipeB = { ...RECIPE, build: ["make"] };
+    const b = await h.bake(h.admin, recipeB);
+    await h.setPool(b.ref, 2);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    const poolB = warmPoolId(recipeB);
+    expect(h.rows().map((s) => s.poolId)).toEqual([poolB, poolB]);
+  });
+
   test("concurrent spawns never claim the same warm sandbox", async () => {
     const h = setup();
     const agent = h.bot("agent");

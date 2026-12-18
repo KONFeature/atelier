@@ -238,9 +238,11 @@ export class WarmPools {
 
   /**
    * Save the `warmPool` a recipe declares: only for the recipe's creator
-   * (the `createdBy` of its oldest snapshot) or a server admin, like its dev
-   * servers, and never over a pool a server admin set (unless by an admin).
-   * Anyone else's value is ignored. The org stays the pool's while the
+   * (the `createdBy` of its oldest snapshot) or a human server admin, like
+   * its dev servers, and never over a pool a human server admin set (unless
+   * by one). Anyone else's value is ignored. A service account is never an
+   * admin here, even one owning the default org: its declaration is a
+   * creator's (`isPoolAdmin`). The org stays the pool's while the
    * caller is a member of it (a creator spawning from two orgs does not
    * flip it), else it is the org the call resolved. A no-op without a
    * declared value or when nothing changes.
@@ -253,7 +255,7 @@ export class WarmPools {
     const size = recipe?.warmPool;
     if (!recipe || size === undefined) return;
     const poolId = warmPoolId(recipe);
-    const admin = this.isAdmin(userId);
+    const admin = this.isPoolAdmin(userId);
     if (!admin && this.runtime.prebuildCreator(recipe) !== userId) {
       log.info(
         { poolId, userId },
@@ -262,7 +264,7 @@ export class WarmPools {
       return;
     }
     const current = this.control.warmPoolService.getSetting(poolId);
-    if (current && !admin && this.isAdmin(current.updatedBy)) {
+    if (current && !admin && this.isPoolAdmin(current.updatedBy)) {
       if (current.size !== size) {
         log.info(
           { poolId, userId },
@@ -598,7 +600,7 @@ export class WarmPools {
       .map((setting) => ({
         poolId: setting.poolId,
         want: this.targetOf(setting),
-        admin: this.isAdmin(setting.updatedBy),
+        admin: this.isPoolAdmin(setting.updatedBy),
         have: live.filter(
           (s) => s.poolId === setting.poolId && s.state === "warm",
         ).length,
@@ -1059,8 +1061,23 @@ export class WarmPools {
     );
   }
 
+  /** Whether a pool set or declared by `userId` (absent: nobody) is an
+   * admin's pool (uncapped, first in the cap, never overridden by a
+   * creator): a server admin who is not a service account. A service
+   * account owning the default org is a server admin, yet it declares a
+   * pool through any spawn (`saveDeclared`), so it gets a creator's rights
+   * only. */
+  private isPoolAdmin(userId: string | undefined): boolean {
+    return (
+      userId !== undefined &&
+      this.control.userService.getById(userId)?.kind !== "service" &&
+      this.isAdmin(userId)
+    );
+  }
+
   /** How many warm sandboxes the pool wants now: its size (at most
-   * `prebuild.warmPoolDeclaredMax` unless a server admin set it) while the
+   * `prebuild.warmPoolDeclaredMax` unless a human server admin set it,
+   * `isPoolAdmin`) while the
    * recipe was spawned (or the pool set) within `prebuild.warmPoolIdleDays`,
    * else 0. A pool in an org that no longer exists, or whose setter is no
    * longer a member of it (they no longer get its secrets), wants none.
@@ -1082,7 +1099,7 @@ export class WarmPools {
       setting.lastSpawnedAt ? Date.parse(setting.lastSpawnedAt) : 0,
     );
     if (this.now() - used > days * DAY_MS) return 0;
-    return this.isAdmin(setting.updatedBy)
+    return this.isPoolAdmin(setting.updatedBy)
       ? setting.size
       : Math.min(
           setting.size,
