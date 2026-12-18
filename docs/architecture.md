@@ -247,7 +247,8 @@ content: never in the snapshot or recipe key, never stored on a snapshot):
 a spawn or `POST /v1/prebuilds` saves it, in the org that call resolved, when
 the caller is the recipe's creator or a server admin. Anyone else's value is
 ignored. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
-`warmPool`: `size`, `target`, `ready`, `booting`, `orgId`.
+`warmPool`: `size`, `target`, `ready`, `booting`, and `orgId` and
+`lastSpawnedAt` for a server admin or a member of that org only.
 
 **Warm sandboxes.** The reconciler keeps `target` of them per pool: the
 spec a spawn of the recipe in the pool's org would boot (`composeSpawnSpec`,

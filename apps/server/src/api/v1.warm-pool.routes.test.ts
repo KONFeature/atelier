@@ -122,3 +122,39 @@ describe("PUT /v1/prebuilds/:ref/warm-pool", () => {
     await h.warm.settled();
   });
 });
+
+describe("GET /v1/prebuilds", () => {
+  test("shows the pool to a viewer of the masked recipe, its org to its members only", async () => {
+    const h = warmPoolHarness();
+    const call = routes(h);
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const pool = async (user: SandboxActor) => {
+      const res = await call(user, "GET", "/v1/prebuilds");
+      expect(res.status).toBe(200);
+      const records = (await res.json()) as {
+        ref: string;
+        spec?: { files?: { content: string }[] };
+        warmPool?: Record<string, unknown>;
+      }[];
+      return records.find((r) => r.ref === ref);
+    };
+
+    const outsider = h.person(
+      "outsider",
+      h.control.organizationService.create("Own", "wp-own").id,
+      "owner",
+    );
+    const seen = await pool(outsider);
+    // Its file content is masked for them, the pool is still found.
+    expect(seen?.spec?.files?.[0]?.content).not.toBe("print('hi')");
+    expect(seen?.warmPool).toMatchObject({ size: 1, target: 1, ready: 1 });
+    expect(seen?.warmPool?.orgId).toBeUndefined();
+    expect(seen?.warmPool?.lastSpawnedAt).toBeUndefined();
+
+    const member = h.person("member", h.team, "member");
+    expect((await pool(member))?.warmPool?.orgId).toBe(h.team);
+    expect((await pool(h.admin))?.warmPool?.orgId).toBe(h.team);
+    await h.warm.settled();
+  });
+});

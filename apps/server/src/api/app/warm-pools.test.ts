@@ -50,9 +50,9 @@ describe("warm pools", () => {
     await h.warm.reconcile();
     await h.warm.settled();
     expect(h.rows()).toEqual([]);
-    expect(h.warm.decorate(h.runtime.listPrebuilds())[0]?.warmPool).toBe(
-      undefined,
-    );
+    expect(
+      h.warm.decorate(h.runtime.listPrebuilds(), h.admin.id)[0]?.warmPool,
+    ).toBe(undefined);
   });
 
   test("size 2 boots two warm sandboxes: unowned, unreachable, hidden", async () => {
@@ -78,7 +78,9 @@ describe("warm pools", () => {
       expect(await h.ops.findNamed(agent.id, id)).toBeUndefined();
       expect(h.control.warmPoolService.isWarm(id)).toBe(true);
     }
-    expect(h.warm.decorate(h.runtime.listPrebuilds())[0]?.warmPool).toEqual({
+    expect(
+      h.warm.decorate(h.runtime.listPrebuilds(), h.admin.id)[0]?.warmPool,
+    ).toEqual({
       size: 2,
       target: 2,
       ready: 2,

@@ -262,6 +262,7 @@ export function createV1Routes(container: ServerContainer) {
             userId: user.id,
             admin: control.defaultOrg.isServerAdmin(user.id),
           }),
+          user.id,
         ),
       )
       .post(

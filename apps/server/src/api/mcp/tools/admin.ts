@@ -385,7 +385,7 @@ export function registerAdminTools(
           case "list":
             return text({
               prebuilds: warmPools
-                .decorate(runtime.listPrebuilds())
+                .decorate(runtime.listPrebuilds(), user.id)
                 .filter(
                   (p) =>
                     !repo || p.spec?.repos?.some((r) => r.url.includes(repo)),

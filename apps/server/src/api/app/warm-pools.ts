@@ -320,21 +320,34 @@ export class WarmPools {
     };
   }
 
-  /** `records` with their recipe's pool, on those that have one. */
-  decorate(records: PrebuildRecord[]): PrebuildRecord[] {
+  /**
+   * `records` with their recipe's pool, on those that have one, as `viewer`
+   * sees it: the pool is found from the stored recipe (a list masks env
+   * values and file contents for most viewers, which would hash to another
+   * pool), and its org and last spawn show only to a server admin or a
+   * member of that org.
+   */
+  decorate(records: PrebuildRecord[], viewer: string): PrebuildRecord[] {
     const pools = new Set([
       ...this.control.warmPoolService.listSettings().map((s) => s.poolId),
       ...this.control.warmPoolService.listSandboxes().map((s) => s.poolId),
     ]);
     if (pools.size === 0) return records;
+    const admin = this.isAdmin(viewer);
     const statuses = new Map<string, PrebuildWarmPool>();
     return records.map((record) => {
-      if (!record.spec) return record;
-      const poolId = warmPoolId(record.spec);
+      const recipe = this.runtime.prebuildSpec(record.ref) ?? record.spec;
+      if (!recipe) return record;
+      const poolId = warmPoolId(recipe);
       if (!pools.has(poolId)) return record;
       let status = statuses.get(poolId);
       if (!status) {
-        status = this.status(poolId);
+        const full = this.status(poolId);
+        const { orgId, lastSpawnedAt: _lastSpawnedAt, ...rest } = full;
+        status =
+          admin || (orgId !== undefined && this.isMember(orgId, viewer))
+            ? full
+            : rest;
         statuses.set(poolId, status);
       }
       return { ...record, warmPool: status };
