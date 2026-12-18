@@ -237,10 +237,13 @@ export class WarmPools {
   }
 
   /**
-   * Save the `warmPool` a recipe declares, in the org the call resolved:
-   * only for the recipe's creator (the `createdBy` of its oldest snapshot)
-   * or a server admin, like its dev servers. Anyone else's value is
-   * ignored. A no-op without a declared value or when nothing changes.
+   * Save the `warmPool` a recipe declares: only for the recipe's creator
+   * (the `createdBy` of its oldest snapshot) or a server admin, like its dev
+   * servers, and never over a pool a server admin set (unless by an admin).
+   * Anyone else's value is ignored. The org stays the pool's while the
+   * caller is a member of it (a creator spawning from two orgs does not
+   * flip it), else it is the org the call resolved. A no-op without a
+   * declared value or when nothing changes.
    */
   saveDeclared(
     userId: string,
@@ -250,10 +253,8 @@ export class WarmPools {
     const size = recipe?.warmPool;
     if (!recipe || size === undefined) return;
     const poolId = warmPoolId(recipe);
-    if (
-      !this.control.defaultOrg.isServerAdmin(userId) &&
-      this.runtime.prebuildCreator(recipe) !== userId
-    ) {
+    const admin = this.isAdmin(userId);
+    if (!admin && this.runtime.prebuildCreator(recipe) !== userId) {
       log.info(
         { poolId, userId },
         "declared warm pool ignored: not the recipe's creator nor an admin",
@@ -261,13 +262,26 @@ export class WarmPools {
       return;
     }
     const current = this.control.warmPoolService.getSetting(poolId);
-    if (current?.size === size && current.orgId === orgId) return;
+    if (current && !admin && this.isAdmin(current.updatedBy)) {
+      if (current.size !== size) {
+        log.info(
+          { poolId, userId },
+          "declared warm pool ignored: a server admin set this pool",
+        );
+      }
+      return;
+    }
+    const org =
+      current?.orgId !== undefined && this.isMember(current.orgId, userId)
+        ? current.orgId
+        : orgId;
+    if (current?.size === size && current.orgId === org) return;
     this.control.warmPoolService.setSetting(poolId, {
       size,
-      orgId,
+      orgId: org,
       updatedBy: userId,
     });
-    log.info({ poolId, size, orgId }, "declared warm pool saved");
+    log.info({ poolId, size, orgId: org }, "declared warm pool saved");
     this.lookups.delete(poolId);
     void this.reconcile();
   }

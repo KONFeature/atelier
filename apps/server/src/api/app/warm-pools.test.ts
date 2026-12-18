@@ -871,6 +871,39 @@ describe("warm pools", () => {
     });
   }
 
+  test("a declared warmPool never overrides an admin's pool, nor flips its org", async () => {
+    const h = setup();
+    const creator = h.bot("creator");
+    const poolId = warmPoolId(RECIPE);
+    const other = h.control.organizationService.create("Other", "wp-other");
+    h.control.orgMemberService.addMember(other.id, creator.id, "member");
+
+    // Declared from the team org first, then spawned from the other one.
+    for (const orgId of [h.team, other.id]) {
+      const job = await h.ops.startCreate(
+        creator,
+        h.request({ orgId, prebuild: { ...RECIPE, warmPool: 1 } }),
+      );
+      expect((await h.settledJob(job.id)).status).toBe("succeeded");
+      expect(h.control.warmPoolService.getSetting(poolId)?.orgId).toBe(h.team);
+    }
+
+    // An admin sets it: the creator's declared value no longer applies.
+    const ref = h.runtime.listPrebuilds()[0]?.ref as string;
+    await h.setPool(ref, 2);
+    const job = await h.ops.startCreate(
+      creator,
+      h.request({ orgId: other.id, prebuild: { ...RECIPE, warmPool: 1 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    expect(h.control.warmPoolService.getSetting(poolId)).toMatchObject({
+      size: 2,
+      orgId: h.team,
+      updatedBy: h.admin.id,
+    });
+    await h.warm.settled();
+  });
+
   test("concurrent spawns never claim the same warm sandbox", async () => {
     const h = setup();
     const agent = h.bot("agent");

@@ -244,9 +244,11 @@ must be a member of that org, since its warm sandboxes boot with the org's
 secrets and toolboxes, and a pool whose last setter has left the org keeps
 no warm sandbox. A recipe can also declare `warmPool` (runtime
 content: never in the snapshot or recipe key, never stored on a snapshot):
-a spawn or `POST /v1/prebuilds` saves it, in the org that call resolved, when
-the caller is the recipe's creator or a server admin. Anyone else's value is
-ignored. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
+a spawn or `POST /v1/prebuilds` saves it when the caller is the recipe's
+creator or a server admin, in the pool's org while the caller is a member
+of it (a creator spawning from two orgs does not flip it), else the org that
+call resolved. Anyone else's value is ignored, and so is a creator's over a
+pool a server admin set. `GET /v1/prebuilds` and `manage_prebuilds` `list` show each recipe's
 `warmPool`: `size`, `target`, `ready`, `booting`, and `orgId` and
 `lastSpawnedAt` for a server admin or a member of that org only.
 
