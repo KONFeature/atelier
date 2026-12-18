@@ -6,17 +6,13 @@
  * snapshot; the next one with the same recipe boots from that snapshot
  * without baking again.
  */
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { beforeAll, describe, expect, test } from "bun:test";
 import type { PrebuildSpec } from "@atelier/spec";
 import type { ControlContainer } from "../../control/index.ts";
 import type { ExecResult } from "../../runtime/agent/agent.types.ts";
 import type { RuntimeService } from "../../runtime/index.ts";
 import type { SandboxActor, SandboxOps } from "./sandbox-ops.ts";
 
-let dataDir: string;
 let control: ControlContainer;
 let runtime: RuntimeService;
 let ops: SandboxOps;
@@ -26,11 +22,8 @@ const commands: string[] = [];
 const snapshotsTaken: string[] = [];
 
 beforeAll(async () => {
-  dataDir = await mkdtemp(join(tmpdir(), "atelier-inline-prebuild-"));
-  process.env.DATA_DIR = dataDir;
-  process.env.MIGRATIONS_DIR ??= join(import.meta.dir, "../../../drizzle");
-  const { initDatabase } = await import("../../control/db/client.ts");
-  await initDatabase();
+  const { useTestDatabase } = await import("../../runtime/test-database.ts");
+  useTestDatabase();
   const { createControlContainer } = await import("../../control/index.ts");
   const { RuntimeService, JobService } = await import("../../runtime/index.ts");
   const stores = await import("../../runtime/store.ts");
@@ -69,10 +62,6 @@ beforeAll(async () => {
     toolboxes,
     idle: { setKeepAwake: () => undefined },
   });
-});
-
-afterAll(async () => {
-  await rm(dataDir, { recursive: true, force: true });
 });
 
 /** A service account in its own org, as `/mcp` resolves one. */
