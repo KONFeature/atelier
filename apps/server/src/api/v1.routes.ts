@@ -346,9 +346,9 @@ export function createV1Routes(container: ServerContainer) {
           control.defaultOrg.requireServerAdmin(user.id);
           // Throws ConflictError when a live/paused sandbox still has this
           // ref mounted (docs/archive/proposals/toolset-overlay-squashfs.md §7) — the shared
-          // onError handler (api/index.ts) maps SandboxError subclasses to
-          // their `statusCode`, so this surfaces as a 409 with no extra
-          // handling needed here.
+          // onError handler (api/error-handler.ts) maps SandboxError
+          // subclasses to their `statusCode`, so this surfaces as a 409 with
+          // no extra handling needed here.
           runtime.deleteToolset((query as ToolsetRef).ref);
           set.status = 204;
         },
