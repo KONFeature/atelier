@@ -39,6 +39,8 @@ afterAll(async () => {
 beforeEach(() => useTestDatabase());
 
 const DAY = 24 * 60 * 60_000;
+/** Past the reuse of a pool's recipe lookup (`LOOKUP_TTL_MS`). */
+const LOOKUP_TTL = 3 * 60_000;
 const setup = warmPoolHarness;
 
 describe("warm pools", () => {
@@ -177,6 +179,7 @@ describe("warm pools", () => {
 
     // A push: the recipe's snapshot is stale, the reconciler bakes it.
     h.head.value = "2".repeat(40);
+    h.clock.now += LOOKUP_TTL;
     await h.warm.reconcile();
     const bake = h.jobs
       .list()
@@ -212,6 +215,7 @@ describe("warm pools", () => {
     const kept = h.warmIds();
 
     h.head.value = "";
+    h.clock.now += LOOKUP_TTL;
     await h.warm.reconcile();
     await h.warm.settled();
     expect(rebakes(h)).toEqual([]);
@@ -229,6 +233,7 @@ describe("warm pools", () => {
     };
 
     h.head.value = "2".repeat(40);
+    h.clock.now += LOOKUP_TTL;
     await h.warm.reconcile();
     const [first] = rebakes(h);
     expect((await h.settledJob(first?.id as string)).status).toBe("failed");
@@ -259,11 +264,39 @@ describe("warm pools", () => {
     h.control.serverConfigService.set("prebuild.gitTracking", false);
 
     h.head.value = "2".repeat(40);
+    h.clock.now += LOOKUP_TTL;
     await h.warm.reconcile();
     await h.warm.settled();
     expect(rebakes(h)).toEqual([]);
     expect(h.rows()).toEqual([]);
     expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+  });
+
+  test("the per-minute pass reuses a pool's recipe lookup for a few minutes", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin, REPO_RECIPE);
+    await h.setPool(ref, 1);
+    const asked = h.head.calls;
+    for (let i = 0; i < 3; i++) await h.warm.reconcile();
+    expect(h.head.calls).toBe(asked);
+
+    h.clock.now += LOOKUP_TTL;
+    await h.warm.reconcile();
+    expect(h.head.calls).toBe(asked + 1);
+    await h.warm.settled();
+  });
+
+  test("a pass with no pool and no warm sandbox lists nothing", async () => {
+    const h = setup();
+    await h.bake(h.admin);
+    let listed = 0;
+    const list = h.runtime.listPrebuilds.bind(h.runtime);
+    h.runtime.listPrebuilds = (viewer) => {
+      listed++;
+      return list(viewer);
+    };
+    await h.warm.reconcile();
+    expect(listed).toBe(0);
   });
 
   test("a toolbox change replaces the stale warm sandboxes", async () => {

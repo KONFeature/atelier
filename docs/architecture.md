@@ -291,7 +291,10 @@ before. Hits and misses are logged with the reason.
 
 **Triggers.** A pass runs after a setting change, a claim (the refill), a
 toolbox change, a successful `prebuild`, `toolbox-refresh` or `image-build`
-job, and every minute from the scheduler.
+job, and every minute from the scheduler. A pass with no pool and no warm
+sandbox returns at once, and a pool's recipe lookup (its repos'
+`ls-remote`) is reused for 3 minutes: one of those jobs or a setting change
+drops it sooner.
 
 **Leak control.** A pool is only filled while its recipe was spawned
 (claimed or cold) or its pool set within `prebuild.warmPoolIdleDays` (7

@@ -14,6 +14,7 @@ export {
   ensureSharedSshPipeKey,
   getSharedSshPipeKeyOpenSSH,
 } from "./kube/index.ts";
+export type { PrebuildLookup } from "./prebuild.service.ts";
 export { createImageBuilder, ImageBuilderService } from "./registry/index.ts";
 export { resourceName } from "./resource-name.ts";
 export { RuntimeService } from "./runtime.service.ts";

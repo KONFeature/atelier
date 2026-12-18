@@ -49,11 +49,16 @@ export function warmPoolHarness() {
     written.push({ id, files });
     return { results: files.map((f) => ({ path: f.path, success: true })) };
   };
-  const head = { value: "1".repeat(40) };
+  /** The remote HEAD every repo resolves to (`""`: none), and how many
+   * times one was asked for. */
+  const head = { value: "1".repeat(40), calls: 0 };
   const runtime = new RuntimeService({
     ...fakeRuntimeDeps(),
     agent,
-    remoteHead: async () => head.value,
+    remoteHead: async () => {
+      head.calls++;
+      return head.value;
+    },
     sandboxes: new stores.DrizzleSandboxStore(),
     snapshots: new stores.DrizzleSnapshotStore(),
     toolsets: new stores.DrizzleToolsetStore(),

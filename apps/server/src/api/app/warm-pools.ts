@@ -45,7 +45,11 @@ import type {
   WarmPoolSetting,
   WarmSandbox,
 } from "../../control/index.ts";
-import type { JobService, RuntimeService } from "../../runtime/index.ts";
+import type {
+  JobService,
+  PrebuildLookup,
+  RuntimeService,
+} from "../../runtime/index.ts";
 import {
   ForbiddenError,
   NotFoundError,
@@ -70,6 +74,10 @@ const BOOT_RETRY_MS = 5 * 60_000;
  * failed one, twice as long, up to `REBAKE_MAX_INTERVAL_MS`. */
 const REBAKE_INTERVAL_MS = 15 * 60_000;
 const REBAKE_MAX_INTERVAL_MS = 6 * 60 * 60_000;
+/** A pool's recipe lookup (its repos' `ls-remote`) is reused this long by
+ * the per-minute pass; a finished bake, refresh or image build
+ * (`watchJobs`) or a setting change drops it sooner. */
+const LOOKUP_TTL_MS = 3 * 60_000;
 const DAY_MS = 24 * 60 * 60_000;
 
 /** The job kinds whose success can move a pool's warm key: a bake (a new
@@ -152,6 +160,11 @@ export class WarmPools {
   private readonly rebakedAt = new Map<string, number>();
   /** Consecutive failed re-bakes per pool (cleared by a good one). */
   private readonly rebakeFailures = new Map<string, number>();
+  /** The last lookup of each pool's recipe (`LOOKUP_TTL_MS`). */
+  private readonly lookups = new Map<
+    string,
+    { at: number; found: PrebuildLookup }
+  >();
   private pass: Promise<void> | undefined;
   private passAgain = false;
 
@@ -202,6 +215,7 @@ export class WarmPools {
       updatedBy: actorId,
     });
     log.info({ poolId, ref, size: req.size, orgId }, "warm pool set");
+    this.lookups.delete(poolId);
     void this.reconcile();
     return this.status(poolId);
   }
@@ -238,6 +252,7 @@ export class WarmPools {
       updatedBy: userId,
     });
     log.info({ poolId, size, orgId }, "declared warm pool saved");
+    this.lookups.delete(poolId);
     void this.reconcile();
   }
 
@@ -393,6 +408,7 @@ export class WarmPools {
   watchJobs(signal: AbortSignal): void {
     this.jobs.subscribe(signal, (job) => {
       if (job.status === "succeeded" && KEY_MOVING_JOBS.has(job.kind)) {
+        this.lookups.clear();
         void this.reconcile();
       }
     });
@@ -443,11 +459,12 @@ export class WarmPools {
   }
 
   private async reconcileOnce(): Promise<void> {
-    const settings = new Map(
-      this.control.warmPoolService.listSettings().map((s) => [s.poolId, s]),
-    );
-    const recipes = this.currentRecipes();
+    const listed = this.control.warmPoolService.listSettings();
     const rows = this.control.warmPoolService.listSandboxes();
+    // The common case: no pool anywhere, nothing to list.
+    if (listed.length === 0 && rows.length === 0) return;
+    const settings = new Map(listed.map((s) => [s.poolId, s]));
+    const recipes = this.currentRecipes();
     const targets = this.allocate(settings, recipes, rows);
     // Admin-set pools first (`allocate`'s order), then the rest.
     const poolIds = new Set([
@@ -536,11 +553,7 @@ export class WarmPools {
     if (target === 0 || !recipe) return { target: 0 };
     try {
       const creator = this.runtime.prebuildCreator(recipe);
-      const found = await this.runtime.lookupPrebuild(recipe, {
-        githubToken: creator
-          ? await this.control.gitCredentials.token(creator)
-          : undefined,
-      });
+      const found = await this.lookup(poolId, recipe, creator);
       if (found.state === "unresolved") {
         log.info(
           { poolId, repos: found.repos },
@@ -664,6 +677,32 @@ export class WarmPools {
     return recipes;
   }
 
+  /** The recipe's snapshot lookup, reused for `LOOKUP_TTL_MS` (not one
+   * whose repo HEADs did not resolve, nor one whose snapshot is gone). */
+  private async lookup(
+    poolId: string,
+    recipe: PrebuildSpec,
+    creator: string | undefined,
+  ): Promise<PrebuildLookup> {
+    const last = this.lookups.get(poolId);
+    if (
+      last &&
+      this.now() - last.at < LOOKUP_TTL_MS &&
+      (last.found.state !== "cached" ||
+        this.runtime.prebuildSpec(last.found.snapshot.ref))
+    ) {
+      return last.found;
+    }
+    const found = await this.runtime.lookupPrebuild(recipe, {
+      githubToken: creator
+        ? await this.control.gitCredentials.token(creator)
+        : undefined,
+    });
+    if (found.state === "unresolved") this.lookups.delete(poolId);
+    else this.lookups.set(poolId, { at: this.now(), found });
+    return found;
+  }
+
   /**
    * The spec a spawn of the recipe in the pool's org would boot from its
    * current `snapshot`, minus the owner: default resources, the org's
@@ -731,6 +770,7 @@ export class WarmPools {
             onLog,
           });
           this.rebakeFailures.delete(poolId);
+          this.lookups.delete(poolId);
           return snapshot;
         } catch (err) {
           this.rebakeFailures.set(
