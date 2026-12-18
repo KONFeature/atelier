@@ -37,9 +37,10 @@ Agent tasks and MCP:
 - **No PR URL on tasks.** Tasks store branch, head, commits ahead and diff
   stat. A `prUrl` needs the owner's GitHub token and the remote parsed.
 - **`read_files` goes through `exec`.** The agent has no read endpoint, so each
-  file is one shell command. It assumes a POSIX shell with `wc`, `sed` and
-  `head`, and `base64` for `encoding: "base64"`, whose output is a third
-  larger than the file in the exec response.
+  file is one bash command (the agent's login shell; `pipefail` turns a failed
+  read into the file's `error`). It assumes `wc`, `sed`, `head` and `cat`,
+  and `base64` for `encoding: "base64"`, whose output is a third larger than
+  the file in the exec response.
 - **Create warnings are job-only.** The last-good prebuild fallback warning
   and a failed branch checkout appear in the create job result and the
   console toast, not in the MCP `create_sandbox` result. (A branch setup's

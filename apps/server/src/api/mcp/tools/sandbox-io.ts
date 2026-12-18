@@ -212,25 +212,31 @@ export function registerSandboxIoTools(
         }
         const cap = maxBytes ?? READ_DEFAULT_MAX_BYTES;
         const from = fromLine ?? 1;
+        const sliced = fromLine !== undefined || toLine !== undefined;
         // Every path is one quoted shell word and the file is read through
         // `<`, so a path can never be taken for an option or a command.
-        const slice =
-          fromLine !== undefined || toLine !== undefined
-            ? `sed -n '${from},${toLine ?? "$"}p'`
-            : "cat";
         // base64: the cap applies to the raw bytes, which are encoded in the
-        // sandbox (exec output is text) and decoded here.
+        // sandbox (exec output is text) and decoded here. A slice drains what
+        // `head` leaves so `sed` never dies of SIGPIPE, which pipefail would
+        // report as a failed read.
         const read = (p: string) =>
           base64
             ? `head -c ${cap + 1} < ${p} | base64`
-            : `${slice} < ${p} | head -c ${cap + 1}`;
+            : sliced
+              ? `sed -n '${from},${toLine ?? "$"}p' < ${p} | ` +
+                `{ head -c ${cap + 1}; cat > /dev/null; }`
+              : `head -c ${cap + 1} < ${p}`;
         const files = [];
         for (const path of paths) {
           const p = shellQuote(path);
+          // Always bash (the agent's `bash -l -c`). pipefail: a read that
+          // fails mid-pipeline (the `<` refused, `head` failing) is a
+          // non-zero exit, so that file's `error`, not empty content.
           const { exitCode, stdout, stderr } = await sandboxOps.exec(id, {
             command:
+              "set -o pipefail; " +
               `[ -f ${p} ] && [ -r ${p} ] || { echo "not a readable file" >&2; exit 2; }; ` +
-              `wc -c < ${p}; ${read(p)}`,
+              `wc -c < ${p} && ${read(p)}`,
             timeoutMs: READ_TIMEOUT_MS,
           });
           if (exitCode !== 0) {

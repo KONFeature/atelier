@@ -12,7 +12,7 @@ import {
   expect,
   test,
 } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { SandboxSpec } from "@atelier/spec";
@@ -1227,6 +1227,90 @@ describe("read_files", () => {
     expect(res.isError).toBe(true);
     expect(res.raw).toContain("`fromLine`");
     expect(fake.calls.exec).toHaveLength(0);
+  });
+
+  /** Runs read_files' commands in a real bash on this machine; `stubs`
+   * replace commands on PATH (name → script body). */
+  async function realShell(stubs: Record<string, string> = {}) {
+    const dir = await mkdtemp(join(tmpdir(), "atelier-read-files-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const bin = join(dir, "bin");
+    await mkdir(bin);
+    for (const [name, body] of Object.entries(stubs)) {
+      await writeFile(join(bin, name), `#!/bin/sh\n${body}\n`);
+      await chmod(join(bin, name), 0o755);
+    }
+    const run = (command: string) => {
+      const out = Bun.spawnSync(["bash", "-c", command], {
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+      });
+      return {
+        exitCode: out.exitCode ?? 1,
+        stdout: out.stdout.toString(),
+        stderr: out.stderr.toString(),
+      };
+    };
+    return { dir, run };
+  }
+
+  test("for real: a cut read and a slice past maxBytes are content, not errors", async () => {
+    const { call, fake } = await setup();
+    const { dir, run } = await realShell();
+    fake.setExecFor(run);
+    const big = join(dir, "big.txt");
+    const lines = Array.from({ length: 50_000 }, (_, i) => `line ${i + 1}`);
+    await writeFile(big, `${lines.join("\n")}\n`);
+    const res = await call("read_files", {
+      id: "s",
+      paths: [big],
+      maxBytes: 10,
+    });
+    expect(res.data.files[0]).toMatchObject({
+      content: "line 1\nlin",
+      truncated: true,
+    });
+    const slice = await call("read_files", {
+      id: "s",
+      paths: [big],
+      fromLine: 2,
+      maxBytes: 6,
+    });
+    expect(slice.data.files[0]).toMatchObject({
+      content: "line 2",
+      truncated: true,
+    });
+    const png = await call("read_files", {
+      id: "s",
+      paths: [big],
+      encoding: "base64",
+      maxBytes: 4,
+    });
+    expect(png.data.files[0]).toMatchObject({
+      content: Buffer.from("line").toString("base64"),
+      truncated: true,
+    });
+  });
+
+  test("for real: a read that fails mid-pipeline is the file's error", async () => {
+    const { call, fake } = await setup();
+    const { dir, run } = await realShell({
+      head: 'echo "head: read failed" >&2; exit 1',
+      sed: 'echo "sed: read failed" >&2; exit 4',
+    });
+    fake.setExecFor(run);
+    const file = join(dir, "a.txt");
+    await writeFile(file, "hello\n");
+    for (const args of [
+      { encoding: "base64" },
+      { encoding: "utf8" },
+      { fromLine: 1 },
+    ]) {
+      const res = await call("read_files", { id: "s", paths: [file], ...args });
+      expect(res.isError).toBe(false);
+      const [entry] = res.data.files;
+      expect(entry.content).toBeUndefined();
+      expect(entry.error).toMatch(/(head|sed): read failed/);
+    }
   });
 
   test("a missing file is that file's error, not a failed call", async () => {
