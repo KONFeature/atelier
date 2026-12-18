@@ -380,8 +380,9 @@ export function registerSandboxTools(
             "SandboxSpec. `source` is required: {image} (a base image name) " +
               "or {snapshot} (a prebuild/snapshot `ref`). Optional: " +
               "`resources` {vcpus, memoryMb, diskGb} (server defaults when " +
-              'omitted), `env` (name → string or {"$secret":"NAME"} — the ' +
-              "only way to pass a secret), `files` [{path, content, mode?, " +
+              'omitted), `env` (name → string or {"$secret":"NAME"}, an ' +
+              "org secret resolved at every boot; for one command, `exec` " +
+              "`env`), `files` [{path, content, mode?, " +
               "owner?}], `processes` [{name, command, cwd?, env?, primary?, " +
               "readiness?, restart?, lazy?}], `ports` [{name, port, " +
               "public?, auth?}], `hooks`, `caches`, `timeoutSeconds`, " +

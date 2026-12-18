@@ -58,8 +58,8 @@ sandboxes and GitHub credential instead of a person's.
 | `create_sandbox` | Start a sandbox; returns the id and a job at once |
 | `sandbox_lifecycle` | `pause`, `resume`, `snapshot`, `fork`, `keep_awake` |
 | `destroy_sandbox` | Delete a sandbox |
-| `exec` | Run a command; output is capped, head and tail |
-| `read_files` | Read files (text, line ranges, size cap) |
+| `exec` | Run a command; output is capped, head and tail; per-call `env` (e.g. secrets, never stored) |
+| `read_files` | Read files (text with line ranges, or bytes as base64; size cap) |
 | `write_files` | Write files with mode and owner |
 | `manage_process` | Start, stop, restart and read logs of a sandbox process |
 | `expose_port` | Publish a port as a URL, behind forward-auth by default |

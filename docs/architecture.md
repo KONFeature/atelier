@@ -99,8 +99,11 @@ pause snapshot another sandbox boots from. Destroying a sandbox re-owns
 snapshots that other sandboxes still boot from before it sweeps its own, and
 is refused (409) while a prebuild is chained on one of its snapshots.
 
-**Live changes.** Adding a port or process, or patching env, needs a running
-sandbox and runs under the per-sandbox operation lock. `reconcileOnStartup()`
+**Live changes.** Adding a port (`POST /v1/sandboxes/:id/ports`, MCP
+`expose_port`) needs a running sandbox and runs under the per-sandbox
+operation lock. A sandbox's env is set at boot (create, resume, fork) and
+cannot be patched while it runs: a variable for one command goes in `exec`'s
+`env`. `reconcileOnStartup()`
 marks zombie `creating` and pod-less `running` records as `error` at boot.
 
 **Restarted compute.** The guest keeps its config on tmpfs, so a sandbox
@@ -441,11 +444,18 @@ and the WebSocket listener, require the sandbox's bearer token
 URLs carry it as `?token=` because the server's relays dial bare URLs, so
 never log them. With no token configured the agent answers 503 everywhere
 except `/health`. `/health` reports the agent version and the server warns
-once per sandbox when it differs from its own.
+once per sandbox when it differs from its own. It also lists `features`, what
+this agent supports beyond the base routes (`exec-env`). The agent is baked
+into the base image, so a sandbox can run an older agent than the server:
+before relying on a feature, `AgentClient` reads the list (once per compute,
+dropped with the cached endpoint) and refuses with `AGENT_OUTDATED` (409)
+when it is missing, instead of letting the older agent ignore the field.
 
 `exec` runs the command in its own process group and kills the group on
 timeout or output overflow. The server sends a 30 s timeout when the caller
-passes none.
+passes none. A per-call `env` is layered over the pod env for that command
+only (names `[A-Za-z_][A-Za-z0-9_]*`, no NUL in values; the agent refuses
+unknown `/exec` fields).
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -547,8 +557,12 @@ Conventions (`api/mcp/format.ts`):
   status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
   wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`. A
   client with the Tasks extension gets a task instead (below).
+- **Per-call secrets.** `exec` takes `env`, variables for that one command.
+  The values reach the agent and nothing else: no spec, job, activity record
+  or log line holds them, and a refusal names the variable, not its value.
 - **Bounded output.** `exec` returns head and tail of each stream with an
-  omitted marker; `read_files` caps bytes per file (default 32 KiB);
+  omitted marker; `read_files` caps bytes per file (default 32 KiB; raw
+  bytes with `encoding: "base64"`, how binary files come back);
   `manage_process` logs and `get_task` replies take `maxChars`.
 - **Auto-resume.** `exec`, `read_files`, `write_files`, `manage_process` and
   `send_prompt` resume a paused sandbox.
@@ -595,6 +609,53 @@ the other.
 - **Retention.** `ttlMs` is 7 days. A server restart keeps only an agent
   task's latest turn, so an earlier turn's task is then not found. There are
   no push notifications: clients poll `tasks/get`.
+
+### Scripting sandboxes
+
+An agent that writes and runs one-off scripts (page an API, call a chain,
+plot a chart) keeps one sandbox per conversation, driven over `/mcp` with a
+[service account](service-accounts.md)'s key:
+
+1. `create_sandbox` with a `name` (the idempotency key) and an inline
+   `prebuild` recipe. The recipe needs no repo: a base image, `files` and
+   `build` steps. It is content-addressed: the first create bakes it, the
+   next ones boot from its snapshot, and a change to the recipe or to the
+   base image (the key holds its digest) bakes again.
+
+   ```json
+   {
+     "name": "scripts-<conversation id>",
+     "spec": { "source": { "image": "dev-base" } },
+     "prebuild": {
+       "source": { "image": "dev-base" },
+       "files": [
+         {
+           "path": "/home/dev/scripts/package.json",
+           "content": "{\"dependencies\":{\"viem\":\"^2\"}}"
+         }
+       ],
+       "build": ["cd /home/dev/scripts && bun install"]
+     }
+   }
+   ```
+
+2. `write_files` the script, then `exec` it with `cwd` and `env`. The
+   secrets a script needs (API tokens) go in `env` on every call: layered
+   over the sandbox's env for that command only and never stored at
+   Atelier, so the agent's own secret store stays the one place to rotate
+   them. A secret the sandbox needs at every boot is an org secret instead
+   (`{"$secret": "NAME"}` in `spec.env`).
+3. `read_files` what the script wrote; a binary file (a PNG chart) with
+   `encoding: "base64"`, `maxBytes` counting raw bytes.
+4. `destroy_sandbox` when the conversation ends. In between, idle auto-pause
+   pauses the sandbox and the next `exec` resumes it.
+
+`exec` `env` needs an agent that reports `exec-env` on `/health`. A sandbox
+whose base image was built before it answers `AGENT_OUTDATED` instead of
+running the command without the variables: rebuild the base image (console
+Images page, or `manage_images`), then create a new sandbox; the recipe
+re-bakes on the new image. `POST /v1/sandboxes/:id/exec` takes the same
+`env`.
 
 ### Agent tasks
 
