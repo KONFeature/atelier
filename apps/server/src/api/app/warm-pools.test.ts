@@ -318,6 +318,44 @@ describe("warm pools", () => {
     expect(h.rows().filter((s) => s.poolId === poolB).length).toBe(1);
   });
 
+  test("lowering prebuild.warmPoolMaxTotal destroys the newest warm sandboxes", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 2);
+    const before = h.rows();
+
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 1);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    const [kept] = h.rows();
+    expect(h.rows()).toHaveLength(1);
+    const [gone] = before.filter((s) => s.sandboxId !== kept?.sandboxId);
+    expect(h.runtime.getStatus(gone?.sandboxId as string)).toBeUndefined();
+    // The newest went.
+    expect((kept?.createdAt ?? "") <= (gone?.createdAt ?? "")).toBe(true);
+  });
+
+  test("prebuild.warmPoolMaxTotal 0 empties every pool and spawns boot cold", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 2);
+    const ids = h.warmIds();
+
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 0);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.control.warmPoolService.listSandboxes()).toEqual([]);
+    for (const id of ids) expect(h.runtime.getStatus(id)).toBeUndefined();
+    expect(h.warm.hasReady(warmPoolId(RECIPE))).toBe(false);
+
+    const job = await h.ops.startCreate(agent, h.request());
+    expect(job.metadata?.warmPool).toBeUndefined();
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.settled();
+    expect(h.control.warmPoolService.listSandboxes()).toEqual([]);
+  });
+
   test("a declared warmPool is saved for the recipe's creator or an admin only", async () => {
     const h = setup();
     const creator = h.bot("creator");

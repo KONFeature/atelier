@@ -290,9 +290,10 @@ job, and every minute from the scheduler.
 (claimed or cold) or its pool set within `prebuild.warmPoolIdleDays` (7
 days); after that its warm sandboxes are destroyed until the next spawn.
 `prebuild.warmPoolMaxTotal` (4) caps every pool together, one boot per pool
-per round. A pool whose org was deleted keeps none. A warm sandbox boots
-from its snapshot, so that prebuild cannot be deleted until its pool is set
-to 0.
+per round; lowering it destroys the newest warm sandboxes (never one being
+claimed) until they fit, and 0 turns warm pools off (no claim either). A
+pool whose org was deleted keeps none. A warm sandbox boots from its
+snapshot, so that prebuild cannot be deleted until its pool is set to 0.
 
 **Restart.** At startup the server adopts the warm sandboxes that still run.
 One that is not running any more (its boot died with the server) is

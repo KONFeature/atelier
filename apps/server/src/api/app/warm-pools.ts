@@ -278,6 +278,7 @@ export class WarmPools {
   /** Whether the pool has a warm sandbox a claim could take right now (a
    * cheap check before resolving a spawn's whole spec). */
   hasReady(poolId: string): boolean {
+    if (this.maxTotal() === 0) return false;
     return this.control.warmPoolService
       .listSandboxes()
       .some((s) => s.poolId === poolId && this.isReady(s));
@@ -295,6 +296,10 @@ export class WarmPools {
     poolId: string,
     spec: SandboxSpec,
   ): Promise<CreateSandboxResponse | undefined> {
+    if (this.maxTotal() === 0) {
+      log.info({ poolId, reason: "warm pools off" }, "warm pool miss");
+      return undefined;
+    }
     const key = warmKey(spec);
     const rows = this.control.warmPoolService
       .listSandboxes()
@@ -487,12 +492,21 @@ export class WarmPools {
     }
     // Every warm sandbox counts against the cap until it is destroyed or
     // claimed, a `claiming` one included.
-    let total = this.control.warmPoolService
+    const live = this.control.warmPoolService
       .listSandboxes()
-      .filter((s) => !this.destroying.has(s.sandboxId)).length;
-    const max = this.control.serverConfigService.get(
-      "prebuild.warmPoolMaxTotal",
-    );
+      .filter((s) => !this.destroying.has(s.sandboxId));
+    let total = live.length;
+    const max = this.maxTotal();
+    // A lowered cap (0: warm pools off): the newest warm sandboxes go, never
+    // one being claimed.
+    const surplus = live
+      .filter((s) => s.state === "warm")
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    for (const s of surplus) {
+      if (total <= max) break;
+      this.destroy(s.sandboxId, "above prebuild.warmPoolMaxTotal");
+      total--;
+    }
     // One boot per pool per round, so one pool cannot take the whole cap.
     while (missing.size > 0) {
       for (const [poolId, need] of missing) {
@@ -681,6 +695,11 @@ export class WarmPools {
         }
       })(),
     );
+  }
+
+  /** `prebuild.warmPoolMaxTotal`: every pool together (0: warm pools off). */
+  private maxTotal(): number {
+    return this.control.serverConfigService.get("prebuild.warmPoolMaxTotal");
   }
 
   private track<T>(work: Promise<T>): Promise<T> {
