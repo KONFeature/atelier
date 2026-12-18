@@ -1183,6 +1183,52 @@ describe("read_files", () => {
     });
   });
 
+  test("encoding=base64 returns the bytes; maxBytes cuts raw bytes", async () => {
+    const { call, fake } = await setup();
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    // `base64` wraps its output; the line break must not matter.
+    const wrapped = png.toString("base64").replace(/(.{4})/, "$1\n");
+    fake.setExec({ exitCode: 0, stdout: `8\n${wrapped}\n`, stderr: "" });
+    const res = await call("read_files", {
+      id: "s",
+      paths: ["/tmp/it's.png"],
+      encoding: "base64",
+    });
+    expect(String(fake.calls.exec[0]?.req.command)).toContain(
+      `head -c 32769 < '/tmp/it'\\''s.png' | base64`,
+    );
+    expect(res.data.files).toEqual([
+      { path: "/tmp/it's.png", content: png.toString("base64"), bytes: 8 },
+    ]);
+
+    const cut = await call("read_files", {
+      id: "s",
+      paths: ["/tmp/c.png"],
+      encoding: "base64",
+      maxBytes: 3,
+    });
+    expect(String(fake.calls.exec[1]?.req.command)).toContain("head -c 4 <");
+    expect(cut.data.files[0]).toEqual({
+      path: "/tmp/c.png",
+      content: png.subarray(0, 3).toString("base64"),
+      bytes: 8,
+      truncated: true,
+    });
+  });
+
+  test("encoding=base64 takes no line range", async () => {
+    const { call, fake } = await setup();
+    const res = await call("read_files", {
+      id: "s",
+      paths: ["/tmp/c.png"],
+      encoding: "base64",
+      fromLine: 2,
+    });
+    expect(res.isError).toBe(true);
+    expect(res.raw).toContain("`fromLine`");
+    expect(fake.calls.exec).toHaveLength(0);
+  });
+
   test("a missing file is that file's error, not a failed call", async () => {
     const { call, fake } = await setup();
     fake.setExec({ exitCode: 2, stdout: "", stderr: "not a readable file\n" });

@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { AuthUser } from "../../../control/index.ts";
 import type { ServerContainer } from "../../container.ts";
 import { requireSandboxAccess } from "../../sandbox-guard.ts";
-import { keepHeadTail, safeTool, text } from "../format.ts";
+import { keepHeadTail, rejectParams, safeTool, text } from "../format.ts";
 
 /** `exec` default: a clean agent-side timeout rather than an MCP client one
  * (clients commonly give up on a request around 60s). */
@@ -169,16 +169,24 @@ export function registerSandboxIoTools(
     {
       title: "Read files",
       description:
-        "Read text files from a sandbox (the `dev` user's view; relative " +
+        "Read files from a sandbox (the `dev` user's view; relative " +
         "paths are from its home). Per file: `content`, total `bytes`, " +
         "`truncated` when cut at `maxBytes`, or an `error`. Pass `fromLine`/" +
-        "`toLine` (1-based, inclusive) for a slice of a big file. Binary " +
-        "files: use `exec` with base64.",
+        "`toLine` (1-based, inclusive) for a slice of a big text file. " +
+        "Binary files (e.g. a PNG chart): encoding=base64.",
       inputSchema: z.object({
         id: z.string().describe("Sandbox id"),
         paths: z.array(z.string().min(1)).min(1).max(READ_MAX_FILES),
         fromLine: z.number().int().min(1).optional(),
         toLine: z.number().int().min(1).optional(),
+        encoding: z
+          .enum(["utf8", "base64"])
+          .optional()
+          .describe(
+            "utf8 (default): `content` is the text. base64: `content` is " +
+              "the file's bytes, base64-encoded; `maxBytes` counts raw " +
+              "bytes; no line range.",
+          ),
         maxBytes: z
           .number()
           .int()
@@ -195,8 +203,12 @@ export function registerSandboxIoTools(
     },
     safeTool(
       "read_files",
-      async ({ id, paths, fromLine, toLine, maxBytes }) => {
+      async ({ id, paths, fromLine, toLine, encoding, maxBytes }) => {
         guard(id);
+        const base64 = encoding === "base64";
+        if (base64) {
+          rejectParams({ fromLine, toLine }, "only apply to encoding=utf8");
+        }
         const cap = maxBytes ?? READ_DEFAULT_MAX_BYTES;
         const from = fromLine ?? 1;
         // Every path is one quoted shell word and the file is read through
@@ -205,13 +217,19 @@ export function registerSandboxIoTools(
           fromLine !== undefined || toLine !== undefined
             ? `sed -n '${from},${toLine ?? "$"}p'`
             : "cat";
+        // base64: the cap applies to the raw bytes, which are encoded in the
+        // sandbox (exec output is text) and decoded here.
+        const read = (p: string) =>
+          base64
+            ? `head -c ${cap + 1} < ${p} | base64`
+            : `${slice} < ${p} | head -c ${cap + 1}`;
         const files = [];
         for (const path of paths) {
           const p = shellQuote(path);
           const { exitCode, stdout, stderr } = await sandboxOps.exec(id, {
             command:
               `[ -f ${p} ] && [ -r ${p} ] || { echo "not a readable file" >&2; exit 2; }; ` +
-              `wc -c < ${p}; ${slice} < ${p} | head -c ${cap + 1}`,
+              `wc -c < ${p}; ${read(p)}`,
             timeoutMs: READ_TIMEOUT_MS,
           });
           if (exitCode !== 0) {
@@ -220,11 +238,16 @@ export function registerSandboxIoTools(
           }
           const newline = stdout.indexOf("\n");
           const bytes = Number(stdout.slice(0, newline).trim());
-          const body = Buffer.from(stdout.slice(newline + 1));
+          const output = stdout.slice(newline + 1);
+          // `Buffer.from(…, "base64")` skips the encoder's line breaks.
+          const body = base64
+            ? Buffer.from(output, "base64")
+            : Buffer.from(output);
           const truncated = body.length > cap;
+          const kept = truncated ? body.subarray(0, cap) : body;
           files.push({
             path,
-            content: (truncated ? body.subarray(0, cap) : body).toString(),
+            content: kept.toString(base64 ? "base64" : "utf8"),
             bytes,
             ...(truncated ? { truncated: true } : {}),
           });
