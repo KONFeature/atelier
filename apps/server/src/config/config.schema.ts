@@ -413,6 +413,10 @@ const PrebuildConfigSchema = Type.Object(
     warmPoolIdleDays: Type.Number({ default: 7, minimum: 1 }),
     /** Most warm sandboxes kept server-wide, every recipe together. */
     warmPoolMaxTotal: Type.Number({ default: 4, minimum: 0 }),
+    /** Most warm sandboxes a pool keeps when its size was declared by a
+     * recipe's creator who is not a server admin (`warmPool`); a server
+     * admin's setting is not capped. */
+    warmPoolDeclaredMax: Type.Number({ default: 1, minimum: 0 }),
   },
   { default: {} },
 );
@@ -537,6 +541,7 @@ export const ENV_VAR_MAPPING = {
   ATELIER_PREBUILD_PRUNE_KEEP: "prebuild.pruneKeep",
   ATELIER_PREBUILD_WARM_POOL_IDLE_DAYS: "prebuild.warmPoolIdleDays",
   ATELIER_PREBUILD_WARM_POOL_MAX_TOTAL: "prebuild.warmPoolMaxTotal",
+  ATELIER_PREBUILD_WARM_POOL_DECLARED_MAX: "prebuild.warmPoolDeclaredMax",
   ATELIER_SNAPSHOT_MANUAL_KEEP: "snapshot.manualKeep",
   ATELIER_TOOLBOX_REFRESH_KEEP: "toolbox.refreshKeep",
 

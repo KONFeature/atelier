@@ -207,6 +207,16 @@ const CONFIG_SPECS = {
       "pools off.",
     validate: nonNegativeInt,
   },
+  "prebuild.warmPoolDeclaredMax": {
+    plane: true,
+    label: "Warm pool declared maximum",
+    description:
+      "Most warm sandboxes a prebuild keeps when its creator, not a server " +
+      "admin, declared its warm pool (`warmPool` in the recipe). A pool a " +
+      "server admin set is not capped, and comes first when every pool " +
+      "together reaches the warm pool maximum.",
+    validate: nonNegativeInt,
+  },
   "snapshot.manualKeep": {
     plane: true,
     label: "Manual snapshot retention",

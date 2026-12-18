@@ -159,6 +159,11 @@
           "default": 4,
           "minimum": 0,
           "type": "number"
+        },
+        "warmPoolDeclaredMax": {
+          "default": 1,
+          "minimum": 0,
+          "type": "number"
         }
       }
     },

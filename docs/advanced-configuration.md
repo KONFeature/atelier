@@ -128,6 +128,7 @@ re-applies it.
 | `prebuild.pruneKeep` | `ATELIER_PREBUILD_PRUNE_KEEP` | `3` (superseded snapshots kept per recipe; the newest is always kept) |
 | `prebuild.warmPoolIdleDays` | `ATELIER_PREBUILD_WARM_POOL_IDLE_DAYS` | `7` (a prebuild's [warm pool](architecture.md#warm-pools) stays filled while the prebuild was spawned, or its pool set, within this many days; then it empties until the next spawn) |
 | `prebuild.warmPoolMaxTotal` | `ATELIER_PREBUILD_WARM_POOL_MAX_TOTAL` | `4` (most warm sandboxes server-wide, every prebuild together; each holds a sandbox's CPU and memory; `0` turns warm pools off) |
+| `prebuild.warmPoolDeclaredMax` | `ATELIER_PREBUILD_WARM_POOL_DECLARED_MAX` | `1` (most warm sandboxes a prebuild keeps when its creator, not a server admin, declared `warmPool`; a server admin's pool is not capped and comes first under `prebuild.warmPoolMaxTotal`) |
 | `snapshot.manualKeep` | `ATELIER_SNAPSHOT_MANUAL_KEEP` | `5` (manual snapshots kept per sandbox, never one something boots from) |
 | `toolbox.refreshKeep` | `ATELIER_TOOLBOX_REFRESH_KEEP` | `3` (versions saved by a toolbox refresh kept per toolbox; the pinned one is always kept) |
 | `sandbox.idle.*` | `ATELIER_IDLE_*` | see [Pause idle sandboxes](#pause-idle-sandboxes) |

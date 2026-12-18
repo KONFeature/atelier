@@ -292,10 +292,14 @@ job, and every minute from the scheduler.
 **Leak control.** A pool is only filled while its recipe was spawned
 (claimed or cold) or its pool set within `prebuild.warmPoolIdleDays` (7
 days); after that its warm sandboxes are destroyed until the next spawn.
-`prebuild.warmPoolMaxTotal` (4) caps every pool together, one boot per pool
-per round; lowering it destroys the newest warm sandboxes (never one being
-claimed) until they fit, and 0 turns warm pools off (no claim either). A
-pool whose org was deleted keeps none. A warm sandbox boots from its
+A pool whose size a creator declared, not a server admin, keeps at most
+`prebuild.warmPoolDeclaredMax` (1). `prebuild.warmPoolMaxTotal` (4) caps
+every pool together: admin-set pools get their share first, then the
+declared ones; within each, a pool keeps the warm sandboxes it has, then the
+rest goes one per pool per round, and a pool with no share is not even
+checked for staleness. Lowering it destroys the newest warm sandboxes
+(never one being claimed) until they fit, and 0 turns warm pools off (no
+claim either). A pool whose org was deleted keeps none. A warm sandbox boots from its
 snapshot, so that prebuild cannot be deleted until its pool is set to 0.
 
 **Restart.** At startup the server adopts the warm sandboxes that still run.

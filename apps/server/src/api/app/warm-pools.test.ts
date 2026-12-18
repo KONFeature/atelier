@@ -318,6 +318,60 @@ describe("warm pools", () => {
     expect(h.rows().filter((s) => s.poolId === poolB).length).toBe(1);
   });
 
+  test("a non-admin creator's declared size is capped by prebuild.warmPoolDeclaredMax", async () => {
+    const h = setup();
+    const creator = h.bot("creator");
+    const job = await h.ops.startCreate(
+      creator,
+      h.request({ prebuild: { ...RECIPE, warmPool: 3 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.settled();
+    const poolId = warmPoolId(RECIPE);
+    expect(h.control.warmPoolService.getSetting(poolId)?.size).toBe(3);
+    expect(h.rows()).toHaveLength(1);
+    expect(h.warm.status(poolId)).toMatchObject({ size: 3, target: 1 });
+
+    h.control.serverConfigService.set("prebuild.warmPoolDeclaredMax", 2);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows()).toHaveLength(2);
+
+    // An admin's own pool is not capped.
+    const b = await h.bake(h.admin, { ...RECIPE, build: ["make"] });
+    await h.setPool(b.ref, 3);
+    const poolB = warmPoolId({ ...RECIPE, build: ["make"] });
+    expect(h.warm.status(poolB).target).toBe(3);
+  });
+
+  test("at prebuild.warmPoolMaxTotal, admin-set pools come first", async () => {
+    const h = setup();
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 2);
+    const creator = h.bot("creator");
+    const job = await h.ops.startCreate(
+      creator,
+      h.request({ prebuild: { ...RECIPE, warmPool: 1 } }),
+    );
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    await h.warm.settled();
+    const declared = warmPoolId(RECIPE);
+    expect(h.rows().map((s) => s.poolId)).toEqual([declared]);
+
+    const recipeB = { ...RECIPE, build: ["make"] };
+    const b = await h.bake(h.admin, recipeB);
+    await h.setPool(b.ref, 2);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    const poolB = warmPoolId(recipeB);
+    expect(h.rows().map((s) => s.poolId)).toEqual([poolB, poolB]);
+
+    // Room again: the declared pool gets its share back.
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 3);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows().filter((s) => s.poolId === declared)).toHaveLength(1);
+  });
+
   test("lowering prebuild.warmPoolMaxTotal destroys the newest warm sandboxes", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

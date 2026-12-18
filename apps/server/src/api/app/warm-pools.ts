@@ -440,28 +440,92 @@ export class WarmPools {
       this.control.warmPoolService.listSettings().map((s) => [s.poolId, s]),
     );
     const recipes = this.currentRecipes();
+    const rows = this.control.warmPoolService.listSandboxes();
+    const targets = this.allocate(settings, recipes, rows);
+    // Admin-set pools first (`allocate`'s order), then the rest.
     const poolIds = new Set([
+      ...targets.keys(),
       ...settings.keys(),
-      ...this.control.warmPoolService.listSandboxes().map((s) => s.poolId),
+      ...rows.map((s) => s.poolId),
     ]);
     // Resolve every pool's spec first (async), then act on a fresh read of
     // the table in one synchronous step: a claim may have run meanwhile.
+    // Only a pool with a share of the cap is resolved (no ls-remote, no
+    // re-bake for the others).
     const plans = new Map<string, PoolPlan>();
     for (const poolId of poolIds) {
       plans.set(
         poolId,
-        await this.plan(poolId, settings.get(poolId), recipes.get(poolId)),
+        await this.plan(
+          poolId,
+          targets.get(poolId) ?? 0,
+          settings.get(poolId),
+          recipes.get(poolId),
+        ),
       );
     }
     this.act(plans);
   }
 
+  /**
+   * Each pool's share of `prebuild.warmPoolMaxTotal` (minus the sandboxes
+   * being claimed), up to its `targetOf`: admin-set pools first, then the
+   * declared ones. Within each, a pool first keeps the warm sandboxes it
+   * has (a full cap does not churn), then the rest goes one per pool per
+   * round, so one pool cannot take it all. Pools with no share are absent,
+   * in that order.
+   */
+  private allocate(
+    settings: Map<string, WarmPoolSetting>,
+    recipes: Map<string, PrebuildSpec>,
+    rows: WarmSandbox[],
+  ): Map<string, number> {
+    const live = rows.filter((s) => !this.destroying.has(s.sandboxId));
+    let free =
+      this.maxTotal() - live.filter((s) => s.state === "claiming").length;
+    const wants = [...settings.values()]
+      .filter((setting) => recipes.has(setting.poolId))
+      .map((setting) => ({
+        poolId: setting.poolId,
+        want: this.targetOf(setting),
+        admin: this.isAdmin(setting.updatedBy),
+        have: live.filter(
+          (s) => s.poolId === setting.poolId && s.state === "warm",
+        ).length,
+      }))
+      .filter((w) => w.want > 0);
+    const targets = new Map<string, number>();
+    for (const admin of [true, false]) {
+      const group = wants.filter((w) => w.admin === admin);
+      for (const w of group) {
+        const kept = Math.max(0, Math.min(w.have, w.want, free));
+        targets.set(w.poolId, kept);
+        free -= kept;
+      }
+      let granted = true;
+      while (free > 0 && granted) {
+        granted = false;
+        for (const w of group) {
+          const share = targets.get(w.poolId) ?? 0;
+          if (free <= 0 || share >= w.want) continue;
+          targets.set(w.poolId, share + 1);
+          free--;
+          granted = true;
+        }
+      }
+    }
+    for (const [poolId, share] of targets) {
+      if (share === 0) targets.delete(poolId);
+    }
+    return targets;
+  }
+
   private async plan(
     poolId: string,
+    target: number,
     setting: WarmPoolSetting | undefined,
     recipe: PrebuildSpec | undefined,
   ): Promise<PoolPlan> {
-    const target = recipe ? this.targetOf(setting) : 0;
     if (target === 0 || !recipe) return { target: 0 };
     try {
       const resolved = await this.warmSpec(poolId, recipe, setting?.orgId);
@@ -486,7 +550,16 @@ export class WarmPools {
       const alive = rows
         .filter((s) => s.poolId === poolId && s.state === "warm")
         .filter((s) => this.keepAlive(s));
-      if ("hold" in plan) continue;
+      if ("hold" in plan) {
+        // Kept as they are, within the pool's share of the cap.
+        const surplus = [...alive]
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          .slice(0, Math.max(0, alive.length - plan.target));
+        for (const s of surplus) {
+          this.destroy(s.sandboxId, "pool above its target");
+        }
+        continue;
+      }
       const fresh: WarmSandbox[] = [];
       for (const s of alive) {
         if ("key" in plan && s.warmKey === plan.key) fresh.push(s);
@@ -744,10 +817,19 @@ export class WarmPools {
     );
   }
 
-  /** How many warm sandboxes the pool keeps now: its size while the recipe
-   * was spawned (or the pool set) within `prebuild.warmPoolIdleDays`, else
-   * 0. A pool in an org that no longer exists, or whose setter is no longer
-   * a member of it (they no longer get its secrets), keeps none. */
+  /** Whether `userId` (absent: nobody) is a server admin. */
+  private isAdmin(userId: string | undefined): boolean {
+    return (
+      userId !== undefined && this.control.defaultOrg.isServerAdmin(userId)
+    );
+  }
+
+  /** How many warm sandboxes the pool wants now: its size (at most
+   * `prebuild.warmPoolDeclaredMax` unless a server admin set it) while the
+   * recipe was spawned (or the pool set) within `prebuild.warmPoolIdleDays`,
+   * else 0. A pool in an org that no longer exists, or whose setter is no
+   * longer a member of it (they no longer get its secrets), wants none.
+   * `allocate` fits every pool under the server-wide cap. */
   private targetOf(setting: WarmPoolSetting | undefined): number {
     if (!setting || setting.size <= 0) return 0;
     if (
@@ -764,6 +846,12 @@ export class WarmPools {
       Date.parse(setting.updatedAt),
       setting.lastSpawnedAt ? Date.parse(setting.lastSpawnedAt) : 0,
     );
-    return this.now() - used > days * DAY_MS ? 0 : setting.size;
+    if (this.now() - used > days * DAY_MS) return 0;
+    return this.isAdmin(setting.updatedBy)
+      ? setting.size
+      : Math.min(
+          setting.size,
+          this.control.serverConfigService.get("prebuild.warmPoolDeclaredMax"),
+        );
   }
 }

@@ -35,7 +35,8 @@
     "gitTracking": true,
     "pruneKeep": 3,
     "warmPoolIdleDays": 7,
-    "warmPoolMaxTotal": 4
+    "warmPoolMaxTotal": 4,
+    "warmPoolDeclaredMax": 1
   },
   "snapshot": {
     "manualKeep": 5

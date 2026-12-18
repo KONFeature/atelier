@@ -52,7 +52,8 @@ export const PrebuildSpecSchema = Type.Object(
      * setting of the recipe, like the runtime surface: never in the
      * snapshot key, never stored on a snapshot, and saved only when the
      * call comes from the recipe's creator or a server admin (anyone
-     * else's value is ignored).
+     * else's value is ignored). A creator who is not a server admin gets at
+     * most `prebuild.warmPoolDeclaredMax` warm sandboxes.
      */
     warmPool: Type.Optional(Type.Integer({ minimum: 0 })),
     /** Opaque pass-through for observability. Never identifies what a
@@ -90,8 +91,10 @@ export const PrebuildWarmPoolSchema = Type.Object(
   {
     /** The setting: how many warm sandboxes the recipe asks for. */
     size: Type.Integer({ minimum: 0 }),
-    /** What the pool keeps right now: `size`, or 0 while the recipe has
-     * not been spawned for `prebuild.warmPoolIdleDays`. */
+    /** What the pool wants right now: `size` (at most
+     * `prebuild.warmPoolDeclaredMax` unless a server admin set it), or 0
+     * while the recipe has not been spawned for `prebuild.warmPoolIdleDays`.
+     * `prebuild.warmPoolMaxTotal` may keep fewer. */
     target: Type.Integer({ minimum: 0 }),
     /** Booted and unclaimed, on the recipe's current snapshot. */
     ready: Type.Integer({ minimum: 0 }),
