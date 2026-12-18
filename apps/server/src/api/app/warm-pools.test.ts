@@ -379,6 +379,36 @@ describe("warm pools", () => {
     expect(h.warm.status(poolId).bootFailures).toBeUndefined();
   });
 
+  test("a warm sandbox destroyed mid-boot is destroyed once its boot ends", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const create = h.runtime.create.bind(h.runtime);
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    h.runtime.create = async (spec, options) => {
+      await gate;
+      return create(spec, options);
+    };
+
+    h.warm.setPool(h.admin.id, ref, { size: 1, orgId: h.team });
+    await h.warm.reconcile();
+    expect(h.rows()).toHaveLength(1);
+    // Emptied while its VM is still being created: the row stays until then.
+    h.warm.setPool(h.admin.id, ref, { size: 0 });
+    await h.warm.reconcile();
+    expect(h.rows()).toHaveLength(1);
+
+    release();
+    await h.warm.settled();
+    expect(h.control.warmPoolService.listSandboxes()).toEqual([]);
+    const warm = h.runtime
+      .list()
+      .filter((s) => s.metadata["atelier.dev/warm-pool"] !== undefined);
+    expect(warm).toEqual([]);
+  });
+
   test("size 0 destroys the pool's warm sandboxes", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

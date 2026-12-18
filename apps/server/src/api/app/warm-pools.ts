@@ -158,6 +158,9 @@ export class WarmPools {
   /** Warm sandboxes whose boot is running. */
   private readonly booting = new Set<string>();
   private readonly destroying = new Set<string>();
+  /** Booting warm sandboxes to destroy once their boot ends, with why: a
+   * destroy mid-boot could miss the VM the boot is still creating. */
+  private readonly destroyAfterBoot = new Map<string, string>();
   /** Boots and destroys in flight (`settled` waits for them). */
   private readonly work = new Set<Promise<unknown>>();
   /** Consecutive failed warm boots per pool, of the warm key they had. */
@@ -283,7 +286,11 @@ export class WarmPools {
     const rows = this.control.warmPoolService
       .listSandboxes()
       .filter((s) => s.poolId === poolId && s.state === "warm");
-    const live = rows.filter((s) => !this.destroying.has(s.sandboxId));
+    const live = rows.filter(
+      (s) =>
+        !this.destroying.has(s.sandboxId) &&
+        !this.destroyAfterBoot.has(s.sandboxId),
+    );
     const booting = live.filter((s) => !this.isReady(s)).length;
     const failed = this.bootFailures.get(poolId);
     const retryAt = failed && this.bootRetryAt(failed);
@@ -602,7 +609,11 @@ export class WarmPools {
   private act(plans: Map<string, PoolPlan>): void {
     const rows = this.control.warmPoolService
       .listSandboxes()
-      .filter((s) => !this.destroying.has(s.sandboxId));
+      .filter(
+        (s) =>
+          !this.destroying.has(s.sandboxId) &&
+          !this.destroyAfterBoot.has(s.sandboxId),
+      );
     const missing = new Map<string, number>();
     for (const [poolId, plan] of plans) {
       const alive = rows
@@ -854,6 +865,11 @@ export class WarmPools {
               throw err;
             } finally {
               this.booting.delete(id);
+              const reason = this.destroyAfterBoot.get(id);
+              if (reason !== undefined) {
+                this.destroyAfterBoot.delete(id);
+                this.destroy(id, reason);
+              }
               void this.reconcile();
             }
           })(),
@@ -861,10 +877,15 @@ export class WarmPools {
     );
   }
 
-  /** Destroy a warm sandbox and drop its row, in the background. A failure
-   * keeps the row: the next pass tries again. */
+  /** Destroy a warm sandbox and drop its row, in the background (once its
+   * boot ends, when it is booting). A failure keeps the row: the next pass
+   * tries again. */
   private destroy(id: string, reason: string): void {
     if (this.destroying.has(id)) return;
+    if (this.booting.has(id)) {
+      this.destroyAfterBoot.set(id, reason);
+      return;
+    }
     this.destroying.add(id);
     void this.track(
       (async () => {
