@@ -242,7 +242,8 @@ server admin sets it (`PUT
 `action: "warm_pool"`, the console's prebuild list; never a service
 account), the org defaulting to the pool's, else the default org. The setter
 must be a member of that org, since its warm sandboxes boot with the org's
-secrets and toolboxes, and a pool whose last setter has left the org keeps
+secrets and toolboxes (not to set size 0, which boots nothing: any admin can
+empty a pool before deleting its prebuild), and a pool whose last setter has left the org keeps
 no warm sandbox. A recipe can also declare `warmPool` (runtime
 content: never in the snapshot or recipe key, never stored on a snapshot):
 a spawn or `POST /v1/prebuilds` saves it when the caller is the recipe's

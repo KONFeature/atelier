@@ -197,7 +197,9 @@ export class WarmPools {
    * A server admin sets the pool of the recipe behind prebuild `ref` (the
    * caller checks the admin part). The org defaults to the pool's current
    * one, else the default org, and the setter must be a member of it: its
-   * warm sandboxes boot with that org's secrets and toolboxes. The routes
+   * warm sandboxes boot with that org's secrets and toolboxes. Size 0 boots
+   * nothing, so any admin may set it (before deleting the prebuild). The
+   * routes
    * refuse a service account (its declared `warmPool` goes through
    * `saveDeclared`).
    */
@@ -219,7 +221,7 @@ export class WarmPools {
       req.orgId ??
       this.control.warmPoolService.getSetting(poolId)?.orgId ??
       this.control.defaultOrg.defaultOrgId();
-    if (orgId !== undefined && !this.isMember(orgId, actorId)) {
+    if (req.size > 0 && orgId !== undefined && !this.isMember(orgId, actorId)) {
       throw new ForbiddenError(
         `Only a member of organization ${orgId} can run a warm pool in it`,
       );

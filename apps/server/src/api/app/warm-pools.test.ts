@@ -870,11 +870,7 @@ describe("warm pools", () => {
 
     // Inherited: the pool's org stays, so its setter must be in it too.
     await h.setPool(ref, 1);
-    const admin2 = h.person(
-      "root2",
-      h.control.defaultOrg.defaultOrgId() ?? "",
-      "owner",
-    );
+    const admin2 = h.person("root2", h.adminsOrg, "owner");
     expect(() => h.warm.setPool(admin2.id, ref, { size: 2 })).toThrow(
       "Only a member of organization",
     );
@@ -882,6 +878,26 @@ describe("warm pools", () => {
       h.control.warmPoolService.getSetting(warmPoolId(RECIPE)),
     ).toMatchObject({ size: 1, orgId: h.team });
     await h.warm.settled();
+  });
+
+  test("any admin empties a pool, even in an org they are not in", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const admin2 = h.person("root2", h.adminsOrg, "owner");
+    // The console sends the pool's org along.
+    h.warm.setPool(admin2.id, ref, { size: 0, orgId: h.team });
+    expect(
+      h.control.warmPoolService.getSetting(warmPoolId(RECIPE)),
+    ).toMatchObject({ size: 0, orgId: h.team, updatedBy: admin2.id });
+    h.warm.setPool(admin2.id, ref, { size: 0 });
+    await h.warm.settled();
+    expect(h.rows()).toEqual([]);
+    // Still not a size above 0.
+    expect(() => h.warm.setPool(admin2.id, ref, { size: 1 })).toThrow(
+      "Only a member of organization",
+    );
+    await h.runtime.deletePrebuild(ref);
   });
 
   test("a setter removed from the pool's org loses the pool", async () => {
