@@ -61,6 +61,7 @@ import {
   defaultMemoryMb,
   defaultVcpus,
 } from "../../shared/lib/runtime-config.ts";
+import { ownedJobMetadata } from "../job-access.ts";
 import { composeSpawnSpec } from "./spawn-spec.ts";
 import type { ToolboxOps } from "./toolbox-ops.ts";
 
@@ -828,7 +829,12 @@ export class WarmPools {
       {
         kind: "prebuild",
         target: prebuildJobTarget(recipe),
-        metadata: { ...recipe.metadata, warmPool: poolId },
+        // The recipe's own labels minus the server-owned keys (an `owner`
+        // or `sandboxId` there would show the job to someone else).
+        metadata: {
+          ...ownedJobMetadata(undefined, recipe.metadata),
+          warmPool: poolId,
+        },
       },
       async (signal, onLog) => {
         try {

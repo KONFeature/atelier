@@ -272,6 +272,26 @@ describe("warm pools", () => {
     expect(h.runtime.getStatus(stale as string)).toBeUndefined();
   });
 
+  test("a re-bake job carries the recipe's labels, never server-owned keys", async () => {
+    const h = setup();
+    const recipe: PrebuildSpec = {
+      ...REPO_RECIPE,
+      metadata: { workspace: "app", owner: "u-mallory", sandboxId: "sb-x" },
+    };
+    const { ref } = await h.bake(h.admin, recipe);
+    await h.setPool(ref, 1);
+    h.head.value = "2".repeat(40);
+    h.clock.now += LOOKUP_TTL;
+    await h.warm.reconcile();
+    const [job] = rebakes(h);
+    expect(job?.metadata).toEqual({
+      workspace: "app",
+      warmPool: warmPoolId(recipe),
+    });
+    await h.settledJob(job?.id as string);
+    await h.warm.settled();
+  });
+
   test("the per-minute pass reuses a pool's recipe lookup for a few minutes", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin, REPO_RECIPE);
