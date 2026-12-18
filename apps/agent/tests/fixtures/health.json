@@ -3,5 +3,6 @@
   "version": "0.0.0",
   "uptime": 12.5,
   "configured": true,
-  "healthy": true
+  "healthy": true,
+  "features": ["exec-env"]
 }

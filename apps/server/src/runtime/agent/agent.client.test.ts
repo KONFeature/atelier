@@ -123,3 +123,75 @@ describe("AgentClient timeouts", () => {
     expect(hookPhaseTimeoutMs(3)).toBeGreaterThan(3 * 120_000);
   });
 });
+
+describe("AgentClient exec env", () => {
+  const EXEC = { exitCode: 0, stdout: "", stderr: "" };
+  const current = { status: "ok", uptime: 1, features: ["exec-env"] };
+  const SECRET = "tok-s3cret";
+
+  test("sends the per-call env to an agent that reports exec-env, asking /health once", async () => {
+    const { seen, client } = fakeAgent({ "/health": current, "/exec": EXEC });
+    const agent = client();
+    await agent.exec("sb1", "run", { env: { ENVIO_TOKEN: SECRET } });
+    await agent.exec("sb1", "run", { env: { ENVIO_TOKEN: SECRET } });
+    expect(seen.map((s) => s.path)).toEqual(["/health", "/exec", "/exec"]);
+    expect(seen[1]?.body).toMatchObject({ env: { ENVIO_TOKEN: SECRET } });
+  });
+
+  test("no env (or an empty one) skips the check and sends none", async () => {
+    const { seen, client } = fakeAgent({ "/exec": EXEC });
+    const agent = client();
+    await agent.exec("sb1", "run");
+    await agent.exec("sb1", "run", { env: {} });
+    expect(seen.map((s) => s.path)).toEqual(["/exec", "/exec"]);
+    expect(seen[1]?.body).not.toHaveProperty("env");
+  });
+
+  test("an agent without exec-env is refused before the command runs", async () => {
+    const { seen, client } = fakeAgent({
+      "/health": { status: "ok", uptime: 1, version: "3.1.0" },
+      "/exec": EXEC,
+    });
+    const err = await client()
+      .exec("sb1", "run", { env: { ENVIO_TOKEN: SECRET } })
+      .catch((e: unknown) => e);
+    expect(err).toMatchObject({ code: "AGENT_OUTDATED", statusCode: 409 });
+    expect((err as Error).message).toContain("3.1.0");
+    expect((err as Error).message).toContain("Rebuild its base image");
+    expect((err as Error).message).not.toContain(SECRET);
+    expect(seen.map((s) => s.path)).toEqual(["/health"]);
+  });
+
+  test("the check is re-asked once the compute is replaced", async () => {
+    const { seen, client } = fakeAgent({ "/health": current, "/exec": EXEC });
+    const agent = client();
+    await agent.exec("sb1", "run", { env: { A: "1" } });
+    agent.invalidatePodIp("sb1");
+    await agent.exec("sb1", "run", { env: { A: "1" } });
+    expect(seen.map((s) => s.path)).toEqual([
+      "/health",
+      "/exec",
+      "/health",
+      "/exec",
+    ]);
+  });
+
+  test("a bad or reserved name or a NUL value is refused, naming the variable, never the value", async () => {
+    const { seen, client } = fakeAgent({ "/health": current, "/exec": EXEC });
+    const agent = client();
+    for (const [name, value] of [
+      ["BAD-NAME", SECRET],
+      ["1ST", SECRET],
+      ["__ATELIER_ENV_NAMES", SECRET],
+      ["TOKEN", `${SECRET}\u0000`],
+    ] as const) {
+      const err = await agent
+        .exec("sb1", "run", { env: { [name]: value } })
+        .catch((e: unknown) => e);
+      expect(err).toMatchObject({ code: "VALIDATION_ERROR", statusCode: 400 });
+      expect((err as Error).message).toContain(name);
+      expect((err as Error).message).not.toContain(SECRET);
+    }
+    expect(seen).toEqual([]);
+  });
+});

@@ -9,6 +9,11 @@
  * `AGENT_BUILD_TIMEOUT_MS` + 30s, in seconds): change them together.
  */
 
+/** `GET /health` `features` entry (Rust: `router::FEATURES`) of an agent
+ * whose `POST /exec` honours a per-call `env`. An older agent would ignore
+ * the field, so the server refuses to send it there. */
+export const AGENT_FEATURE_EXEC_ENV = "exec-env";
+
 /** WS attach bridge port (Rust: `attach::ATTACH_PORT`). */
 export const AGENT_ATTACH_PORT = 9997;
 

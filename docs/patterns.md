@@ -115,8 +115,10 @@ throw new ValidationError("Invalid configuration");
 
 `SandboxError` subclasses (`NotFoundError`, `ForbiddenError`,
 `ResourceExhaustedError`, `UnauthorizedError`, `ConflictError`,
-`ValidationError`) map to HTTP responses in `apps/server/src/api/index.ts`
-through `.onError()`. MCP tools wrap handlers in `safeTool(name, handler)`,
+`ValidationError`) map to HTTP responses in
+`apps/server/src/api/error-handler.ts`. A request that fails its route schema
+is a 400 `VALIDATION_ERROR` whose message is the failing path and reason
+only, never the request body (it can carry secrets). MCP tools wrap handlers in `safeTool(name, handler)`,
 which turns them into tool errors and logs unexpected ones.
 
 ## Logging

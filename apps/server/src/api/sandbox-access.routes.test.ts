@@ -23,9 +23,13 @@ const ORG = "atelier.dev/org-id";
 let dataDir: string;
 let control: ControlContainer;
 let app: Elysia;
+/** The v1 routes behind the server's real error handler. */
+let appWithErrorHandler: Elysia;
 let server: ReturnType<Elysia["listen"]>;
 const users: Record<string, AuthUser> = {};
 const calls: string[] = [];
+/** What `POST /v1/sandboxes/:id/exec` handed the runtime. */
+const execRequests: unknown[] = [];
 
 /** id → labels of the fake runtime's sandboxes. */
 let labels: Record<
@@ -109,8 +113,9 @@ beforeAll(async () => {
         )
         .map(([id, l]) => ({ id, status: "running", ...l })),
     get: async (id: string) => ({ id, status: "running" }),
-    exec: async (id: string) => {
+    exec: async (id: string, req: unknown) => {
       calls.push(`exec:${id}`);
+      execRequests.push(req);
       return { exitCode: 0, stdout: "", stderr: "" };
     },
     destroy: async (id: string) => {
@@ -208,6 +213,10 @@ beforeAll(async () => {
     .use(createV1Routes(container))
     .use(createSessionsRoutes(container))
     .use(createControlRoutes(container)) as unknown as Elysia;
+  const { apiErrorHandler } = await import("./error-handler.ts");
+  appWithErrorHandler = new Elysia()
+    .use(apiErrorHandler)
+    .use(createV1Routes(container)) as unknown as Elysia;
   server = app.listen(0);
 });
 
@@ -281,6 +290,46 @@ describe("sandbox routes", () => {
       }
     });
   }
+
+  test("POST exec hands a per-call env to the runtime", async () => {
+    execRequests.length = 0;
+    const body = { command: "id", env: { ENVIO_TOKEN: "s3cret" } };
+    const res = await request(
+      "owner",
+      "POST",
+      "/v1/sandboxes/owned/exec",
+      body,
+    );
+    expect(res.status).toBe(200);
+    expect(execRequests).toEqual([body]);
+  });
+
+  test("a POST exec that fails validation names the field, never the body", async () => {
+    execRequests.length = 0;
+    const secret = "envio-s3cret-in-a-bad-request";
+    const res = await appWithErrorHandler.handle(
+      new Request("http://localhost/v1/sandboxes/owned/exec", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer tok-owner",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          command: "id",
+          timeoutMs: "soon",
+          env: { ENVIO_TOKEN: secret },
+        }),
+      }),
+    );
+    const body = await res.text();
+    expect(res.status).toBe(400);
+    expect(JSON.parse(body)).toEqual({
+      error: "VALIDATION_ERROR",
+      message: "/timeoutMs: Expected number",
+    });
+    expect(body).not.toContain(secret);
+    expect(execRequests).toEqual([]);
+  });
 
   test("a sandbox with no recorded owner or org is a 404 for everyone", async () => {
     for (const who of ["stranger", "owner", "member"]) {

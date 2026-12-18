@@ -9,6 +9,9 @@ export interface AgentHealth {
   /** Whether the spec's `primary` process is ready — the sandbox health gate.
    * True when there is no primary (liveness == health). */
   healthy?: boolean;
+  /** What the agent supports beyond the base routes (Rust:
+   * `router::FEATURES`, e.g. `exec-env`); absent on agents that predate it. */
+  features?: string[];
 }
 
 /** One hook command's outcome (agent `POST /hooks/{phase}`). */
