@@ -161,6 +161,9 @@ export class WarmPools {
   /** Booting warm sandboxes to destroy once their boot ends, with why: a
    * destroy mid-boot could miss the VM the boot is still creating. */
   private readonly destroyAfterBoot = new Map<string, string>();
+  /** Warm sandboxes a claim of this process is handing over: a `claiming`
+   * row outside it was left by a claim that ended badly. */
+  private readonly claimsInFlight = new Set<string>();
   /** Boots and destroys in flight (`settled` waits for them). */
   private readonly work = new Set<Promise<unknown>>();
   /** Consecutive failed warm boots per pool, of the warm key they had. */
@@ -384,6 +387,7 @@ export class WarmPools {
       return undefined;
     }
     const id = pick.sandboxId;
+    this.claimsInFlight.add(id);
     try {
       const created = await this.runtime.handOver(id, spec);
       this.control.warmPoolService.removeSandbox(id);
@@ -398,6 +402,7 @@ export class WarmPools {
       this.destroy(id, "failed claim");
       return undefined;
     } finally {
+      this.claimsInFlight.delete(id);
       void this.reconcile();
     }
   }
@@ -656,6 +661,7 @@ export class WarmPools {
         missing.delete(poolId);
       }
     }
+    this.sweepClaims();
     // Every warm sandbox counts against the cap until it is destroyed or
     // claimed, a `claiming` one included.
     const live = this.control.warmPoolService
@@ -686,6 +692,32 @@ export class WarmPools {
         total++;
         if (need <= 1) missing.delete(poolId);
         else missing.set(poolId, need - 1);
+      }
+    }
+  }
+
+  /** `claiming` rows no claim of this process holds (its hand-over failed
+   * and so did the destroy): dropped once the hand-over stored the
+   * claimer's spec (the sandbox is theirs, as `adopt` decides), else
+   * destroyed, as it may hold some of the claimer's credentials. */
+  private sweepClaims(): void {
+    for (const s of this.control.warmPoolService.listSandboxes()) {
+      const id = s.sandboxId;
+      if (
+        s.state !== "claiming" ||
+        this.claimsInFlight.has(id) ||
+        this.destroying.has(id)
+      ) {
+        continue;
+      }
+      const labels = this.runtime.getLabels(id);
+      if (
+        !labels ||
+        labels.metadata[SANDBOX_WARM_POOL_METADATA] === undefined
+      ) {
+        this.control.warmPoolService.removeSandbox(id);
+      } else {
+        this.destroy(id, "claim abandoned");
       }
     }
   }

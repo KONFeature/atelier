@@ -419,6 +419,43 @@ describe("warm pools", () => {
     for (const id of ids) expect(h.runtime.getStatus(id)).toBeUndefined();
   });
 
+  test("a failed hand-over whose destroy failed too is cleaned up by the next pass", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds() as [string];
+    h.runtime.handOver = async () => {
+      throw new Error("agent unreachable");
+    };
+    const destroy = h.runtime.destroy.bind(h.runtime);
+    let failDestroy = true;
+    h.runtime.destroy = async (id) => {
+      if (failDestroy) throw new Error("backend down");
+      return destroy(id);
+    };
+
+    const job = await h.ops.startCreate(agent, h.request());
+    expect(job.metadata?.sandboxId).not.toBe(warmId);
+    await h.settledJob(job.id);
+    await h.warm.settled();
+    // Left `claiming`, maybe with some of the claimer's files.
+    const row = h.control.warmPoolService
+      .listSandboxes()
+      .find((s) => s.sandboxId === warmId);
+    expect(row?.state).toBe("claiming");
+
+    failDestroy = false;
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.runtime.getStatus(warmId)).toBeUndefined();
+    expect(
+      h.control.warmPoolService
+        .listSandboxes()
+        .some((s) => s.sandboxId === warmId),
+    ).toBe(false);
+  });
+
   test("a restart adopts the running ones and cleans up the rest", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin);

@@ -289,7 +289,10 @@ restarts the idle clock. The `sandbox-create` job then names the claimed
 sandbox and succeeds at once, and `create_sandbox` answers its id with
 `status: "running"`. A recipe that needs a bake, a branch switch or clone,
 another key or a failed hand-over (the sandbox is destroyed) boots cold, as
-before. Hits and misses are logged with the reason.
+before. Hits and misses are logged with the reason. A `claiming` row that no
+claim in flight holds (its hand-over and then its destroy failed) is
+destroyed by the next pass, or dropped when the hand-over had stored the
+claimer's spec.
 
 **Triggers.** A pass runs after a setting change, a claim (the refill), a
 toolbox change, a successful `prebuild`, `toolbox-refresh` or `image-build`
