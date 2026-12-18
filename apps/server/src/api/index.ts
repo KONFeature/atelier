@@ -12,6 +12,7 @@ import type { ServerContainer } from "./container.ts";
 import { createControlRoutes } from "./control.routes.ts";
 import { apiErrorHandler } from "./error-handler.ts";
 import { healthRoutes } from "./health.routes.ts";
+import { longRequests } from "./long-requests.ts";
 import { createMcpRoutes } from "./mcp/index.ts";
 import { createOAuthRoutes } from "./oauth.routes.ts";
 import { createOAuthConsoleRoutes } from "./oauth-console.routes.ts";
@@ -73,6 +74,7 @@ export function createApp(container: ServerContainer) {
       }),
     )
     .use(apiErrorHandler)
+    .use(longRequests)
     .use(healthRoutes)
     .use(createAuthRoutes(container))
     .use(createV1Routes(container))
