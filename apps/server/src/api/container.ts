@@ -31,6 +31,7 @@ import {
 } from "../shared/lib/runtime-config.ts";
 import { SandboxOps } from "./app/sandbox-ops.ts";
 import { ToolboxOps } from "./app/toolbox-ops.ts";
+import { WarmPools } from "./app/warm-pools.ts";
 import { GitCredentialRefresher } from "./git-credential-refresh.ts";
 import { IdleReaper } from "./idle-reaper.ts";
 
@@ -91,23 +92,39 @@ export function createServerContainer() {
     store: new DrizzleTaskStore(),
   });
   const terminal = new TerminalService({ agent });
+  // The application layer under HTTP and MCP: the only place a request becomes
+  // runtime + control + jobs calls (routes and tools stay thin).
+  const toolboxOps = new ToolboxOps({
+    runtime,
+    control,
+    jobs,
+    // A toolbox change moves warm keys: the pools replace stale sandboxes.
+    onToolboxesChanged: () => void warmPools.reconcile(),
+  });
+  // Prebuild warm pools: sandboxes booted ahead for spawns to claim.
+  const warmPools = new WarmPools({
+    runtime,
+    control,
+    jobs,
+    toolboxes: toolboxOps,
+  });
   // Idle auto-pause: the operator's rule (control) over the runtime's
-  // activity clocks, blocked by ACP work in flight (sessions).
+  // activity clocks, blocked by ACP work in flight (sessions). A warm
+  // sandbox waits for a claim, idle by design: never paused.
   const idle = new IdleReaper({
     runtime,
     jobs,
     dispatch,
     policy: control.idlePolicyService,
+    isWarm: (id) => control.warmPoolService.isWarm(id),
   });
-  // The application layer under HTTP and MCP: the only place a request becomes
-  // runtime + control + jobs calls (routes and tools stay thin).
-  const toolboxOps = new ToolboxOps({ runtime, control, jobs });
   const sandboxOps = new SandboxOps({
     runtime,
     control,
     jobs,
     toolboxes: toolboxOps,
     idle,
+    warmPools,
   });
   const images = new ImageBuilderService({
     store: imageStore,
@@ -159,6 +176,7 @@ export function createServerContainer() {
     idle,
     sandboxOps,
     toolboxOps,
+    warmPools,
     gitCredentialRefresh,
   };
   return serverContainer;
@@ -177,5 +195,6 @@ export interface ServerContainer {
   idle: IdleReaper;
   sandboxOps: SandboxOps;
   toolboxOps: ToolboxOps;
+  warmPools: WarmPools;
   gitCredentialRefresh: GitCredentialRefresher;
 }

@@ -45,6 +45,9 @@ export interface IdleReaperDeps {
   jobs: Pick<JobService, "track" | "hasActiveFor">;
   dispatch: Pick<AgentDispatch, "workFor">;
   policy: Pick<IdlePolicyService, "rule" | "parseKeepAwake">;
+  /** A warm sandbox (booted for a prebuild's warm pool, unclaimed): idle by
+   * design, never paused. */
+  isWarm?: (id: string) => boolean;
   now?: () => number;
 }
 
@@ -92,7 +95,10 @@ export class IdleReaper {
       this.loggedDue.clear();
       return;
     }
-    const running = sandboxes.filter((s) => s.status === "running");
+    const isWarm = this.deps.isWarm ?? (() => false);
+    const running = sandboxes.filter(
+      (s) => s.status === "running" && !isWarm(s.id),
+    );
     await forEachLimit(running, POLL_CONCURRENCY, async (s) => {
       try {
         await this.reap(s.id, rule);

@@ -1,0 +1,374 @@
+/**
+ * Warm pools end to end (`warm-pools.test-support.ts`): the reconciler
+ * boots, replaces and destroys warm sandboxes, a spawn of the recipe claims
+ * one, and the leak controls hold.
+ */
+import {
+  afterAll,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  test,
+} from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { PrebuildSpec } from "@atelier/spec";
+
+// Production rules (a service account is never an admin), the admins being
+// the owners of the default org. Set before anything loads the config.
+process.env.ATELIER_SERVER_MODE = "production";
+process.env.ATELIER_DEFAULT_ORG = "wp-admins";
+
+const stores = await import("../../runtime/store.ts");
+const { useTestDatabase } = await import("../../runtime/test-database.ts");
+const { WarmPools, warmPoolId } = await import("./warm-pools.ts");
+const { IMAGE, RECIPE, warmPoolHarness } = await import(
+  "./warm-pools.test-support.ts"
+);
+
+let dataDir: string;
+beforeAll(async () => {
+  dataDir = await mkdtemp(join(tmpdir(), "atelier-warm-pools-"));
+  process.env.DATA_DIR = dataDir;
+});
+afterAll(async () => {
+  await rm(dataDir, { recursive: true, force: true });
+});
+beforeEach(() => useTestDatabase());
+
+const DAY = 24 * 60 * 60_000;
+const setup = warmPoolHarness;
+
+describe("warm pools", () => {
+  test("a recipe has no pool by default: no warm sandbox", async () => {
+    const h = setup();
+    await h.bake(h.admin);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows()).toEqual([]);
+    expect(h.warm.decorate(h.runtime.listPrebuilds())[0]?.warmPool).toBe(
+      undefined,
+    );
+  });
+
+  test("size 2 boots two warm sandboxes: unowned, unreachable, hidden", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 2);
+
+    expect(h.rows()).toHaveLength(2);
+    const member = h.person("member", h.team, "member");
+    const agent = h.bot("agent");
+    for (const id of h.warmIds()) {
+      expect(h.runtime.getStatus(id)).toBe("running");
+      const labels = h.runtime.getLabels(id);
+      expect(labels?.metadata["atelier.dev/owner-id"]).toBeUndefined();
+      expect(labels?.metadata["atelier.dev/warm-pool"]).toBe(
+        warmPoolId(RECIPE),
+      );
+      // It runs in the pool's org (its secrets), yet nobody reaches it.
+      expect(labels?.annotations["atelier.dev/org-id"]).toBe(h.team);
+      for (const user of [h.admin, member, agent]) {
+        expect(h.control.canAccessSandbox(user.id, labels ?? {})).toBe(false);
+      }
+      expect(h.ops.findNamed(agent.id, id)).toBeUndefined();
+      expect(h.control.warmPoolService.isWarm(id)).toBe(true);
+    }
+    expect(h.warm.decorate(h.runtime.listPrebuilds())[0]?.warmPool).toEqual({
+      size: 2,
+      target: 2,
+      ready: 2,
+      booting: 0,
+      orgId: h.team,
+    });
+  });
+
+  test("a spawn of the recipe claims a warm sandbox, then the pool refills", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 2);
+    const before = h.warmIds();
+    h.pushed.length = 0;
+    h.written.length = 0;
+
+    const job = await h.ops.startCreate(
+      agent,
+      h.request({ annotations: { "atelier.dev/name": "script-1" } }),
+    );
+    const id = job.metadata?.sandboxId as string;
+    // The job's sandbox is the claimed one, already running.
+    expect(before).toContain(id);
+    expect(job.metadata?.warmPool).toBe(warmPoolId(RECIPE));
+    expect(h.runtime.getStatus(id)).toBe("running");
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+
+    // Now the agent's: owner stamped everywhere access reads it.
+    const labels = h.runtime.getLabels(id);
+    expect(labels?.metadata).toEqual({
+      session: "s1",
+      "atelier.dev/owner-id": agent.id,
+    });
+    expect(labels?.annotations).toMatchObject({
+      "atelier.dev/name": "script-1",
+      "atelier.dev/owner-kind": "service",
+      "atelier.dev/org-id": h.team,
+    });
+    expect(h.control.canAccessSandbox(agent.id, labels ?? {})).toBe(true);
+    expect(h.control.canAccessSandbox(h.bot("other").id, labels ?? {})).toBe(
+      false,
+    );
+    expect(h.ops.findNamed(agent.id, "script-1")?.id).toBe(id);
+    // Its config and files were pushed for the claimer.
+    expect(h.pushed.map((p) => p.id)).toContain(id);
+    expect(h.written.some((w) => w.id === id)).toBe(true);
+    expect(h.control.warmPoolService.isWarm(id)).toBe(false);
+
+    // Refilled to two, without the claimed one.
+    await h.warm.settled();
+    expect(h.rows()).toHaveLength(2);
+    expect(h.warmIds()).not.toContain(id);
+  });
+
+  test("another spec (resources, a toolbox) boots cold", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds();
+
+    const job = await h.ops.startCreate(
+      agent,
+      h.request({ resources: { vcpus: 3 } }),
+    );
+    expect(job.metadata?.warmPool).toBeUndefined();
+    expect(job.metadata?.sandboxId).not.toBe(warmId);
+    expect((await h.settledJob(job.id)).status).toBe("succeeded");
+
+    const box = h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "extra",
+      description: "explicit only",
+      build: [],
+      paths: [],
+      files: [{ path: "/home/dev/.extra", content: "x" }],
+      autoInject: false,
+    });
+    await h.warm.settled();
+    const picked = await h.ops.startCreate(
+      h.admin,
+      h.request({ toolboxes: [`tb/${box.id}`], orgId: h.team }),
+    );
+    expect(picked.metadata?.warmPool).toBeUndefined();
+    await h.settledJob(picked.id);
+    expect(h.warmIds()).toEqual([warmId as string]);
+  });
+
+  test("a re-bake replaces the stale warm sandboxes", async () => {
+    const h = setup();
+    const recipe: PrebuildSpec = {
+      source: { image: IMAGE },
+      repos: [{ url: "https://github.com/acme/app", clonePath: "app" }],
+    };
+    const { ref } = await h.bake(h.admin, recipe);
+    await h.setPool(ref, 1);
+    const [stale] = h.warmIds();
+
+    // A push: the recipe's snapshot is stale, the reconciler bakes it.
+    h.head.value = "2".repeat(40);
+    await h.warm.reconcile();
+    const bake = h.jobs
+      .list()
+      .find((j) => j.kind === "prebuild" && j.metadata?.warmPool);
+    expect(bake).toBeDefined();
+    expect((await h.settledJob(bake?.id as string)).status).toBe("succeeded");
+    // A stale recipe boots nothing and keeps what it has meanwhile.
+    expect(h.warmIds()).toEqual([stale as string]);
+
+    await h.warm.reconcile();
+    await h.warm.settled();
+    const [fresh] = h.warmIds();
+    expect(h.warmIds()).toHaveLength(1);
+    expect(fresh).not.toBe(stale);
+    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+    const freshSource = (await h.runtime.get(fresh as string)).bootedFrom?.ref;
+    expect(freshSource).not.toBe(ref);
+  });
+
+  test("a toolbox change replaces the stale warm sandboxes", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const [stale] = h.warmIds();
+
+    // Every spawn in the org now gets this toolbox's file.
+    h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "notes",
+      description: "a note",
+      build: [],
+      paths: [],
+      files: [{ path: "/home/dev/.note", content: "hi" }],
+    });
+    await h.warm.settled();
+    const [fresh] = h.warmIds();
+    expect(h.warmIds()).toHaveLength(1);
+    expect(fresh).not.toBe(stale);
+    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+  });
+
+  test("size 0 destroys the pool's warm sandboxes", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 2);
+    const ids = h.warmIds();
+    await h.setPool(ref, 0);
+    expect(h.rows()).toEqual([]);
+    for (const id of ids) expect(h.runtime.getStatus(id)).toBeUndefined();
+  });
+
+  test("a restart adopts the running ones and cleans up the rest", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 3);
+    const [kept, died, halfClaimed] = h.warmIds() as [string, string, string];
+    // Its boot died with the server (`reconcileOnStartup` parks it in error).
+    new stores.DrizzleSandboxStore().update(died, { status: "error" });
+    // A claim was under way: it may hold some of the claimer's files.
+    h.control.warmPoolService.markClaiming(halfClaimed);
+
+    const restarted = new WarmPools({
+      runtime: h.runtime,
+      control: h.control,
+      jobs: h.jobs,
+      toolboxes: h.toolboxes,
+    });
+    await restarted.adopt();
+    await restarted.settled();
+
+    expect(h.runtime.getStatus(kept)).toBe("running");
+    expect(h.runtime.getStatus(died)).toBeUndefined();
+    expect(h.runtime.getStatus(halfClaimed)).toBeUndefined();
+    expect(h.warmIds()).toContain(kept);
+    expect(h.rows()).toHaveLength(3);
+  });
+
+  test("a claim that finished before the restart stays its owner's", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    const [id] = h.warmIds() as [string];
+    h.control.warmPoolService.markClaiming(id);
+    // The hand-over stored the claimer's spec; the row was not dropped yet.
+    const stored = new stores.DrizzleSandboxStore().get(id)?.spec;
+    if (!stored) throw new Error("no warm sandbox");
+    await h.runtime.handOver(id, {
+      ...stored,
+      metadata: { "atelier.dev/owner-id": agent.id },
+    });
+
+    const restarted = new WarmPools({
+      runtime: h.runtime,
+      control: h.control,
+      jobs: h.jobs,
+      toolboxes: h.toolboxes,
+    });
+    await restarted.adopt();
+    await restarted.settled();
+    expect(h.runtime.getStatus(id)).toBe("running");
+    expect(h.control.warmPoolService.isWarm(id)).toBe(false);
+  });
+
+  test("a pool unused for prebuild.warmPoolIdleDays empties until a spawn", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 2);
+    expect(h.rows()).toHaveLength(2);
+
+    h.clock.now += 8 * DAY;
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows()).toEqual([]);
+
+    // A cold spawn of the recipe makes it used again.
+    const job = await h.ops.startCreate(agent, h.request());
+    expect(job.metadata?.warmPool).toBeUndefined();
+    await h.settledJob(job.id);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows()).toHaveLength(2);
+  });
+
+  test("prebuild.warmPoolMaxTotal caps every pool together", async () => {
+    const h = setup();
+    const a = await h.bake(h.admin);
+    const b = await h.bake(h.admin, { ...RECIPE, build: ["make"] });
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 3);
+    await h.setPool(a.ref, 3);
+    await h.setPool(b.ref, 3);
+    expect(h.rows()).toHaveLength(3);
+    const poolB = warmPoolId({ ...RECIPE, build: ["make"] });
+    // The second pool got what the first left of the cap.
+    expect(h.rows().filter((s) => s.poolId === poolB).length).toBe(0);
+    h.control.serverConfigService.set("prebuild.warmPoolMaxTotal", 4);
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.rows().filter((s) => s.poolId === poolB).length).toBe(1);
+  });
+
+  test("a declared warmPool is saved for the recipe's creator or an admin only", async () => {
+    const h = setup();
+    const creator = h.bot("creator");
+    const poolId = warmPoolId(RECIPE);
+
+    // The creator's first spawn bakes the recipe and saves its pool.
+    const first = await h.ops.startCreate(
+      creator,
+      h.request({ prebuild: { ...RECIPE, warmPool: 1 } }),
+    );
+    expect((await h.settledJob(first.id)).status).toBe("succeeded");
+    expect(h.control.warmPoolService.getSetting(poolId)).toMatchObject({
+      size: 1,
+      orgId: h.team,
+      updatedBy: creator.id,
+    });
+
+    // Anyone else's value is ignored, not an error.
+    const other = await h.ops.startCreate(
+      h.bot("other"),
+      h.request({ prebuild: { ...RECIPE, warmPool: 3 } }),
+    );
+    expect((await h.settledJob(other.id)).status).toBe("succeeded");
+    expect(h.control.warmPoolService.getSetting(poolId)?.size).toBe(1);
+
+    // An admin's explicit bake saves it.
+    const bake = h.ops.startPrebuild(h.admin, { ...RECIPE, warmPool: 2 });
+    expect((await h.settledJob(bake.id)).status).toBe("succeeded");
+    expect(h.control.warmPoolService.getSetting(poolId)?.size).toBe(2);
+    await h.warm.settled();
+  });
+
+  test("concurrent spawns never claim the same warm sandbox", async () => {
+    const h = setup();
+    const agent = h.bot("agent");
+    const { ref } = await h.bake(agent);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds();
+
+    const jobs = await Promise.all([
+      h.ops.startCreate(agent, h.request()),
+      h.ops.startCreate(agent, h.request()),
+    ]);
+    const claimed = jobs.filter((j) => j.metadata?.warmPool);
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0]?.metadata?.sandboxId).toBe(warmId);
+    const ids = jobs.map((j) => j.metadata?.sandboxId);
+    expect(new Set(ids).size).toBe(2);
+    for (const job of jobs) {
+      expect((await h.settledJob(job.id)).status).toBe("succeeded");
+    }
+    await h.warm.settled();
+  });
+});

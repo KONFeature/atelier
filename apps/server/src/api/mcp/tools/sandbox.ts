@@ -365,7 +365,8 @@ export function registerSandboxTools(
       title: "Create sandbox",
       description:
         "Start booting a sandbox and return at once `{id, status: " +
-        "'creating', jobId}` (a minute or more to boot). Then `get_sandbox` " +
+        "'creating', jobId}` (a minute or more to boot; `running` at once " +
+        "when a warm sandbox of the `prebuild` was ready). Then `get_sandbox` " +
         "with `waitSeconds` and `until=running` (with the Tasks extension " +
         "you get a task to follow instead). Pass `name` to make a " +
         "retry safe: your existing sandbox with that name is returned " +
@@ -492,13 +493,14 @@ export function registerSandboxTools(
           },
           "CreateSandboxRequest",
         );
-        const job = sandboxOps.startCreate(user, body);
+        const job = await sandboxOps.startCreate(user, body);
         return answer(
           ctx,
           job.id,
           text({
             id: job.metadata?.sandboxId,
-            status: "creating",
+            // A claimed warm sandbox (its job names the pool) already runs.
+            status: job.metadata?.warmPool ? "running" : "creating",
             jobId: job.id,
           }),
         );

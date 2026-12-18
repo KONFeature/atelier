@@ -23,9 +23,9 @@ const SANDBOX_TARGET_KINDS = new Set<JobRecord["kind"]>([
   "sandbox-destroy",
 ]);
 
-/** Job metadata a caller's own input must never set (`owner`, and the
- * sandbox links that widen who sees the job). */
-const SERVER_OWNED_METADATA = ["owner", "sandboxId", "forkOf"];
+/** Job metadata a caller's own input must never set (`owner`, the sandbox
+ * links that widen who sees the job, and the warm pool a job works for). */
+const SERVER_OWNED_METADATA = ["owner", "sandboxId", "forkOf", "warmPool"];
 
 /** The job metadata for a user-initiated dispatch: the caller's own opaque
  * `metadata` (a recipe's labels) with the server-owned keys dropped, then

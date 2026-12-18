@@ -15,6 +15,7 @@ import {
   PrebuildSpecSchema,
   ResumeRequestSchema,
   SANDBOX_NAME_ANNOTATION,
+  SetPrebuildWarmPoolRequestSchema,
   SurfacePortsSchema,
   SurfaceProcessesSchema,
   type ToolsetBuildRequest,
@@ -86,7 +87,8 @@ function ownerFilter(owner: string | undefined, userId: string) {
 }
 
 export function createV1Routes(container: ServerContainer) {
-  const { runtime, control, jobs, idle, sandboxOps, toolboxOps } = container;
+  const { runtime, control, jobs, idle, sandboxOps, toolboxOps, warmPools } =
+    container;
   const authPlugin = createAuthPlugin(control);
   const jobAccess = createJobAccess(container);
 
@@ -255,10 +257,12 @@ export function createV1Routes(container: ServerContainer) {
       // A recipe's env values and file contents can be literal secrets: only
       // its creator and server admins read them.
       .get("/prebuilds", ({ user }) =>
-        runtime.listPrebuilds({
-          userId: user.id,
-          admin: control.defaultOrg.isServerAdmin(user.id),
-        }),
+        warmPools.decorate(
+          runtime.listPrebuilds({
+            userId: user.id,
+            admin: control.defaultOrg.isServerAdmin(user.id),
+          }),
+        ),
       )
       .post(
         "/prebuilds",
@@ -292,6 +296,19 @@ export function createV1Routes(container: ServerContainer) {
             processes: t.Optional(SurfaceProcessesSchema),
             ports: t.Optional(SurfacePortsSchema),
           }),
+        },
+      )
+      // The warm pool of the prebuild's recipe (server admins): how many
+      // sandboxes of it stay booted for spawns to claim, and their org.
+      .put(
+        "/prebuilds/:ref/warm-pool",
+        ({ params, body, user }) => {
+          control.defaultOrg.requireServerAdmin(user.id);
+          return warmPools.setPool(user.id, params.ref, body);
+        },
+        {
+          params: t.Object({ ref: t.String() }),
+          body: SetPrebuildWarmPoolRequestSchema,
         },
       )
       .delete(
@@ -361,8 +378,8 @@ export function createV1Routes(container: ServerContainer) {
       // behind a build.
       .post(
         "/sandboxes",
-        ({ body, user, set }) => {
-          const job = sandboxOps.startCreate(
+        async ({ body, user, set }) => {
+          const job = await sandboxOps.startCreate(
             user,
             body as CreateSandboxRequest,
           );

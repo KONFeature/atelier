@@ -108,11 +108,13 @@ function harness(config: Record<string, unknown> = {}) {
     hasActiveFor: () => state.jobActive,
   };
   const dispatch = { workFor: () => state.work };
+  const warm = new Set<string>();
   const reaper = new IdleReaper({
     runtime: runtime as never,
     jobs: jobs as never,
     dispatch,
     policy,
+    isWarm: (id) => warm.has(id),
     now: () => clock.now,
   });
   const add = (id: string, status: SandboxStatus = "running") =>
@@ -132,6 +134,7 @@ function harness(config: Record<string, unknown> = {}) {
     state,
     values,
     add,
+    warm,
   };
 }
 
@@ -149,6 +152,18 @@ describe("IdleReaper.tick", () => {
     expect(
       h.sandboxes.get("idle")?.annotations[SANDBOX_IDLE_PAUSED_ANNOTATION],
     ).toBe(new Date(T0 + 121 * MIN).toISOString());
+  });
+
+  test("a warm sandbox is never polled nor paused", async () => {
+    const h = harness();
+    h.add("warm");
+    h.add("idle");
+    h.warm.add("warm");
+    h.clock.now = T0 + 300 * MIN;
+    await h.reaper.tick();
+    expect(h.calls).not.toContain("poll:warm");
+    expect(h.sandboxes.get("warm")?.status).toBe("running");
+    expect(h.sandboxes.get("idle")?.status).toBe("paused");
   });
 
   test("observe polls but never pauses; off doesn't even poll", async () => {

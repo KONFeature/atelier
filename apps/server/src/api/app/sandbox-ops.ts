@@ -24,9 +24,9 @@ import {
   prebuildJobTarget,
   prebuildRepoFor,
   type ResumeRequest,
-  runtimeSurfaceOf,
   SANDBOX_NAME_ANNOTATION,
   SANDBOX_ORG_ANNOTATION,
+  SANDBOX_WARM_POOL_METADATA,
   type SandboxSpec,
   type SnapshotRef,
 } from "@atelier/spec";
@@ -51,7 +51,6 @@ import {
 import type { IdleReaper } from "../idle-reaper.ts";
 import { ownedJobMetadata } from "../job-access.ts";
 import { requireSourceAccess } from "../sandbox-guard.ts";
-import { spawnSurface } from "../spawn-surface.ts";
 import {
   planBranchSwitch,
   planRepoClone,
@@ -60,12 +59,9 @@ import {
   repoSetupLabel,
   runRepoSetup,
 } from "./repo-setup.ts";
-import {
-  type ToolboxOps,
-  toolboxHarness,
-  toolboxSurface,
-  withToolboxFiles,
-} from "./toolbox-ops.ts";
+import { composeSpawnSpec } from "./spawn-spec.ts";
+import type { ToolboxOps } from "./toolbox-ops.ts";
+import { type WarmPools, warmPoolId } from "./warm-pools.ts";
 
 const log = createChildLogger("sandbox-ops");
 
@@ -76,6 +72,10 @@ const RETRY_COOLDOWN_MS = 30_000;
 
 /** How long an operation on a paused sandbox waits for its resume. */
 const OP_RESUME_WAIT_MS = 120_000;
+
+/** How long a spawn's warm fast path may spend resolving its spec (a cache
+ * hit takes well under a second; past this, it boots cold). */
+const CLAIM_RESOLVE_MS = 10_000;
 
 /** The caller of an operation (the authenticated user). */
 export interface SandboxActor {
@@ -91,8 +91,22 @@ export interface SandboxOpsDeps {
   jobs: JobService;
   toolboxes: ToolboxOps;
   idle: Pick<IdleReaper, "setKeepAwake">;
+  /** Prebuild warm pools: a spawn claims a warm sandbox when one matches.
+   * Absent: every spawn boots. */
+  warmPools?: WarmPools;
   /** The clock of the wake retry cooldown (tests drive it). */
   now?: () => number;
+}
+
+/** A spawn's spec, resolved to what the runtime boots. */
+interface ResolvedSpawn {
+  spec: SandboxSpec;
+  /** A branch switch or clone to run before the processes start. */
+  repoSetup?: RepoSetup;
+  warnings: string[];
+  /** The recipe the spawn named or the server picked for its `repo`. */
+  prebuild?: PrebuildSpec;
+  orgId?: string;
 }
 
 /** A short, human label for a sandbox-create job's queue row — the spec's
@@ -234,6 +248,7 @@ export class SandboxOps {
   private readonly jobs: JobService;
   private readonly toolboxes: ToolboxOps;
   private readonly idle: Pick<IdleReaper, "setKeepAwake">;
+  private readonly warmPools: WarmPools | undefined;
   /** When a wake-up resume of a sandbox last ended without the sandbox
    * running (the retry cooldown); cleared once one succeeds. */
   private readonly lastWake = new Map<string, number>();
@@ -245,6 +260,7 @@ export class SandboxOps {
     this.jobs = deps.jobs;
     this.toolboxes = deps.toolboxes;
     this.idle = deps.idle;
+    this.warmPools = deps.warmPools;
     this.now = deps.now ?? Date.now;
   }
 
@@ -262,16 +278,20 @@ export class SandboxOps {
    * detail page and shows its loading state (the `creating` record lands a
    * moment later, once source resolution completes). Unpooled so a spawn
    * never waits behind a build.
+   *
+   * A spawn of a prebuild recipe with a ready warm sandbox first tries to
+   * claim it (`claimWarm`): then the job's sandbox is the claimed one,
+   * already running, and the job succeeds at once.
    */
-  startCreate(user: SandboxActor, req: CreateSandboxRequest): JobRecord {
+  async startCreate(
+    user: SandboxActor,
+    req: CreateSandboxRequest,
+  ): Promise<JobRecord> {
     const { options, run } = this.prepareCreate(user, req);
-    return this.jobs.dispatch(options, (_signal, onLog) => run(onLog));
-  }
-
-  /** `startCreate`, awaited (MCP): resolves once the sandbox is up. */
-  create(user: SandboxActor, req: CreateSandboxRequest) {
-    const { options, run } = this.prepareCreate(user, req);
-    return this.jobs.track(options, (_signal, onLog) => run(onLog));
+    const claimed = await this.claimWarm(user, req, options);
+    return (
+      claimed ?? this.jobs.dispatch(options, (_signal, onLog) => run(onLog))
+    );
   }
 
   private prepareCreate(user: SandboxActor, req: CreateSandboxRequest) {
@@ -290,7 +310,7 @@ export class SandboxOps {
           sandboxId: id,
           owner: user.id,
           ...(name ? { name } : {}),
-        },
+        } as Record<string, string>,
         unpooled: true,
       },
       run: (onLog: (msg: string) => void) =>
@@ -299,17 +319,103 @@ export class SandboxOps {
   }
 
   /**
-   * Resolve the caller's org, apply toolbox auto-inject + explicit selectors,
-   * run the enrichment seam, merge toolbox-contributed processes/ports, and
-   * boot. The spec the runtime stores keeps its `$secret` refs: they are
+   * The warm fast path of a spawn: when the recipe it names (an inline
+   * `prebuild`, or the prebuild a `source.snapshot` is) has a ready warm
+   * sandbox, resolve the spawn's whole spec without baking, within
+   * `CLAIM_RESOLVE_MS`, and claim the warm sandbox whose key matches. The
+   * job is then a record of the claim (its `sandboxId` the claimed one,
+   * succeeded at once). Anything else is a miss, logged with its reason, and
+   * the spawn boots cold as usual: a recipe that needs a bake, a branch
+   * switch or clone, another key (resources, toolboxes, org, env, files).
+   */
+  private async claimWarm(
+    user: SandboxActor,
+    req: CreateSandboxRequest,
+    options: ReturnType<SandboxOps["prepareCreate"]>["options"],
+  ): Promise<JobRecord | undefined> {
+    const { warmPools } = this;
+    if (!warmPools || req.repo) return undefined;
+    const recipe =
+      req.prebuild ??
+      ("snapshot" in req.source
+        ? this.runtime.prebuildSpec(req.source.snapshot)
+        : undefined);
+    if (!recipe) return undefined;
+    const poolId = warmPoolId(recipe);
+    if (!warmPools.hasReady(poolId)) return undefined;
+    let resolved: ResolvedSpawn | undefined;
+    try {
+      const outcome = await settledWithin(
+        this.resolveSpawn(user, req, () => {}, { bake: false }),
+        CLAIM_RESOLVE_MS,
+      );
+      if (!outcome.settled) {
+        log.info(
+          { poolId, reason: "spec resolution too slow" },
+          "warm pool miss",
+        );
+        return undefined;
+      }
+      resolved = outcome.value;
+    } catch (err) {
+      log.info(
+        { poolId, err, reason: "spec resolution failed" },
+        "warm pool miss",
+      );
+      return undefined;
+    }
+    if (!resolved || resolved.repoSetup) {
+      log.info(
+        { poolId, reason: resolved ? "repo setup" : "needs a bake" },
+        "warm pool miss",
+      );
+      return undefined;
+    }
+    const created = await warmPools.claim(poolId, resolved.spec);
+    if (!created) return undefined;
+    warmPools.saveDeclared(user.id, resolved.prebuild, resolved.orgId);
+    return this.jobs.dispatch(
+      {
+        ...options,
+        metadata: {
+          ...options.metadata,
+          sandboxId: created.id,
+          warmPool: poolId,
+        },
+      },
+      async (_signal, onLog) => {
+        onLog(`claimed warm sandbox ${created.id}`);
+        return created;
+      },
+    );
+  }
+
+  /**
+   * Resolve a spawn's spec, all the way to what the runtime boots: the
+   * caller's org, the `repo` plan, the prebuild recipe (resolved to its
+   * snapshot: a cache hit, else a bake, or with `bake: false` nothing), then
+   * `composeSpawnSpec` (toolboxes, enrichment with the caller as owner, the
+   * runtime surface, the org). The spec keeps its `$secret` refs: they are
    * resolved at every boot.
    */
-  private async createForUser(
+  private resolveSpawn(
     user: SandboxActor,
     body: CreateSandboxRequest,
-    id: string,
     onProgress: (msg: string) => void,
-  ) {
+    options: { bake: true },
+  ): Promise<ResolvedSpawn>;
+  private resolveSpawn(
+    user: SandboxActor,
+    body: CreateSandboxRequest,
+    onProgress: (msg: string) => void,
+    options: { bake: false },
+  ): Promise<ResolvedSpawn | undefined>;
+  private async resolveSpawn(
+    user: SandboxActor,
+    body: CreateSandboxRequest,
+    onProgress: (msg: string) => void,
+    { bake }: { bake: boolean },
+  ): Promise<ResolvedSpawn | undefined> {
     const { runtime, control } = this;
     // The body is a spec plus the high-level references the caller picked
     // (`toolboxes` selectors, a `prebuild` recipe, a `repo`); strip them so
@@ -328,10 +434,13 @@ export class SandboxOps {
     const orgId = resolveOrgId(control, user.id, requestedOrgId);
     // `resources` is optional on the request (each field too): fill the gaps
     // from the server's defaults so the runtime always sees a complete spec.
-    // The owner-id metadata and the org annotation are server-owned (access
-    // rule): enrichment sets the owner and the resolved org is applied below,
-    // so a caller-supplied value never survives.
-    const callerMetadata = withoutKey(metadata, OWNER_ID_METADATA);
+    // The owner-id and warm-pool metadata and the org annotation are
+    // server-owned (access rule): enrichment sets the owner and the resolved
+    // org is applied below, so a caller-supplied value never survives.
+    const callerMetadata = withoutKey(
+      withoutKey(metadata, OWNER_ID_METADATA),
+      SANDBOX_WARM_POOL_METADATA,
+    );
     const callerAnnotations = withoutKey(annotations, SANDBOX_ORG_ANNOTATION);
     let spec: SandboxSpec = {
       ...specFields,
@@ -408,8 +517,10 @@ export class SandboxOps {
       // feed, bounded by `jobs.concurrency`, cancellable); if the fresh build
       // fails the spawn falls back to the recipe's last good one.
       const recipe = prebuild;
+      const cached = await runtime.cachedPrebuild(recipe, options);
+      if (!cached && !bake) return undefined;
       const snapshot: SnapshotRef & { warning?: string } =
-        (await runtime.cachedPrebuild(recipe, options)) ??
+        cached ??
         (await this.jobs.dispatchAndWait(
           {
             kind: "prebuild",
@@ -430,73 +541,54 @@ export class SandboxOps {
       spec = { ...spec, source: { snapshot: snapshot.ref } };
     }
     if (selectors.length > 0) onProgress("resolving toolboxes…");
-    // The org's auto-inject toolboxes, then the picked ones. Their files are
-    // merged into the spec BEFORE enrichment; the spec's own file at the same
-    // path wins.
-    const { refs: toolboxRefs, applied } = await this.toolboxes.resolveForSpawn(
-      { orgId, userId: user.id, selectors, toolsets: spec.toolsets ?? [] },
-    );
-    const enriched = control.enrichSpec(withToolboxFiles(spec, applied), {
-      toolboxHarnessId: toolboxHarness(applied),
-      owner: {
-        id: user.id,
-        username: user.username,
-        email: user.email,
-        kind: user.kind,
-      },
-    });
-    // Dedupe materialized refs (a toolbox can be both auto-injected and
-    // picked) so the agent never extracts the same artifact twice.
-    const seen = new Set<string>();
-    const toolsets = [...toolboxRefs, ...(enriched.toolsets ?? [])].filter(
-      (t) => {
-        if (seen.has(t.ref)) return false;
-        seen.add(t.ref);
-        return true;
+    const composed = await composeSpawnSpec(
+      { runtime, control, toolboxes: this.toolboxes },
+      {
+        spec,
+        orgId,
+        userId: user.id,
+        selectors,
+        prebuild,
+        owner: {
+          id: user.id,
+          username: user.username,
+          email: user.email,
+          kind: user.kind,
+        },
       },
     );
-    // The runtime surface: the prebuild's dev servers, then the toolboxes'
-    // tools, then the spec's own (see `spawnSurface` for who wins). A recipe
-    // that declares dev servers brings its own; otherwise they're the stored
-    // recipe's current ones, so a copied recipe or a pinned snapshot never
-    // misses dev servers edited since.
-    const declared = prebuild ? runtimeSurfaceOf(prebuild) : {};
-    const surface = spawnSurface({
-      prebuild:
-        declared.processes || declared.ports
-          ? declared
-          : "snapshot" in spec.source
-            ? runtime.prebuildSurface(spec.source.snapshot)
-            : undefined,
-      toolboxes: toolboxSurface(applied),
-      own: enriched,
-    });
-    if (surface.shadowed.length > 0) {
+    if (composed.shadowed.length > 0) {
       log.warn(
-        { id, shadowed: surface.shadowed },
+        { user: user.id, shadowed: composed.shadowed },
         "toolbox entries replace same-name prebuild processes/ports",
       );
     }
-    const withToolboxes: SandboxSpec = {
-      ...enriched,
-      toolsets,
-      processes: surface.processes,
-      ports: surface.ports,
-      ...(orgId
-        ? {
-            annotations: {
-              ...enriched.annotations,
-              [SANDBOX_ORG_ANNOTATION]: orgId,
-            },
-          }
-        : {}),
-    };
+    return { spec: composed.spec, repoSetup, warnings, prebuild, orgId };
+  }
+
+  /**
+   * Resolve the spawn (baking its prebuild if needed), record it on its
+   * recipe's warm pool, and boot.
+   */
+  private async createForUser(
+    user: SandboxActor,
+    body: CreateSandboxRequest,
+    id: string,
+    onProgress: (msg: string) => void,
+  ) {
+    const { runtime } = this;
+    const resolved = await this.resolveSpawn(user, body, onProgress, {
+      bake: true,
+    });
+    const { spec, warnings, prebuild, orgId } = resolved;
+    this.warmPools?.noteSpawn(spec);
+    this.warmPools?.saveDeclared(user.id, prebuild, orgId);
     // The repo is switched or cloned before any process starts, so neither
     // the dev servers nor an agent ever see the wrong tree. Its steps run
     // once the sandbox is up.
-    const plan = repoSetup;
+    const plan = resolved.repoSetup;
     const checkout = { ready: false };
-    const created = await runtime.create(withToolboxes, {
+    const created = await runtime.create(spec, {
       id,
       onProgress,
       ...(plan
@@ -644,7 +736,7 @@ export class SandboxOps {
               email: user.email,
               kind: user.kind,
             },
-            body.metadata,
+            withoutKey(body.metadata, SANDBOX_WARM_POOL_METADATA),
           ),
         }),
       },
@@ -797,8 +889,8 @@ export class SandboxOps {
         target: prebuildJobTarget(spec),
         metadata: ownedJobMetadata(user.id, spec.metadata),
       },
-      async (signal, log) =>
-        this.runtime.prebuild(spec, {
+      async (signal, log) => {
+        const snapshot = await this.runtime.prebuild(spec, {
           force: options.force === true,
           // Resolved in the job: an App token mint is a network call.
           githubToken: await this.control.gitCredentials.token(user.id),
@@ -809,7 +901,18 @@ export class SandboxOps {
           // by the recipe's creator or a server admin only.
           saveSurface: true,
           surfaceAdmin,
-        }),
+        });
+        // Same rule for a declared warm pool, once the recipe has a creator.
+        // Its sandboxes run in the org the caller would spawn in.
+        if (spec.warmPool !== undefined) {
+          this.warmPools?.saveDeclared(
+            user.id,
+            spec,
+            resolveOrgId(this.control, user.id),
+          );
+        }
+        return snapshot;
+      },
     );
   }
 

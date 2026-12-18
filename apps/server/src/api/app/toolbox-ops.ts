@@ -44,6 +44,10 @@ export interface ToolboxOpsDeps {
   runtime: RuntimeService;
   control: ControlContainer;
   jobs: JobService;
+  /** Called after anything that changes what a spawn's toolboxes resolve
+   * to (a toolbox created, edited or deleted, a version pinned or
+   * published): the warm pools re-check their sandboxes. */
+  onToolboxesChanged?: () => void;
 }
 
 /** What a spawn applies from its toolboxes. */
@@ -117,11 +121,13 @@ export class ToolboxOps {
   private readonly runtime: RuntimeService;
   private readonly control: ControlContainer;
   private readonly jobs: JobService;
+  private readonly changed: () => void;
 
   constructor(deps: ToolboxOpsDeps) {
     this.runtime = deps.runtime;
     this.control = deps.control;
     this.jobs = deps.jobs;
+    this.changed = deps.onToolboxesChanged ?? (() => {});
   }
 
   /** The slice of the container the sandbox access guards read. */
@@ -153,22 +159,27 @@ export class ToolboxOps {
    * bare, never throw); a selected toolbox must belong to an org the caller is
    * in. A toolbox without `paths` (process-only, files-only) produces no
    * toolset but is still applied. A single toolbox's build failure is logged
-   * and skipped, never fails the spawn.
+   * and skipped, never fails the spawn. Without a `userId` (a warm pool's
+   * boot, which has no caller) only the org's auto-inject toolboxes apply.
    */
   async resolveForSpawn(input: {
     orgId?: string;
-    userId: string;
+    userId?: string;
     selectors: string[];
     toolsets: ToolsetRef[];
   }): Promise<SpawnToolboxes> {
     const { toolboxService, orgMemberService } = this.control;
+    const { userId } = input;
     const autoInject = input.orgId
       ? toolboxService.listAutoInject(input.orgId)
       : [];
     const selected = input.selectors.flatMap((selector) => {
       const config = this.forRef(selector);
       if (!config) return [];
-      orgMemberService.requireMembership(config.orgId, input.userId);
+      if (userId === undefined) {
+        throw new ValidationError("toolbox selectors need a caller");
+      }
+      orgMemberService.requireMembership(config.orgId, userId);
       return [config];
     });
     // The caller's explicit toolsets are already materialized by the spec;
@@ -177,7 +188,9 @@ export class ToolboxOps {
     const explicit = input.toolsets.flatMap(({ ref }) => {
       const config = this.forRef(ref);
       const member =
-        config && orgMemberService.getMembership(config.orgId, input.userId);
+        config &&
+        userId !== undefined &&
+        orgMemberService.getMembership(config.orgId, userId);
       return config && member ? [config] : [];
     });
 
@@ -321,6 +334,7 @@ export class ToolboxOps {
     // The source is built over at every spawn: check it now, as the writer.
     requireSourceAccess(this.guard, userId, input.source);
     const created = this.control.toolboxService.create(orgId, input);
+    this.changed();
     const autoInjectCount =
       this.control.toolboxService.listAutoInject(orgId).length;
     if (autoInjectCount > TOOLBOX_SOFT_CAP) {
@@ -335,12 +349,15 @@ export class ToolboxOps {
   update(userId: string, id: string, patch: ToolboxConfigPatch): ToolboxConfig {
     this.authorize(userId, id);
     requireSourceAccess(this.guard, userId, patch.source);
-    return this.control.toolboxService.update(id, patch);
+    const updated = this.control.toolboxService.update(id, patch);
+    this.changed();
+    return updated;
   }
 
   delete(userId: string, id: string): void {
     this.authorize(userId, id);
     this.control.toolboxService.delete(id);
+    this.changed();
   }
 
   // ── versions ───────────────────────────────────────────────────────────
@@ -452,6 +469,7 @@ export class ToolboxOps {
     const toolbox = this.authorize(userId, id);
     if (versionId === null) {
       this.control.toolboxService.setActiveVersionId(toolbox.id, null);
+      this.changed();
       return null;
     }
     const version = this.versionOf(toolbox, versionId);
@@ -461,6 +479,7 @@ export class ToolboxOps {
       );
     }
     this.control.toolboxService.setActiveVersionId(toolbox.id, version.id);
+    this.changed();
     return version.id;
   }
 
@@ -478,6 +497,7 @@ export class ToolboxOps {
       { toolboxId: toolbox.id, versionId: version.id, ref: version.ref },
       "toolbox version published",
     );
+    this.changed();
     return { versionId: version.id, private: entry.private === true };
   }
 

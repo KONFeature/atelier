@@ -125,6 +125,15 @@ export function startScheduler(container: ServerContainer): void {
     }),
   );
 
+  // Warm pools (docs/architecture.md): the safety net behind the event
+  // triggers. Destroys warm sandboxes gone stale (a re-bake, a toolbox
+  // change) or idle past `prebuild.warmPoolIdleDays`, and boots the missing
+  // ones.
+  Bun.cron(
+    "* * * * *",
+    guarded("warm pool reconcile", () => container.warmPools.reconcile()),
+  );
+
   // Scheduled toolbox refreshes (docs/toolbox-versions.md section 10): start
   // a refresh job for every toolbox whose cron schedule is due. The tick only
   // dispatches (the jobs pool runs the pods), so it stays short.

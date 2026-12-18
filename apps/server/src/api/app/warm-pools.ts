@@ -1,0 +1,725 @@
+/**
+ * Warm pools (docs/architecture.md "Warm pools"): per prebuild recipe, a
+ * number of sandboxes booted ahead of any request, so a spawn of that recipe
+ * takes one in a second or two instead of booting.
+ *
+ *  - A pool is a setting of the recipe (`prebuildRecipeKey`, hashed to a
+ *    pool id): a size and the org its sandboxes run in. A server admin sets
+ *    it, or the recipe declares `warmPool` in a call by its creator or an
+ *    admin.
+ *  - The reconciler keeps that many warm sandboxes booted: the recipe's
+ *    current snapshot (never baked here: a stale recipe gets the normal
+ *    prebuild job), the org's auto-inject toolboxes, default resources, and
+ *    no owner. Each records its warm key, a hash of everything a claim
+ *    cannot change once booted; a sandbox whose key no longer matches (a
+ *    re-bake, a toolbox change, another default size) is replaced.
+ *  - A spawn whose fully resolved spec has the key of a ready warm sandbox
+ *    claims it (`claim`): the sandbox is handed over to the requester's spec
+ *    (owner, name, metadata, env, files) instead of a cold boot.
+ *  - Warm sandboxes are reachable by nobody (control/sandbox-access.ts),
+ *    hidden from every list, never idle-paused, adopted after a restart.
+ *  - Leak control: a pool is only filled while its recipe was spawned within
+ *    `prebuild.warmPoolIdleDays`, and every pool together is capped by
+ *    `prebuild.warmPoolMaxTotal`.
+ *
+ * Lives in api/app because a warm boot needs the same spec resolution as a
+ * spawn (control's toolboxes and enrichment, the runtime's prebuilds).
+ */
+import { createHash } from "node:crypto";
+import {
+  type CreateSandboxResponse,
+  canonicalJson,
+  type JobRecord,
+  type PrebuildRecord,
+  type PrebuildSpec,
+  type PrebuildWarmPool,
+  prebuildJobTarget,
+  prebuildRecipeKey,
+  SANDBOX_ORG_ANNOTATION,
+  SANDBOX_WARM_POOL_METADATA,
+  type SandboxSpec,
+  type SetPrebuildWarmPoolRequest,
+} from "@atelier/spec";
+import type {
+  ControlContainer,
+  WarmPoolSetting,
+  WarmSandbox,
+} from "../../control/index.ts";
+import type { JobService, RuntimeService } from "../../runtime/index.ts";
+import { NotFoundError, ValidationError } from "../../shared/errors.ts";
+import { safeNanoid } from "../../shared/lib/id.ts";
+import { createChildLogger } from "../../shared/lib/logger.ts";
+import {
+  defaultMemoryMb,
+  defaultVcpus,
+} from "../../shared/lib/runtime-config.ts";
+import { composeSpawnSpec } from "./spawn-spec.ts";
+import type { ToolboxOps } from "./toolbox-ops.ts";
+
+const log = createChildLogger("warm-pools");
+
+/** Warm boots in flight at once, server-wide: a pool never stampedes. */
+const BOOT_CONCURRENCY = 2;
+/** After a failed warm boot, its pool boots nothing for this long. */
+const BOOT_RETRY_MS = 5 * 60_000;
+/** A pool's stale recipe gets a re-bake job at most this often. */
+const REBAKE_INTERVAL_MS = 15 * 60_000;
+const DAY_MS = 24 * 60 * 60_000;
+
+/** The job kinds whose success can move a pool's warm key: a bake (a new
+ * snapshot), a toolbox refresh (a new pinned version), an image build (a
+ * stale recipe). */
+const KEY_MOVING_JOBS = new Set<JobRecord["kind"]>([
+  "prebuild",
+  "toolbox-refresh",
+  "image-build",
+]);
+
+/** A recipe's pool id: every snapshot of the recipe shares it. */
+export function warmPoolId(recipe: PrebuildSpec): string {
+  return createHash("sha256")
+    .update(prebuildRecipeKey(recipe))
+    .digest("hex")
+    .slice(0, 32);
+}
+
+/**
+ * What a claim cannot change in a booted sandbox, hashed: the boot's
+ * source, toolsets, resources, processes, ports, hooks and caches, the env
+ * and files its processes started with, and the org (its secrets). Two
+ * specs with the same key boot the same sandbox, whoever owns it.
+ */
+export function warmKey(spec: SandboxSpec): string {
+  return createHash("sha256")
+    .update(
+      canonicalJson({
+        source: spec.source,
+        toolsets: spec.toolsets ?? [],
+        resources: spec.resources,
+        processes: spec.processes ?? [],
+        ports: spec.ports ?? [],
+        hooks: spec.hooks ?? {},
+        caches: spec.caches ?? [],
+        env: spec.env ?? {},
+        files: spec.files ?? [],
+        org: spec.annotations?.[SANDBOX_ORG_ANNOTATION] ?? null,
+      }),
+    )
+    .digest("hex");
+}
+
+export interface WarmPoolsDeps {
+  runtime: RuntimeService;
+  control: ControlContainer;
+  jobs: JobService;
+  toolboxes: Pick<ToolboxOps, "resolveForSpawn">;
+  now?: () => number;
+}
+
+/** What one pass wants for a pool: `hold` keeps its sandboxes as they are
+ * (its spec could not be resolved this time). */
+type PoolPlan =
+  | { target: 0 }
+  | { target: number; hold: true }
+  | {
+      target: number;
+      spec: SandboxSpec;
+      key: string;
+      recipe: PrebuildSpec;
+    };
+
+export class WarmPools {
+  private readonly runtime: RuntimeService;
+  private readonly control: ControlContainer;
+  private readonly jobs: JobService;
+  private readonly toolboxes: Pick<ToolboxOps, "resolveForSpawn">;
+  private readonly now: () => number;
+  /** Warm sandboxes whose boot is running. */
+  private readonly booting = new Set<string>();
+  private readonly destroying = new Set<string>();
+  /** Boots and destroys in flight (`settled` waits for them). */
+  private readonly work = new Set<Promise<unknown>>();
+  private readonly bootFailedAt = new Map<string, number>();
+  private readonly rebakedAt = new Map<string, number>();
+  private pass: Promise<void> | undefined;
+  private passAgain = false;
+
+  constructor(deps: WarmPoolsDeps) {
+    this.runtime = deps.runtime;
+    this.control = deps.control;
+    this.jobs = deps.jobs;
+    this.toolboxes = deps.toolboxes;
+    this.now = deps.now ?? Date.now;
+  }
+
+  // ── settings ───────────────────────────────────────────────────────────
+
+  /** A server admin sets the pool of the recipe behind prebuild `ref`. The
+   * org defaults to the pool's current one, else the default org. */
+  setPool(
+    actorId: string,
+    ref: string,
+    req: SetPrebuildWarmPoolRequest,
+  ): PrebuildWarmPool {
+    const recipe = this.runtime.prebuildSpec(ref);
+    if (!recipe) throw new NotFoundError("Prebuild", ref);
+    const poolId = warmPoolId(recipe);
+    if (
+      req.orgId !== undefined &&
+      !this.control.organizationService.getById(req.orgId)
+    ) {
+      throw new ValidationError(`Unknown organization ${req.orgId}`);
+    }
+    const orgId =
+      req.orgId ??
+      this.control.warmPoolService.getSetting(poolId)?.orgId ??
+      this.control.defaultOrg.defaultOrgId();
+    this.control.warmPoolService.setSetting(poolId, {
+      size: req.size,
+      orgId,
+      updatedBy: actorId,
+    });
+    log.info({ poolId, ref, size: req.size, orgId }, "warm pool set");
+    void this.reconcile();
+    return this.status(poolId);
+  }
+
+  /**
+   * Save the `warmPool` a recipe declares, in the org the call resolved:
+   * only for the recipe's creator (the `createdBy` of its oldest snapshot)
+   * or a server admin, like its dev servers. Anyone else's value is
+   * ignored. A no-op without a declared value or when nothing changes.
+   */
+  saveDeclared(
+    userId: string,
+    recipe: PrebuildSpec | undefined,
+    orgId: string | undefined,
+  ): void {
+    const size = recipe?.warmPool;
+    if (!recipe || size === undefined) return;
+    const poolId = warmPoolId(recipe);
+    if (
+      !this.control.defaultOrg.isServerAdmin(userId) &&
+      this.runtime.prebuildCreator(recipe) !== userId
+    ) {
+      log.info(
+        { poolId, userId },
+        "declared warm pool ignored: not the recipe's creator nor an admin",
+      );
+      return;
+    }
+    const current = this.control.warmPoolService.getSetting(poolId);
+    if (current?.size === size && current.orgId === orgId) return;
+    this.control.warmPoolService.setSetting(poolId, {
+      size,
+      orgId,
+      updatedBy: userId,
+    });
+    log.info({ poolId, size, orgId }, "declared warm pool saved");
+    void this.reconcile();
+  }
+
+  /** Record a spawn of the recipe `spec` boots from (claim or cold), which
+   * keeps its pool filled (`prebuild.warmPoolIdleDays`). */
+  noteSpawn(spec: SandboxSpec): void {
+    if (!("snapshot" in spec.source)) return;
+    const recipe = this.runtime.prebuildSpec(spec.source.snapshot);
+    if (recipe) {
+      this.control.warmPoolService.noteSpawn(
+        warmPoolId(recipe),
+        new Date(this.now()),
+      );
+    }
+  }
+
+  /** The pool of a recipe, as `GET /v1/prebuilds` shows it. */
+  status(poolId: string): PrebuildWarmPool {
+    const setting = this.control.warmPoolService.getSetting(poolId);
+    const rows = this.control.warmPoolService
+      .listSandboxes()
+      .filter((s) => s.poolId === poolId && s.state === "warm");
+    const live = rows.filter((s) => !this.destroying.has(s.sandboxId));
+    const booting = live.filter((s) => !this.isReady(s)).length;
+    return {
+      size: setting?.size ?? 0,
+      target: this.targetOf(setting),
+      ready: live.length - booting,
+      booting,
+      ...(setting?.orgId ? { orgId: setting.orgId } : {}),
+      ...(setting?.lastSpawnedAt
+        ? { lastSpawnedAt: setting.lastSpawnedAt }
+        : {}),
+    };
+  }
+
+  /** `records` with their recipe's pool, on those that have one. */
+  decorate(records: PrebuildRecord[]): PrebuildRecord[] {
+    const pools = new Set([
+      ...this.control.warmPoolService.listSettings().map((s) => s.poolId),
+      ...this.control.warmPoolService.listSandboxes().map((s) => s.poolId),
+    ]);
+    if (pools.size === 0) return records;
+    const statuses = new Map<string, PrebuildWarmPool>();
+    return records.map((record) => {
+      if (!record.spec) return record;
+      const poolId = warmPoolId(record.spec);
+      if (!pools.has(poolId)) return record;
+      let status = statuses.get(poolId);
+      if (!status) {
+        status = this.status(poolId);
+        statuses.set(poolId, status);
+      }
+      return { ...record, warmPool: status };
+    });
+  }
+
+  // ── claim ──────────────────────────────────────────────────────────────
+
+  /** Whether the pool has a warm sandbox a claim could take right now (a
+   * cheap check before resolving a spawn's whole spec). */
+  hasReady(poolId: string): boolean {
+    return this.control.warmPoolService
+      .listSandboxes()
+      .some((s) => s.poolId === poolId && this.isReady(s));
+  }
+
+  /**
+   * Hand a ready warm sandbox of `poolId` whose warm key matches `spec` (a
+   * spawn's fully resolved spec, owner stamped) over to that spec, or
+   * nothing (the spawn boots cold). The pick and its `claiming` mark happen
+   * in one synchronous step, so two spawns never take the same sandbox. A
+   * failed hand-over destroys the sandbox (it may hold some of the
+   * requester's files) and misses.
+   */
+  async claim(
+    poolId: string,
+    spec: SandboxSpec,
+  ): Promise<CreateSandboxResponse | undefined> {
+    const key = warmKey(spec);
+    const rows = this.control.warmPoolService
+      .listSandboxes()
+      .filter((s) => s.poolId === poolId && this.isReady(s));
+    const pick = rows.find((s) => s.warmKey === key);
+    if (!pick) {
+      log.info(
+        {
+          poolId,
+          reason: rows.length > 0 ? "warm key mismatch" : "none ready",
+        },
+        "warm pool miss",
+      );
+      return undefined;
+    }
+    if (!this.control.warmPoolService.markClaiming(pick.sandboxId)) {
+      log.info({ poolId, reason: "claimed meanwhile" }, "warm pool miss");
+      return undefined;
+    }
+    const id = pick.sandboxId;
+    try {
+      const created = await this.runtime.handOver(id, spec);
+      this.control.warmPoolService.removeSandbox(id);
+      this.noteSpawn(spec);
+      log.info({ poolId, id }, "warm pool hit: sandbox claimed");
+      return created;
+    } catch (err) {
+      log.warn(
+        { poolId, id, err, reason: "hand-over failed" },
+        "warm pool miss",
+      );
+      this.destroy(id, "failed claim");
+      return undefined;
+    } finally {
+      void this.reconcile();
+    }
+  }
+
+  // ── reconcile ──────────────────────────────────────────────────────────
+
+  /**
+   * One reconciler pass, now or right after the running one (concurrent
+   * requests coalesce into a single extra pass). Never rejects. Triggered
+   * after a setting change, a claim, a toolbox change, a finished bake or
+   * refresh (`watchJobs`) and every minute by the scheduler.
+   */
+  reconcile(): Promise<void> {
+    if (this.pass) {
+      this.passAgain = true;
+      return this.pass;
+    }
+    this.pass = (async () => {
+      try {
+        do {
+          this.passAgain = false;
+          await this.reconcileOnce();
+        } while (this.passAgain);
+      } catch (err) {
+        log.error({ err }, "warm pool reconcile failed");
+      } finally {
+        this.pass = undefined;
+      }
+    })();
+    return this.pass;
+  }
+
+  /** Reconcile after every job that may move a warm key (a bake, a toolbox
+   * refresh, an image build), until `signal` aborts. */
+  watchJobs(signal: AbortSignal): void {
+    this.jobs.subscribe(signal, (job) => {
+      if (job.status === "succeeded" && KEY_MOVING_JOBS.has(job.kind)) {
+        void this.reconcile();
+      }
+    });
+  }
+
+  /** Until the boots and destroys started so far (and any they trigger)
+   * have finished: for tests and an orderly shutdown. */
+  async settled(): Promise<void> {
+    while (this.pass || this.work.size > 0) {
+      await this.pass;
+      await Promise.allSettled([...this.work]);
+    }
+  }
+
+  /**
+   * After a restart: a warm sandbox that is not running any more (its boot
+   * died with the server, or its pod did) is destroyed, and so is one left
+   * `claiming` unless its hand-over finished (it may hold some of a
+   * requester's credentials). A sandbox carrying the warm metadata with no
+   * row is destroyed too. The rest are adopted as they are.
+   */
+  async adopt(): Promise<void> {
+    const rows = this.control.warmPoolService.listSandboxes();
+    const known = new Set(rows.map((s) => s.sandboxId));
+    for (const row of rows) {
+      const id = row.sandboxId;
+      const labels = this.runtime.getLabels(id);
+      if (!labels) {
+        this.control.warmPoolService.removeSandbox(id);
+      } else if (row.state === "claiming") {
+        if (labels.metadata[SANDBOX_WARM_POOL_METADATA] === undefined) {
+          // The hand-over stored the requester's spec: it is theirs.
+          this.control.warmPoolService.removeSandbox(id);
+        } else {
+          this.destroy(id, "claim interrupted by a restart");
+        }
+      } else if (this.runtime.getStatus(id) !== "running") {
+        this.destroy(id, "not running after a restart");
+      }
+    }
+    for (const s of this.runtime.list()) {
+      if (s.metadata[SANDBOX_WARM_POOL_METADATA] && !known.has(s.id)) {
+        this.destroy(s.id, "warm sandbox without a pool row");
+      }
+    }
+    await Promise.allSettled([...this.work]);
+    await this.reconcile();
+  }
+
+  private async reconcileOnce(): Promise<void> {
+    const settings = new Map(
+      this.control.warmPoolService.listSettings().map((s) => [s.poolId, s]),
+    );
+    const recipes = this.currentRecipes();
+    const poolIds = new Set([
+      ...settings.keys(),
+      ...this.control.warmPoolService.listSandboxes().map((s) => s.poolId),
+    ]);
+    // Resolve every pool's spec first (async), then act on a fresh read of
+    // the table in one synchronous step: a claim may have run meanwhile.
+    const plans = new Map<string, PoolPlan>();
+    for (const poolId of poolIds) {
+      plans.set(
+        poolId,
+        await this.plan(poolId, settings.get(poolId), recipes.get(poolId)),
+      );
+    }
+    this.act(plans);
+  }
+
+  private async plan(
+    poolId: string,
+    setting: WarmPoolSetting | undefined,
+    recipe: PrebuildSpec | undefined,
+  ): Promise<PoolPlan> {
+    const target = recipe ? this.targetOf(setting) : 0;
+    if (target === 0 || !recipe) return { target: 0 };
+    try {
+      const resolved = await this.warmSpec(poolId, recipe, setting?.orgId);
+      return resolved
+        ? { target, ...resolved, recipe }
+        : { target, hold: true };
+    } catch (err) {
+      log.warn({ poolId, err }, "warm pool spec could not be resolved");
+      return { target, hold: true };
+    }
+  }
+
+  /** Apply the plans: destroy dead, stale and surplus warm sandboxes, then
+   * boot the missing ones within the server-wide cap and boot concurrency,
+   * one pool after the other. Synchronous, so no claim interleaves. */
+  private act(plans: Map<string, PoolPlan>): void {
+    const rows = this.control.warmPoolService
+      .listSandboxes()
+      .filter((s) => !this.destroying.has(s.sandboxId));
+    const missing = new Map<string, number>();
+    for (const [poolId, plan] of plans) {
+      const alive = rows
+        .filter((s) => s.poolId === poolId && s.state === "warm")
+        .filter((s) => this.keepAlive(s));
+      if ("hold" in plan) continue;
+      const fresh: WarmSandbox[] = [];
+      for (const s of alive) {
+        if ("key" in plan && s.warmKey === plan.key) fresh.push(s);
+        else this.destroy(s.sandboxId, "stale warm key or pool emptied");
+      }
+      fresh.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      for (const s of fresh.slice(plan.target)) {
+        this.destroy(s.sandboxId, "pool above its target");
+      }
+      const need = plan.target - fresh.length;
+      if (need > 0) missing.set(poolId, need);
+    }
+    for (const poolId of missing.keys()) {
+      const failed = this.bootFailedAt.get(poolId);
+      if (failed !== undefined && this.now() - failed < BOOT_RETRY_MS) {
+        missing.delete(poolId);
+      }
+    }
+    // Every warm sandbox counts against the cap until it is destroyed or
+    // claimed, a `claiming` one included.
+    let total = this.control.warmPoolService
+      .listSandboxes()
+      .filter((s) => !this.destroying.has(s.sandboxId)).length;
+    const max = this.control.serverConfigService.get(
+      "prebuild.warmPoolMaxTotal",
+    );
+    // One boot per pool per round, so one pool cannot take the whole cap.
+    while (missing.size > 0) {
+      for (const [poolId, need] of missing) {
+        const plan = plans.get(poolId);
+        if (total >= max || this.booting.size >= BOOT_CONCURRENCY) return;
+        if (!plan || !("key" in plan)) {
+          missing.delete(poolId);
+          continue;
+        }
+        this.boot(poolId, plan);
+        total++;
+        if (need <= 1) missing.delete(poolId);
+        else missing.set(poolId, need - 1);
+      }
+    }
+  }
+
+  /** Whether a `warm` row still stands for a booting or running sandbox. A
+   * row whose sandbox is gone is dropped; one whose sandbox failed or
+   * stopped is destroyed. */
+  private keepAlive(s: WarmSandbox): boolean {
+    const status = this.runtime.getStatus(s.sandboxId);
+    if (this.booting.has(s.sandboxId) || status === "running") return true;
+    if (status === undefined) {
+      this.control.warmPoolService.removeSandbox(s.sandboxId);
+    } else {
+      this.destroy(s.sandboxId, `warm sandbox is ${status}`);
+    }
+    return false;
+  }
+
+  /** The newest stored recipe of every pool, by pool id. */
+  private currentRecipes(): Map<string, PrebuildSpec> {
+    const recipes = new Map<string, PrebuildSpec>();
+    // Newest first: the first record of a recipe is its current one.
+    for (const record of this.runtime.listPrebuilds()) {
+      if (!record.spec) continue;
+      const poolId = warmPoolId(record.spec);
+      if (!recipes.has(poolId)) recipes.set(poolId, record.spec);
+    }
+    return recipes;
+  }
+
+  /**
+   * The spec a spawn of the recipe in the pool's org would boot, minus the
+   * owner: its current snapshot (cached only: a stale recipe gets a re-bake
+   * job and nothing boots meanwhile), default resources, the org's
+   * auto-inject toolboxes. Undefined while the recipe needs a bake.
+   */
+  private async warmSpec(
+    poolId: string,
+    recipe: PrebuildSpec,
+    orgId: string | undefined,
+  ): Promise<{ spec: SandboxSpec; key: string } | undefined> {
+    const creator = this.runtime.prebuildCreator(recipe);
+    const githubToken = creator
+      ? await this.control.gitCredentials.token(creator)
+      : undefined;
+    const snapshot = await this.runtime.cachedPrebuild(recipe, {
+      githubToken,
+    });
+    if (!snapshot) {
+      this.rebake(poolId, recipe, creator);
+      return undefined;
+    }
+    const { spec } = await composeSpawnSpec(
+      {
+        runtime: this.runtime,
+        control: this.control,
+        toolboxes: this.toolboxes,
+      },
+      {
+        spec: {
+          source: { snapshot: snapshot.ref },
+          resources: { vcpus: defaultVcpus(), memoryMb: defaultMemoryMb() },
+        },
+        orgId,
+        selectors: [],
+      },
+    );
+    return { spec, key: warmKey(spec) };
+  }
+
+  /** The normal prebuild job for a pool whose recipe went stale (a push,
+   * a base image rebuild), with its creator's credentials, rate-limited. */
+  private rebake(
+    poolId: string,
+    recipe: PrebuildSpec,
+    creator: string | undefined,
+  ): void {
+    const last = this.rebakedAt.get(poolId);
+    if (last !== undefined && this.now() - last < REBAKE_INTERVAL_MS) return;
+    if (
+      this.jobs.findActive(
+        (job) => job.kind === "prebuild" && job.metadata?.warmPool === poolId,
+      )
+    ) {
+      return;
+    }
+    this.rebakedAt.set(poolId, this.now());
+    log.info({ poolId }, "warm pool recipe is stale; dispatching a bake");
+    this.jobs.dispatch(
+      {
+        kind: "prebuild",
+        target: prebuildJobTarget(recipe),
+        metadata: { ...recipe.metadata, warmPool: poolId },
+      },
+      async (signal, onLog) =>
+        this.runtime.prebuild(recipe, {
+          githubToken: creator
+            ? await this.control.gitCredentials.token(creator)
+            : undefined,
+          createdBy: creator,
+          signal,
+          onLog,
+        }),
+    );
+  }
+
+  private boot(
+    poolId: string,
+    plan: { spec: SandboxSpec; key: string; recipe: PrebuildSpec },
+  ): void {
+    const id = safeNanoid();
+    const spec: SandboxSpec = {
+      ...plan.spec,
+      metadata: { ...plan.spec.metadata, [SANDBOX_WARM_POOL_METADATA]: poolId },
+    };
+    // The row first: a restart mid-boot finds it and cleans the sandbox up.
+    this.control.warmPoolService.addSandbox(id, poolId, plan.key);
+    this.booting.add(id);
+    log.info({ poolId, id }, "booting a warm sandbox");
+    this.jobs.dispatch(
+      {
+        kind: "sandbox-create",
+        target: `warm: ${prebuildJobTarget(plan.recipe)}`,
+        metadata: { sandboxId: id, warmPool: poolId },
+        unpooled: true,
+      },
+      (_signal, onLog) =>
+        this.track(
+          (async () => {
+            try {
+              return await this.runtime.create(spec, {
+                id,
+                onProgress: onLog,
+              });
+            } catch (err) {
+              this.bootFailedAt.set(poolId, this.now());
+              log.warn({ poolId, id, err }, "warm boot failed");
+              this.destroy(id, "boot failed");
+              throw err;
+            } finally {
+              this.booting.delete(id);
+              void this.reconcile();
+            }
+          })(),
+        ),
+    );
+  }
+
+  /** Destroy a warm sandbox and drop its row, in the background. A failure
+   * keeps the row: the next pass tries again. */
+  private destroy(id: string, reason: string): void {
+    if (this.destroying.has(id)) return;
+    this.destroying.add(id);
+    void this.track(
+      (async () => {
+        try {
+          if (this.runtime.getStatus(id) !== undefined) {
+            await this.jobs.track(
+              {
+                kind: "sandbox-destroy",
+                target: id,
+                metadata: { reason: `warm pool: ${reason}` },
+              },
+              () => this.runtime.destroy(id),
+            );
+          }
+          this.control.warmPoolService.removeSandbox(id);
+          log.info({ id, reason }, "warm sandbox destroyed");
+        } catch (err) {
+          log.warn({ id, reason, err }, "destroying a warm sandbox failed");
+        } finally {
+          this.destroying.delete(id);
+        }
+      })(),
+    );
+  }
+
+  private track<T>(work: Promise<T>): Promise<T> {
+    this.work.add(work);
+    const done = () => this.work.delete(work);
+    work.then(done, done);
+    return work;
+  }
+
+  /** Booted, unclaimed and free to take: `warm`, running, no boot, destroy
+   * or other lifecycle op on it. */
+  private isReady(s: WarmSandbox): boolean {
+    return (
+      s.state === "warm" &&
+      !this.booting.has(s.sandboxId) &&
+      !this.destroying.has(s.sandboxId) &&
+      this.runtime.getStatus(s.sandboxId) === "running" &&
+      !this.runtime.hasPendingOp(s.sandboxId)
+    );
+  }
+
+  /** How many warm sandboxes the pool keeps now: its size while the recipe
+   * was spawned (or the pool set) within `prebuild.warmPoolIdleDays`, else
+   * 0. A pool in an org that no longer exists keeps none. */
+  private targetOf(setting: WarmPoolSetting | undefined): number {
+    if (!setting || setting.size <= 0) return 0;
+    if (
+      setting.orgId &&
+      !this.control.organizationService.getById(setting.orgId)
+    ) {
+      return 0;
+    }
+    const days = this.control.serverConfigService.get(
+      "prebuild.warmPoolIdleDays",
+    );
+    const used = Math.max(
+      Date.parse(setting.updatedAt),
+      setting.lastSpawnedAt ? Date.parse(setting.lastSpawnedAt) : 0,
+    );
+    return this.now() - used > days * DAY_MS ? 0 : setting.size;
+  }
+}
