@@ -203,7 +203,9 @@ Base images are seed builds (`dev-base`, `dev-cloud`, `dev-rust`,
 `dev-browser`, `dev-security`, `dev-security-full`, `sandbox-agent`) or
 registered external refs. `dev-security` is the base for security sandboxes:
 Docker Engine (data root `/data/docker`, socket group `dev`, and
-`atelier-dockerd`, which sizes its bridges to the pod's MTU) and OS-level
+`atelier-dockerd`, which sizes its bridges to the pod's MTU and moves the
+sandbox's processes into a child cgroup, so `docker run --memory` and
+`--cpus` work under cgroup v2) and OS-level
 tools such as nmap, tcpdump, gdb, sqlmap, pwntools and impacket.
 `dev-security-full` extends it with the heavy opt-in tooling: hashcat (plus a
 CPU OpenCL runtime), a JRE and apktool, and mitmproxy. Neither grants sudo or
