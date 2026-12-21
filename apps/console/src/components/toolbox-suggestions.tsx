@@ -7,6 +7,7 @@ import {
   Code,
   KeyRound,
   Plus,
+  ShieldAlert,
   SquareTerminal,
   Wrench,
 } from "lucide-react";
@@ -26,6 +27,7 @@ const ICONS: Record<string, ComponentType<{ className?: string }>> = {
   opencode: SquareTerminal,
   "pi-cliproxy": Bot,
   "code-server": Code,
+  security: ShieldAlert,
 };
 
 /** Text with `backtick` spans rendered as code. */
@@ -120,7 +122,7 @@ function SuggestionCard({
   missing: string[] | undefined;
 }) {
   const Icon = ICONS[suggestion.id] ?? Wrench;
-  const { harness } = suggestion.input;
+  const { harness, security } = suggestion.input;
   return (
     <Card className="border-dashed">
       <CardContent className="flex h-full flex-col gap-2 p-3">
@@ -136,6 +138,16 @@ function SuggestionCard({
           ) : null}
         </div>
         <p className="text-xs text-muted-foreground">{suggestion.summary}</p>
+        {security?.privileged || security?.egress === "internet" ? (
+          <div className="flex flex-wrap gap-1">
+            {security.privileged ? (
+              <Badge variant="warning">privileged</Badge>
+            ) : null}
+            {security.egress === "internet" ? (
+              <Badge variant="warning">internet only</Badge>
+            ) : null}
+          </div>
+        ) : null}
         {suggestion.secrets.length > 0 ? (
           <div className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
             <KeyRound className="size-3.5 shrink-0" />

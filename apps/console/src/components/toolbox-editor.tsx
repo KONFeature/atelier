@@ -1,4 +1,8 @@
-import type { ToolboxConfig, ToolboxConfigInput } from "@atelier/spec";
+import type {
+  SandboxSecurity,
+  ToolboxConfig,
+  ToolboxConfigInput,
+} from "@atelier/spec";
 import { useNavigate } from "@tanstack/react-router";
 import { Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -14,6 +18,7 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { NativeSelect } from "@/components/ui/native-select";
 import { Textarea } from "@/components/ui/textarea";
 import { parseToolboxInput } from "@/lib/spec";
 
@@ -99,6 +104,27 @@ function toInput(
     ...(toolbox.refreshSchedule
       ? { refreshSchedule: toolbox.refreshSchedule }
       : {}),
+    ...(toolbox.security ? { security: toolbox.security } : {}),
+  };
+}
+
+/** Whether a security request changes the sandbox (privileged or
+ * internet-only). The server refuses that on an auto-inject toolbox. */
+function asksForSecurity(security: SandboxSecurity | undefined): boolean {
+  return security?.privileged === true || security?.egress === "internet";
+}
+
+/** The security request with its unset keys dropped; undefined when it asks
+ * for nothing (the default: not privileged, open egress). */
+function compactSecurity(
+  security: SandboxSecurity | undefined,
+): SandboxSecurity | undefined {
+  const privileged = security?.privileged === true;
+  const egress = security?.egress;
+  if (!privileged && !egress) return undefined;
+  return {
+    ...(privileged ? { privileged: true } : {}),
+    ...(egress ? { egress } : {}),
   };
 }
 
@@ -143,6 +169,7 @@ export function ToolboxEditor({
     const value: ToolboxConfigInput = {
       ...resolved,
       refreshSchedule: schedule ? schedule : undefined,
+      security: compactSecurity(resolved.security),
     };
     if (isEditing && toolbox) {
       updateToolbox.mutate(
@@ -163,6 +190,7 @@ export function ToolboxEditor({
             files: value.files ?? [],
             refresh: value.refresh ?? [],
             refreshSchedule: value.refreshSchedule || null,
+            security: value.security ?? null,
           },
         },
         {
@@ -213,6 +241,72 @@ export function ToolboxEditor({
   );
 }
 
+/**
+ * What the toolbox asks of every sandbox it applies to: a privileged
+ * container and an internet-only network. Both widen or narrow the sandbox
+ * for every spawn that uses the toolbox, so each option says what it costs.
+ */
+function ToolboxSecurityField({
+  value,
+  onChange,
+}: {
+  value: SandboxSecurity | undefined;
+  onChange: (value: SandboxSecurity) => void;
+}) {
+  const privileged = value?.privileged === true;
+  const egress = value?.egress ?? "open";
+  return (
+    <div className="space-y-2 border-t pt-3">
+      <div className="space-y-1">
+        <Label>Security (optional)</Label>
+        <p className="text-xs text-warning">
+          Applies to every sandbox this toolbox is used in, merged with the
+          other toolboxes': privileged if any asks, internet only if any asks.
+        </p>
+      </div>
+      <label
+        htmlFor="toolbox-privileged"
+        className="flex items-center gap-2 text-sm"
+      >
+        <Checkbox
+          id="toolbox-privileged"
+          checked={privileged}
+          onChange={(e) =>
+            onChange({ ...value, privileged: e.target.checked || undefined })
+          }
+        />
+        Privileged
+      </label>
+      <p className="-mt-1 text-xs text-muted-foreground">
+        Runs the sandbox as a root-capable, privileged container inside its VM.
+        Needed for Docker in the sandbox.
+      </p>
+      <div className="space-y-1">
+        <Label htmlFor="toolbox-egress">Network</Label>
+        <NativeSelect
+          id="toolbox-egress"
+          value={egress}
+          onChange={(e) =>
+            onChange({
+              ...value,
+              egress: e.target.value === "internet" ? "internet" : undefined,
+            })
+          }
+        >
+          <option value="open">Open (default)</option>
+          <option value="internet">Internet only</option>
+        </NativeSelect>
+        <p className="text-xs text-muted-foreground">
+          Internet only: DNS and the public internet, no cluster services (so no
+          CLIProxy when the cluster serves it from its own ingress). Needs the
+          operator's sandbox-egress-internet NetworkPolicy; the Docker backend
+          refuses it.
+        </p>
+      </div>
+    </div>
+  );
+}
+
 function ToolboxVisualForm({
   spec,
   onChange,
@@ -224,6 +318,7 @@ function ToolboxVisualForm({
   isEditing: boolean;
   onValidityChange: (valid: boolean) => void;
 }) {
+  const securityAsks = asksForSecurity(spec.security);
   return (
     <div className="space-y-4">
       <div className="space-y-1">
@@ -355,15 +450,30 @@ function ToolboxVisualForm({
       >
         <Checkbox
           id="toolbox-autoinject"
-          checked={spec.autoInject ?? false}
+          checked={!securityAsks && (spec.autoInject ?? false)}
+          disabled={securityAsks}
           onChange={(e) => onChange({ ...spec, autoInject: e.target.checked })}
         />
         Auto-inject into every spawn in this org
       </label>
       <p className="-mt-2 text-xs text-muted-foreground">
-        Off = the toolbox is still fully usable, just opt-in (select it per
-        spawn). On = applied to every sandbox spawned in this organization.
+        {securityAsks
+          ? "Opt-in only: a toolbox that asks for a privileged or internet-only sandbox applies only where a spawn picks it."
+          : "Off = the toolbox is still fully usable, just opt-in (select it per spawn). On = applied to every sandbox spawned in this organization."}
       </p>
+
+      <ToolboxSecurityField
+        value={spec.security}
+        onChange={(value) => {
+          const security = compactSecurity(value);
+          onChange({
+            ...spec,
+            security,
+            // The server refuses security on an auto-inject toolbox.
+            ...(asksForSecurity(security) ? { autoInject: false } : {}),
+          });
+        }}
+      />
 
       <div className="space-y-2 border-t pt-3">
         <div className="space-y-1">
