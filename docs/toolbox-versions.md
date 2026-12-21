@@ -18,7 +18,7 @@ Two artifacts, on two sides of the runtime seam:
 - **Toolbox** — control-plane DB entity (`toolboxes`,
   `apps/server/src/control/db/schema.ts`), owned by an org (`org_id`; see §11).
   Fields: `{ slug, description, source?, build[], paths[], harness?, processes?,
-  ports?, files?, autoInject }`. It is the editable **recipe**: `source` = git/image,
+  ports?, files?, autoInject, security? }`. It is the editable **recipe**: `source` = git/image,
   `build[]` = shell steps (e.g. `npm install -g --prefix ~/.local
   @earendil-works/pi-coding-agent @konfeature/pi-acp @jmfederico/pi-web`),
   `paths[]` =
@@ -334,6 +334,30 @@ Status: **implemented**.
   build) is valid and builds no toolset. Files merge into the spec before
   enrichment; a file the spec itself declares at the same path wins. This
   replaces the old per-org policy.
+- **Security.** A toolbox can carry `security` (`SandboxSecurity`:
+  `{privileged?, egress?: "open" | "internet"}`), what every sandbox that
+  applies it asks of the runtime. Only a toolbox a spawn picks can ask,
+  picked meaning selected by slug or id, or mounted through its toolset ref
+  in the spec's `toolsets` (by a member of its org, like its files and
+  processes), never auto-injected: the toolbox service refuses privileged or
+  internet egress on an auto-inject toolbox (create and patch), since any org
+  member could otherwise switch it on for every sandbox in the org, and
+  `composeSpawnSpec` ignores an auto-inject toolbox's request. At spawn,
+  `composeSpawnSpec` (`api/app/spawn-spec.ts`) merges the spec's own
+  `security` with every picked toolbox's (`mergeSandboxSecurity`):
+  privileged if any asks, `internet` egress if any asks (the narrower network
+  wins over `open`). When nothing asks, the spec has no `security`. Warm pools hash the merged value
+  into their warm key when it asks for privileged or internet egress (an
+  explicit `open` egress or `privileged: false` keys like no `security`),
+  and `RuntimeService.handOver` compares it, so a spawn that asks for
+  security never claims a plain warm sandbox. `privileged` runs the
+  sandbox container privileged inside its VM (Docker in the sandbox needs it);
+  `internet` limits egress to DNS and the public internet, needs the cluster's
+  `sandbox-egress-internet` NetworkPolicy (the Kubernetes backend refuses to
+  boot without it) and is refused by the Docker backend. A patch with
+  `security: null` clears it; an absent key keeps it. The console's Library
+  suggests a `security` toolbox (passwordless sudo, Docker, on the
+  `dev-security` image).
 - **Org defaults.** The migration turned each org's policy into an
   auto-inject toolbox named `org-defaults` holding the policy's files,
   processes, ports and harness. Policy hooks had no equivalent and were

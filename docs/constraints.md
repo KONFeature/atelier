@@ -77,7 +77,54 @@ traffic uses the attach port (9997); there is no 7681.
 `infra/k8s/85-network-policy.yaml` allows ingress to sandbox pods only from the
 Atelier server and from Traefik in `kube-system`. If your ingress controller
 runs elsewhere or is labelled differently, tool URLs time out until you edit
-both selectors in that file. Egress is open.
+both selectors in that file. Egress is open, except for internet-only
+sandboxes (below).
+
+## Internet-Only Sandboxes Need Their NetworkPolicy
+
+A spec with `security.egress: "internet"` boots only while the NetworkPolicy
+named by `kubernetes.internetEgressPolicy` (default `sandbox-egress-internet`,
+`infra/k8s/86-sandbox-egress.yaml`) exists in the sandboxes namespace, and the
+server can read it (`get` on `networkpolicies`, `infra/k8s/10-rbac.yaml`).
+Otherwise a create or resume fails before it creates any resource. A fork
+fails later: it snapshots the source first and only the copy's boot runs the
+check, so a refused copy ends in `error` holding that VolumeSnapshot (labelled
+with the copy, swept when it is destroyed). The file ships with a
+`NODE_PUBLIC_IP` token: replace it with the node's public IP before applying,
+or the node's own ports stay reachable. The Docker backend
+refuses internet-only specs outright: it cannot restrict egress.
+
+## Privileged Sandboxes Need Source Checks on the Node
+
+NetworkPolicies match IPv4 traffic by its source address, and root in a
+guest owns its NIC (the security toolbox gives the agent sudo, and a
+privileged sandbox has `NET_ADMIN`). It can send IPv6, which no policy
+filters (on hetzner-atelier the node's sshd answered over IPv6 link-local),
+or take another pod's IPv4 and MAC, so its traffic matches no sandbox
+policy: `sandbox-egress-internet` and the registry lock both trust source
+addresses, and flannel's bridge checks none. The node must drop IPv6 from
+pod ports and accept from each pod port only its own pod's IPv4 and MAC, ARP
+included: on hetzner-atelier, infra-core's `pod-network-guard` DaemonSet (an
+nftables `bridge` table on `cni0`) once it enforces. A CNI that checks pod
+source addresses itself does the same. The server cannot see whether this
+holds, so it does not refuse privileged sandboxes without it.
+
+## Sandboxes Must Not Reach the Image Registry
+
+Point `kubernetes.toolsetRegistryUrl` at the toolsets-only proxy
+(`infra/k8s/55-toolset-registry.yaml`) and make the registry refuse the
+sandboxes namespace, in that order: the server first, so toolset pulls and
+pushes already go through the proxy when the registry starts refusing. A
+sandbox that reaches the registry directly can overwrite base images. The
+node's image pulls are not affected (k3s always accepts traffic from the local
+node).
+
+## Nothing in a Sandbox Calls the Kubernetes API
+
+Sandbox pods mount no service-account token and get no service links, and
+image build Job pods mount no token. Software that needs the API from inside a
+sandbox (an in-cluster `kubectl`) has no credentials; the API is for the
+server only.
 
 ## Previews Are Public
 

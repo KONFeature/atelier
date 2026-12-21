@@ -29,9 +29,10 @@ over MCP.
   notifications.
 - **Toolboxes.** Org-owned recipes (build steps, paths, processes, ports,
   files) compiled into versioned toolset artifacts that every spawn mounts. A
-  toolbox can auto-inject into every sandbox of its org. The base images ship
-  no coding agent: the console's Library suggests starter toolboxes (opencode,
-  pi with CLIProxyAPI, code-server).
+  toolbox can auto-inject into every sandbox of its org, and can ask for a
+  privileged, internet-only sandbox (`security`). The base images ship no
+  coding agent: the console's Library suggests starter toolboxes (opencode,
+  pi with CLIProxyAPI, code-server, a security sandbox with sudo and Docker).
 - **Access.** A browser terminal, SSH through the server's own gateway, and
   public HTTPS URLs per port behind forward-auth. Settings → SSH keys
   generates a key in the browser (or takes yours) and gives a copy-paste

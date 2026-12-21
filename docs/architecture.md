@@ -353,6 +353,11 @@ baked into base images or mounted from a shared PVC. They're built once as
 content-addressed artifacts (`toolsets/{name}@{digest}`), pushed to Zot, and
 materialized by the in-pod agent into the overlay home before the primary
 process starts (see [Constraints](constraints.md#toolsets-are-content-addressed-not-shared-pvc)).
+The sandbox pulls and pushes them through `kubernetes.toolsetRegistryUrl`
+(on a cluster, the toolsets-only proxy described under
+[Network Architecture](#network-architecture)), which defaults to
+`kubernetes.registryUrl`. Stored refs carry no host; the server adds it at
+each boot.
 Org toolboxes build to `toolsets/tb/<toolboxId>`; see
 [toolbox-versions.md](toolbox-versions.md).
 
@@ -427,9 +432,48 @@ External traffic:
 **Isolation between sandboxes.** `infra/k8s/85-network-policy.yaml` makes the
 sandbox namespace default-deny for ingress, then allows the Atelier server pod
 and the ingress controller (Traefik in `kube-system`). A sandbox cannot reach
-another sandbox's agent, sshd or tool ports. Egress is unrestricted. The
-agent also requires a per-sandbox bearer token (see below), so the network
-policy is the first line and the token the second.
+another sandbox's agent, sshd or tool ports. The agent also requires a
+per-sandbox bearer token (see below), so the network policy is the first line
+and the token the second.
+
+**Kubernetes API.** Sandbox pods run with `automountServiceAccountToken:
+false` and `enableServiceLinks: false`: nothing in the guest (the agent,
+`sandbox-boot.sh`, the seed images) calls the API, so there is no token to
+steal and no `<SVC>_SERVICE_HOST` list of the namespace's Services. Image
+build Job pods (busybox unpack, `buildctl` to buildkitd) get no token either.
+
+**Registry.** Sandboxes never talk to Zot. They pull and push toolsets
+through `atelier-v2-toolsets` (`infra/k8s/55-toolset-registry.yaml`, the
+config's `kubernetes.toolsetRegistryUrl`), an nginx that passes `toolsets/`
+repositories only: pull and push, no other repository, no delete, no
+cross-repository blob mount, no catalog. Its NetworkPolicy admits the
+sandboxes namespace only, and Zot's own policy refuses that namespace, so no
+sandbox can read or overwrite a base image. Base images, image builds and the
+server's image checks keep `kubernetes.registryUrl`: the node's containerd
+and the server reach Zot directly.
+
+**Egress.** A normal sandbox has open egress (it pulls packages, clones
+repos, calls APIs, and can reach the cluster's Services). A sandbox whose spec
+sets `security.egress: "internet"` (the security toolbox: privileged, Docker
+inside) carries the pod label `atelier.dev/egress: internet`, never in the
+Service selector. The `sandbox-egress-internet` NetworkPolicy
+(`infra/k8s/86-sandbox-egress.yaml`) limits such a pod to DNS, the toolset
+proxy and the public internet on every port: no pod or Service range, no
+private, CGNAT, link-local or multicast range, and not the node's public IP,
+whose hairpin reaches the ingress controller (CLIProxy included), the kube
+API and the kubelet. Before creating such a pod the server reads that policy
+(`kubernetes.internetEgressPolicy`, `runtime/kube/internet-egress-policy.ts`)
+and refuses the boot, creating nothing, when it is missing or unreadable; a
+policy it has seen is trusted for a minute. `security.privileged` runs the
+container privileged inside its VM (`runAsUser: 0, privileged: true`; other
+sandboxes keep `runAsUser: 0` plus `SYS_ADMIN`). kata-deploy sets
+`privileged_without_host_devices`, so no host device reaches the guest.
+NetworkPolicies trust a pod's source IPv4, which root in the guest controls,
+so the node drops pod IPv6 and spoofed addresses on the pod bridge
+(infra-core's `pod-network-guard`, see
+[constraints](constraints.md#privileged-sandboxes-need-source-checks-on-the-node)).
+The Docker backend refuses `egress: "internet"` (it cannot restrict a
+container's egress); its containers are already privileged.
 
 ---
 

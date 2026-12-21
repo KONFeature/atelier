@@ -58,6 +58,7 @@ version are ignored.
     "ingressClassName": "traefik",
     "toolIngressClusterIssuer": "letsencrypt-prod",
     "registryUrl": "zot.zot.svc:5000",
+    "toolsetRegistryUrl": "atelier-v2-toolsets.atelier-v2-system.svc:5000", // sandboxes' toolset pulls/pushes
     "storageClass": "topolvm-thin",
     "volumeSnapshotClass": "atelier-snapshots",
     "vsCodeIngressAnnotations": { "traefik.ingress.kubernetes.io/router.middlewares": "<ns>-atelier-forward-auth@kubernetescrd" },
@@ -96,6 +97,8 @@ the `atelier-v2-secrets` Secret, and override the file. The exact
 | `kubernetes.ingressClassName` | `ATELIER_K8S_INGRESS_CLASS` | empty |
 | `kubernetes.toolIngressClusterIssuer` | `ATELIER_K8S_TOOL_INGRESS_ISSUER` | empty (no TLS on tool Ingresses) |
 | `kubernetes.registryUrl` | `ATELIER_K8S_REGISTRY_URL` | empty (local Docker daemon) |
+| `kubernetes.toolsetRegistryUrl` | `ATELIER_K8S_TOOLSET_REGISTRY_URL` | empty (`kubernetes.registryUrl`); the host sandboxes pull and push toolsets on, see [Keep sandboxes off the image registry](#keep-sandboxes-off-the-image-registry) |
+| `kubernetes.internetEgressPolicy` | `ATELIER_K8S_INTERNET_EGRESS_POLICY` | `sandbox-egress-internet`; the NetworkPolicy an internet-only sandbox needs, see [Allow internet-only sandboxes](#allow-internet-only-sandboxes) |
 | `kubernetes.storageClass` | `ATELIER_K8S_STORAGE_CLASS` | empty (cluster default) |
 | `kubernetes.volumeSnapshotClass` | `ATELIER_K8S_VOLUME_SNAPSHOT_CLASS` | empty (cluster default) |
 | `kubernetes.vsCodeIngressAnnotations` | none (file only) | `{}`; put on every Ingress whose port has `auth: "forward"` |
@@ -197,9 +200,15 @@ declared in the config file (`serviceAccounts`, secrets from env vars).
 ## Base images
 
 Base images are seed builds (`dev-base`, `dev-cloud`, `dev-rust`,
-`dev-browser`, `sandbox-agent`) or registered external refs. Custom Dockerfile
-and zip builds were removed. A server admin builds a seed from Library >
-Images, or `infra/k8s/deploy.sh` bootstraps them. With `imageBuilder.kind=docker`
+`dev-browser`, `dev-security`, `sandbox-agent`) or registered external refs.
+`dev-security` is the base for security sandboxes: Docker Engine (data root
+`/data/docker`, socket group `dev`, and `atelier-dockerd`, which sizes its
+bridges to the pod's MTU) and OS-level tools such as nmap, tcpdump, gdb and
+sqlmap. It grants no sudo and starts no daemon: the `security` toolbox
+suggestion adds sudo, runs `atelier-dockerd` and makes the sandbox
+privileged, which dockerd needs. Custom Dockerfile and zip builds were
+removed. A server admin builds a seed from Library > Images, or
+`infra/k8s/deploy.sh` bootstraps them. With `imageBuilder.kind=docker`
 (local mode) the server builds into the host daemon. With `kind=buildkit` an
 `endpoint` is required, and a build runs as a one-shot Job that talks to that
 daemon.
@@ -211,6 +220,44 @@ daemon.
 Set `kubernetes.registryUrl` (in `infra/k8s/30-config.yaml`) to the registry's
 `host:port`, with no scheme. A plain-HTTP registry must also be a mirror in
 the node's `/etc/rancher/k3s/registries.yaml`.
+
+### Keep sandboxes off the image registry
+
+Toolsets are the only registry content a sandbox needs: it pulls them at boot
+and pushes them on a build, refresh or capture. Base images are pulled by the
+node, and image builds and checks run from the server. So a sandbox should
+not reach the image registry at all:
+
+1. Apply `infra/k8s/55-toolset-registry.yaml` (an nginx that passes
+   `toolsets/` repositories only), with its upstream set to your registry.
+2. Set `kubernetes.toolsetRegistryUrl` to its Service
+   (`atelier-v2-toolsets.atelier-v2-system.svc:5000`) and roll the server.
+   Stored toolset refs carry no host, so existing sandboxes and toolboxes pull
+   through the proxy from their next boot.
+3. Then make the registry refuse the sandboxes namespace (its own
+   NetworkPolicy). Blobs already on a sandbox's disk are never pulled again.
+
+Empty, the key falls back to `kubernetes.registryUrl`; with both empty (local
+Docker mode) toolset refs stay bare local references.
+
+### Allow internet-only sandboxes
+
+A spec (or a toolbox, merged at spawn) with `security.egress: "internet"`
+gets the pod label `atelier.dev/egress: internet`, and `security.privileged`
+a privileged container (still inside its Kata VM). The label only means
+something while a NetworkPolicy selects it, so the server reads the policy
+named by `kubernetes.internetEgressPolicy` before creating such a pod and
+refuses the boot while it is missing. Apply
+`infra/k8s/86-sandbox-egress.yaml` after replacing its `NODE_PUBLIC_IP` token
+with the node's public IP, and give the server `get` on `networkpolicies`
+(`infra/k8s/10-rbac.yaml`). Set the key only if your policy has another name.
+`kubernetes.toolsetRegistryUrl` must point at the toolset proxy (see
+[Keep sandboxes off the image registry](#keep-sandboxes-off-the-image-registry)):
+the policy lets these pods reach the proxy and nothing else of the cluster
+(10/8 is excluded), so with the image registry's URL their toolsets fail to
+materialize. The Docker backend refuses `egress: "internet"`. The policy
+trusts pod source addresses, which root in the guest controls: see
+[Privileged Sandboxes Need Source Checks on the Node](constraints.md#privileged-sandboxes-need-source-checks-on-the-node).
 
 ### Pause idle sandboxes
 
