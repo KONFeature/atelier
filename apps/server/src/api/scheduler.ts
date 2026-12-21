@@ -8,6 +8,7 @@
 import { prebuildJobTarget } from "@atelier/spec";
 import { logger, rotateLogFile } from "../shared/lib/logger.ts";
 import type { ServerContainer } from "./container.ts";
+import { destroyLongPausedSandboxes } from "./paused-retention.ts";
 import { runDueToolboxRefreshes } from "./toolbox-refresh.ts";
 
 /** The `jobs` table is append-only (one row per long op forever), so keep a
@@ -113,6 +114,21 @@ export function startScheduler(container: ServerContainer): void {
   Bun.cron(
     "* * * * *",
     guarded("idle reaper tick", () => container.idle.tick()),
+  );
+
+  // Retention of paused service account sandboxes (docs/idle-autopause.md
+  // §9): `sandbox.idle.destroyPausedDays`, read every tick; 0 does nothing.
+  Bun.cron(
+    "17 * * * *",
+    guarded("paused sandbox retention", async () => {
+      await destroyLongPausedSandboxes({
+        runtime: container.runtime,
+        jobs: container.jobs,
+        config: container.control.serverConfigService,
+        warmIds: () => container.control.warmPoolService.warmIds(),
+        destroy: (id) => container.sandboxOps.destroy(id),
+      });
+    }),
   );
 
   // A sandbox whose compute restarted without the runtime (a node or host

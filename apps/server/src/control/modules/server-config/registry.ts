@@ -485,6 +485,15 @@ const CONFIG_SPECS = {
       "The longest a user may exempt a sandbox from idle auto-pause.",
     validate: positiveInt,
   },
+  "sandbox.idle.destroyPausedDays": {
+    plane: true,
+    label: "Destroy paused service account sandboxes after (days)",
+    description:
+      "Destroy a sandbox owned by a service account once it has been paused " +
+      "this many days, freeing its volume and snapshots. A person's sandbox " +
+      "is never destroyed. 0 keeps them forever.",
+    validate: nonNegativeInt,
+  },
   "jobs.concurrency": {
     plane: true,
     label: "Build job concurrency",

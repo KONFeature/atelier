@@ -237,6 +237,9 @@ const IdleConfigSchema = Type.Object(
     cpuMinMillicores: Type.Number({ default: 250, minimum: 1 }),
     /** The longest a user may exempt a sandbox from idle auto-pause. */
     maxKeepAwakeHours: Type.Number({ default: 24, minimum: 1 }),
+    /** Days after which a service account's paused sandbox is destroyed.
+     * 0 never destroys. */
+    destroyPausedDays: Type.Number({ default: 0, minimum: 0 }),
   },
   { default: {} },
 );
@@ -606,6 +609,7 @@ export const ENV_VAR_MAPPING = {
   ATELIER_IDLE_CPU: "sandbox.idle.cpu",
   ATELIER_IDLE_CPU_MIN_MILLICORES: "sandbox.idle.cpuMinMillicores",
   ATELIER_IDLE_MAX_KEEP_AWAKE_HOURS: "sandbox.idle.maxKeepAwakeHours",
+  ATELIER_IDLE_DESTROY_PAUSED_DAYS: "sandbox.idle.destroyPausedDays",
   ATELIER_AGENT_PORT: "ports.agent",
 
   ATELIER_IMAGE_BUILDER_KIND: "imageBuilder.kind",

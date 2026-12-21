@@ -1153,6 +1153,38 @@ export class RuntimeService {
     return { ref, hash };
   }
 
+  /** The ids of the paused sandboxes. */
+  listPausedIds(): string[] {
+    return this.sandboxes
+      .list()
+      .filter((r) => r.status === "paused")
+      .map((r) => r.id);
+  }
+
+  /** A paused sandbox with when it was paused (its pause snapshot's creation
+   * time, else the record's last update), or undefined when it is unknown or
+   * not paused. A synchronous store read. */
+  getPaused(id: string):
+    | {
+        id: string;
+        pausedAt: string;
+        metadata: Record<string, string>;
+        annotations: Record<string, string>;
+      }
+    | undefined {
+    const r = this.sandboxes.get(id);
+    if (r?.status !== "paused") return undefined;
+    return {
+      id: r.id,
+      pausedAt:
+        (r.pauseSnapshotRef &&
+          this.snapshots.get(r.pauseSnapshotRef)?.createdAt) ||
+        r.updatedAt,
+      metadata: r.metadata,
+      annotations: r.spec.annotations ?? {},
+    };
+  }
+
   /**
    * Snapshot sandbox `sourceId` and boot a new sandbox from that snapshot.
    * Mechanism only: `derive` (policy, supplied by the caller) turns the

@@ -72,7 +72,8 @@
       "files": true,
       "cpu": false,
       "cpuMinMillicores": 250,
-      "maxKeepAwakeHours": 24
+      "maxKeepAwakeHours": 24,
+      "destroyPausedDays": 0
     }
   },
   "ports": {
