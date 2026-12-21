@@ -1,0 +1,31 @@
+{
+  "name": "Security",
+  "description": "dev-base plus Docker Engine (with buildx and compose) and OS-level security tools (nmap, tcpdump, socat, gdb, strace, sqlmap, hydra, ...). The base for the `security` toolbox, which grants sudo and runs dockerd; no sudo is baked in.",
+  "volumeSize": 10,
+  "tools": [
+    "docker",
+    "nmap",
+    "nc",
+    "socat",
+    "tcpdump",
+    "dig",
+    "whois",
+    "traceroute",
+    "gdb",
+    "strace",
+    "ltrace",
+    "sqlmap",
+    "hydra",
+    "pipx"
+  ],
+  "base": "dev-base",
+  "official": true,
+  "dependsOn": ["dev-base"],
+  "substitutions": [
+    {
+      "token": "atelier/dev-base:latest",
+      "kind": "seed",
+      "seed": "dev-base"
+    }
+  ]
+}
