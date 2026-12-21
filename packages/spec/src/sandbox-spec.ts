@@ -190,6 +190,66 @@ export const ToolsetRefSchema = Type.Object(
 );
 export type ToolsetRef = Static<typeof ToolsetRefSchema>;
 
+// ── security ────────────────────────────────────────────────────────────────
+
+/**
+ * Outbound network of a sandbox. `open` (the default): whatever the cluster
+ * allows. `internet`: DNS and the public internet only, never the cluster's
+ * own addresses (pods, Services, the nodes, private and link-local ranges).
+ * The Kubernetes backend labels the pod `atelier.dev/egress: internet` and
+ * refuses to boot it unless the operator's NetworkPolicy for that label
+ * exists; the Docker backend cannot enforce it and refuses the spec.
+ */
+export const SandboxEgressSchema = Type.Union(
+  [Type.Literal("open"), Type.Literal("internet")],
+  { $id: "SandboxEgress" },
+);
+export type SandboxEgress = Static<typeof SandboxEgressSchema>;
+
+/**
+ * The guest's privileges and network, for an "open" sandbox (security work:
+ * sudo, Docker inside the sandbox, packet tools). Mechanism only: who may ask
+ * for it is control's concern. The VM is the isolation boundary, so
+ * `privileged` widens what runs inside the guest, never what reaches the host
+ * (Kata runs privileged containers without host devices).
+ */
+export const SandboxSecuritySchema = Type.Object(
+  {
+    /**
+     * Run the sandbox container privileged inside its VM: every capability,
+     * writable cgroups and `/sys`, the guest's devices. What Docker inside the
+     * sandbox needs. The Docker backend's containers already are.
+     */
+    privileged: Type.Optional(Type.Boolean()),
+    egress: Type.Optional(SandboxEgressSchema),
+  },
+  { additionalProperties: false, $id: "SandboxSecurity" },
+);
+export type SandboxSecurity = Static<typeof SandboxSecuritySchema>;
+
+/**
+ * Combine security requests (a spec's own and its toolboxes'): privileged if
+ * any asks for it, `internet` egress if any asks for it (the narrower network
+ * wins). Absent when nothing asks for anything, so a spec without it
+ * round-trips unchanged.
+ */
+export function mergeSandboxSecurity(
+  ...requests: ReadonlyArray<SandboxSecurity | undefined>
+): SandboxSecurity | undefined {
+  const privileged = requests.some((r) => r?.privileged === true);
+  const internet = requests.some((r) => r?.egress === "internet");
+  const open = requests.some((r) => r?.egress === "open");
+  if (!privileged && !internet && !open) return undefined;
+  return {
+    ...(privileged ? { privileged: true } : {}),
+    ...(internet
+      ? { egress: "internet" as const }
+      : open
+        ? { egress: "open" as const }
+        : {}),
+  };
+}
+
 // ── the spec ────────────────────────────────────────────────────────────────
 
 export const SandboxSpecSchema = Type.Object(
@@ -213,6 +273,8 @@ export const SandboxSpecSchema = Type.Object(
      * runtime and throws a `ValidationError` on a duplicate ref.
      */
     toolsets: Type.Optional(Type.Array(ToolsetRefSchema)),
+    /** Guest privileges and outbound network (`SandboxSecuritySchema`). */
+    security: Type.Optional(SandboxSecuritySchema),
     timeoutSeconds: Type.Optional(Type.Number()),
     /** Opaque pass-through — the runtime threads it and never reads it. */
     metadata: Type.Optional(Type.Record(Type.String(), Type.String())),
