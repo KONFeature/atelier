@@ -38,6 +38,7 @@ export function registerSystemTools(
         kind: z.enum(["human", "service"]),
         username: z.string(),
         orgs: z.array(z.object({}).passthrough()),
+        personalOrgId: z.string().optional(),
         defaultOrgId: z.string().optional(),
         defaultImage: z.string(),
         toolboxes: z.array(z.object({}).passthrough()),

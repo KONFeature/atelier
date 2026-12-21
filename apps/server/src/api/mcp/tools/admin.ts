@@ -365,13 +365,17 @@ export function registerAdminTools(
           .optional()
           .describe("action=warm_pool: the org the warm sandboxes run in"),
       }),
-      outputSchema: z.object({
-        prebuilds: z.array(z.object({}).passthrough()).optional(),
-        jobId: z.string().optional(),
-        status: z.string().optional(),
-        ref: z.string().optional(),
-        warmPool: z.object({}).passthrough().optional(),
-      }),
+      // Each action's main fields; an action adds its own (`passthrough`,
+      // which a client validating results accepts). So do the tools below.
+      outputSchema: z
+        .object({
+          prebuilds: z.array(z.object({}).passthrough()).optional(),
+          jobId: z.string().optional(),
+          status: z.string().optional(),
+          ref: z.string().optional(),
+          warmPool: z.object({}).passthrough().optional(),
+        })
+        .passthrough(),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -551,12 +555,14 @@ export function registerAdminTools(
           .optional()
           .describe("action=transfer: only preview what could move"),
       }),
-      outputSchema: z.object({
-        toolboxes: z.array(z.object({}).passthrough()).optional(),
-        id: z.string().optional(),
-        status: z.string().optional(),
-        jobId: z.string().optional(),
-      }),
+      outputSchema: z
+        .object({
+          toolboxes: z.array(z.object({}).passthrough()).optional(),
+          id: z.string().optional(),
+          status: z.string().optional(),
+          jobId: z.string().optional(),
+        })
+        .passthrough(),
       annotations: {
         readOnlyHint: false,
         destructiveHint: true,
@@ -779,13 +785,15 @@ export function registerAdminTools(
           .optional()
           .describe("rebuild: rebuild even if the image is already built"),
       }),
-      outputSchema: z.object({
-        images: z.array(z.object({}).passthrough()).optional(),
-        seeds: z.array(z.object({}).passthrough()).optional(),
-        name: z.string().optional(),
-        status: z.string().optional(),
-        log: z.string().optional(),
-      }),
+      outputSchema: z
+        .object({
+          images: z.array(z.object({}).passthrough()).optional(),
+          seeds: z.array(z.object({}).passthrough()).optional(),
+          name: z.string().optional(),
+          status: z.string().optional(),
+          log: z.string().optional(),
+        })
+        .passthrough(),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -860,10 +868,12 @@ export function registerAdminTools(
           .optional()
           .describe("set: the new value"),
       }),
-      outputSchema: z.object({
-        entries: z.array(z.object({}).passthrough()).optional(),
-        key: z.string().optional(),
-      }),
+      outputSchema: z
+        .object({
+          entries: z.array(z.object({}).passthrough()).optional(),
+          key: z.string().optional(),
+        })
+        .passthrough(),
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
