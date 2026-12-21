@@ -7,6 +7,9 @@
  *  - clone: the repo has no bake at all and the caller asked for none
  *    (`repo.bake: false`). Boot the bare image and clone the repo into the
  *    home; the caller's setup steps then run in the clone.
+ * A warm claim with a `repo` also refreshes the clone it already has (a switch
+ * with `refresh`: the same branch, or the clone's current one, fetched and
+ * checked out at its head); its steps re-run only if HEAD moved.
  * Either way the repo is ready before any process starts (`prepareRepo`, the
  * create's `beforeProcesses`), so neither a dev server nor an agent sees the
  * wrong tree, and the steps run as a `sandbox-setup` job once the sandbox is
@@ -32,6 +35,8 @@ import type { RuntimeService } from "../../runtime/index.ts";
 const BUILD_STEP_TIMEOUT_MS = 600_000;
 /** The checkout's or clone's budget: one shallow fetch of one branch. */
 const CHECKOUT_TIMEOUT_MS = 120_000;
+/** What the checkout shell prints when it moved HEAD. */
+const HEAD_MOVED = "atelier:head-moved";
 
 type SetupRuntime = Pick<
   RuntimeService,
@@ -44,7 +49,10 @@ export interface BranchSwitch {
   /** The prebuild the sandbox boots from. */
   baseRef: string;
   url: string;
-  branch: string;
+  /** Absent on a refresh: the clone's current branch. */
+  branch?: string;
+  /** The clone is already on `branch`: update it to the branch's head. */
+  refresh?: true;
   /** Where that prebuild cloned the repo, relative to the dev home. */
   clonePath: string;
   /** The prebuild's whole `build[]`, re-run once the branch is checked out. */
@@ -69,23 +77,26 @@ export type RepoSetup = BranchSwitch | RepoClone;
 
 /**
  * The switch of `base`'s clone of `url` to `branch`, or `undefined` when
- * `base` does not clone `url`, no branch is named, or the clone is already
- * on it (nothing to switch).
+ * `base` does not clone `url`, or no branch is named or the clone is already
+ * on it (nothing to switch) and no `refresh` is asked for.
  */
 export function planBranchSwitch(
   runtime: Pick<RuntimeService, "prebuildSurface">,
   base: PrebuildRecord,
   url: string,
   branch: string | undefined,
+  refresh = false,
 ): BranchSwitch | undefined {
   const clone = prebuildRepoFor(base, url);
-  const target = branch?.trim();
-  if (!clone || !target || clone.branch?.trim() === target) return undefined;
+  const target = branch?.trim() || undefined;
+  const same = !target || clone?.branch?.trim() === target;
+  if (!clone || (same && !refresh)) return undefined;
   return {
     mode: "switch",
     baseRef: base.ref,
     url,
-    branch: target,
+    ...(target ? { branch: target } : {}),
+    ...(same ? { refresh: true as const } : {}),
     clonePath: clone.clonePath,
     build: base.spec?.build ?? [],
     devServers: (runtime.prebuildSurface(base.ref).processes ?? []).map(
@@ -144,19 +155,36 @@ function isPlausibleBranch(branch: string): boolean {
  * The shell that moves the clone at `clonePath` to `branch`. The bake's clone
  * is `--depth 1` and so tracks only its own branch: add this one to the
  * fetch refspec (once), fetch its tip shallowly, and check it out tracking
- * `origin/<branch>`, so a later `git pull` or `git push` just works.
+ * `origin/<branch>`, so a later `git pull` or `git push` just works. Without
+ * a branch it is the clone's current one. A clone already on the branch at
+ * the fetched commit is left untouched. Its last output line says whether
+ * HEAD moved.
  */
 export function branchCheckoutCommand(
   clonePath: string,
-  branch: string,
+  branch?: string,
 ): string {
-  const tracking = `refs/remotes/origin/${branch}`;
-  const refspec = shQuote(`+refs/heads/${branch}:${tracking}`);
+  const refspec = branch
+    ? shQuote(`+refs/heads/${branch}:refs/remotes/origin/${branch}`)
+    : '"+refs/heads/$b:refs/remotes/origin/$b"';
+  // Forced: build steps may leave tracked files modified, and nobody has
+  // worked in a freshly booted or claimed sandbox yet.
   return [
     `cd ${shQuote(clonePath)}`,
-    `{ git config --get-all remote.origin.fetch | grep -qxF ${refspec} || git config --add remote.origin.fetch ${refspec}; }`,
+    "before=$(git rev-parse HEAD)",
+    ...(branch
+      ? [
+          `b=${shQuote(branch)}`,
+          `{ git config --get-all remote.origin.fetch | grep -qxF ${refspec} || git config --add remote.origin.fetch ${refspec}; }`,
+        ]
+      : ["b=$(git symbolic-ref --short HEAD)"]),
     `git fetch --depth 1 origin ${refspec}`,
-    `git checkout -B ${shQuote(branch)} ${shQuote(tracking)} --`,
+    `{ [ "$(git symbolic-ref -q --short HEAD)" = "$b" ] && [ "$before" = "$(git rev-parse "refs/remotes/origin/$b")" ] || ${
+      branch
+        ? `git checkout -f -B ${shQuote(branch)} ${shQuote(`refs/remotes/origin/${branch}`)} --`
+        : 'git checkout -f -B "$b" "refs/remotes/origin/$b" --'
+    }; }`,
+    `{ [ "$before" = "$(git rev-parse HEAD)" ] || echo ${HEAD_MOVED}; }`,
   ].join(" && ");
 }
 
@@ -182,7 +210,8 @@ function reason(err: unknown): string {
  * Get the repo ready in the booted guest (`beforeProcesses` of the create):
  * switch or clone it, then record it on the sandbox
  * (`SANDBOX_CHECKOUT_ANNOTATION`). Never throws: returns the warning when it
- * failed (the sandbox keeps the prebuild's branch, or has no clone).
+ * failed (the sandbox keeps the prebuild's branch, or has no clone), else
+ * whether the tree changed (a refresh that did not move HEAD: no).
  */
 export async function prepareRepo(
   runtime: SetupRuntime,
@@ -190,21 +219,29 @@ export async function prepareRepo(
   plan: RepoSetup,
   onProgress: (msg: string) => void,
   timeoutMs = CHECKOUT_TIMEOUT_MS,
-): Promise<string | undefined> {
+): Promise<{ warning?: string; changed: boolean }> {
   const name = repoShortName(plan.url);
-  const failed = (why: string) =>
-    plan.mode === "switch"
-      ? `Could not switch ${name} to ${plan.branch} (${why}); the sandbox ` +
-        "is on the prebuild's branch."
-      : `Could not clone ${name} (${why}); the sandbox starts without it.`;
+  const refresh = plan.mode === "switch" && plan.refresh;
+  const failed = (why: string) => ({
+    changed: false,
+    warning: refresh
+      ? `Could not update ${name} (${why}); the sandbox keeps the prebuild's checkout.`
+      : plan.mode === "switch"
+        ? `Could not switch ${name} to ${plan.branch} (${why}); the sandbox ` +
+          "is on the prebuild's branch."
+        : `Could not clone ${name} (${why}); the sandbox starts without it.`,
+  });
   if (plan.branch !== undefined && !isPlausibleBranch(plan.branch)) {
     return failed("invalid branch name");
   }
   onProgress(
     plan.mode === "switch"
-      ? `switching ${plan.clonePath} to ${plan.branch}…`
+      ? refresh
+        ? `updating ${plan.clonePath}…`
+        : `switching ${plan.clonePath} to ${plan.branch}…`
       : `cloning ${name} into ${plan.clonePath}…`,
   );
+  let changed = true;
   try {
     const res = await runtime.exec(id, {
       command:
@@ -217,6 +254,7 @@ export async function prepareRepo(
     if (res.exitCode !== 0) {
       return failed(lastLine(res.stderr) ?? `exit ${res.exitCode}`);
     }
+    if (refresh) changed = lastLine(res.stdout) === HEAD_MOVED;
   } catch (err) {
     return failed(reason(err));
   }
@@ -225,7 +263,7 @@ export async function prepareRepo(
     SANDBOX_CHECKOUT_ANNOTATION,
     plan.branch ? `${plan.url}#${plan.branch}` : plan.url,
   );
-  return undefined;
+  return { changed };
 }
 
 /** What a `sandbox-setup` job settles with (its feed `result`). */
@@ -253,7 +291,11 @@ export async function runRepoSetup(
   };
   const stepFailed = (step: string, why: string) =>
     (plan.mode === "switch"
-      ? `Build step failed after switching to ${plan.branch}`
+      ? `Build step failed after ${
+          plan.refresh
+            ? `updating ${plan.clonePath}`
+            : `switching to ${plan.branch}`
+        }`
       : `Setup step failed in ${plan.clonePath}`) +
     `: ${step} (${why}). Dependencies may be missing or out of date.`;
   for (const step of plan.build) {

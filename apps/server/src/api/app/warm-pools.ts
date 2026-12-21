@@ -18,6 +18,10 @@
  *    (owner, name, metadata, env, files) instead of a cold boot.
  *  - Warm sandboxes are reachable by nobody (control/sandbox-access.ts),
  *    hidden from every list, never idle-paused, adopted after a restart.
+ *  - A stale recipe keeps its warm sandboxes claimable while it re-bakes;
+ *    the replacements boot once the new snapshot exists, and the old ones go
+ *    only when the target is ready on it (the pool overshoots its size
+ *    meanwhile).
  *  - Leak control: a pool is only filled while its recipe was spawned within
  *    `prebuild.warmPoolIdleDays`, and every pool together is capped by
  *    `prebuild.warmPoolMaxTotal`.
@@ -161,9 +165,9 @@ export interface WarmPoolsDeps {
 
 /** What one pass found for a pool with a share of the cap: `hold` keeps
  * its sandboxes as they are (its spec could not be resolved this time: a
- * repo HEAD that did not resolve, an error); `stale` destroys them (the
- * recipe needs a bake, so no spawn can claim them); else the spec its warm
- * sandboxes boot. */
+ * repo HEAD that did not resolve, an error); `stale` keeps them too, while
+ * the recipe re-bakes (nothing boots on the old snapshot); else the spec its
+ * warm sandboxes boot. */
 type PoolResolution =
   | { hold: true }
   | { stale: true }
@@ -415,6 +419,30 @@ export class WarmPools {
     return this.control.warmPoolService
       .listSandboxes()
       .some((s) => s.poolId === poolId && this.isReady(s));
+  }
+
+  /** Whether any pool has a warm sandbox a claim could take right now. */
+  anyReady(): boolean {
+    return (
+      this.maxTotal() > 0 &&
+      this.control.warmPoolService.listSandboxes().some((s) => this.isReady(s))
+    );
+  }
+
+  /** The snapshot the newest ready warm sandbox of the pool booted from. */
+  async readySnapshot(poolId: string): Promise<string | undefined> {
+    if (this.maxTotal() === 0) return undefined;
+    const newest = this.control.warmPoolService
+      .listSandboxes()
+      .filter((s) => s.poolId === poolId && this.isReady(s))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+    try {
+      return newest
+        ? (await this.runtime.get(newest.sandboxId)).bootedFrom?.ref
+        : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -721,15 +749,14 @@ export class WarmPools {
   }
 
   /** How many warm sandboxes a pool can use this pass, when it cannot
-   * boot more (undefined: no limit): none while its recipe is stale, the
-   * ones it has while it holds or while its boots are stopped or backing
-   * off (`act` boots nothing for it). */
+   * boot more (undefined: no limit): the ones it has while its recipe is
+   * stale, it holds, or its boots are stopped or backing off (`act` boots
+   * nothing for it). */
   private usable(
     poolId: string,
     resolution: PoolResolution,
     rows: WarmSandbox[],
   ): number | undefined {
-    if ("stale" in resolution) return 0;
     const live = rows.filter(
       (s) =>
         s.poolId === poolId &&
@@ -737,18 +764,24 @@ export class WarmPools {
         !this.destroying.has(s.sandboxId) &&
         !this.destroyAfterBoot.has(s.sandboxId),
     );
-    if ("hold" in resolution) return live.length;
+    if ("hold" in resolution || "stale" in resolution) return live.length;
     const failed = this.bootFailures.get(poolId);
     // Another key (a re-bake, a toolbox change) starts over (`act`).
     if (!failed || failed.key !== resolution.key) return undefined;
     const retryAt = this.bootRetryAt(failed);
     if (retryAt !== undefined && this.now() >= retryAt) return undefined;
-    return live.filter((s) => s.warmKey === resolution.key).length;
+    // Stopped for good: the old key's would only wait for a replacement.
+    if (retryAt === undefined) {
+      return live.filter((s) => s.warmKey === resolution.key).length;
+    }
+    return live.length;
   }
 
-  /** Apply the plans: destroy dead, stale and surplus warm sandboxes, then
-   * boot the missing ones within the server-wide cap and boot concurrency,
-   * one pool after the other. Synchronous, so no claim interleaves. */
+  /** Apply the plans: destroy dead, superseded and surplus warm sandboxes
+   * (the old snapshot's only once the target is ready on the current one),
+   * then boot the missing ones within the server-wide cap and boot
+   * concurrency, one pool after the other. Synchronous, so no claim
+   * interleaves. */
   private act(plans: Map<string, PoolPlan>): void {
     const rows = this.control.warmPoolService
       .listSandboxes()
@@ -758,12 +791,16 @@ export class WarmPools {
           !this.destroyAfterBoot.has(s.sandboxId),
       );
     const missing = new Map<string, number>();
+    // Old-snapshot sandboxes kept until their replacements are ready: they
+    // do not count against the cap, so the replacements can boot.
+    const superseded = new Set<string>();
     for (const [poolId, plan] of plans) {
       const alive = rows
         .filter((s) => s.poolId === poolId && s.state === "warm")
         .filter((s) => this.keepAlive(s));
-      if ("hold" in plan) {
+      if ("hold" in plan || "stale" in plan) {
         // Kept as they are, within the pool's share of the cap.
+        // (A stale recipe's are still claimable.)
         const surplus = [...alive]
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
           .slice(0, Math.max(0, alive.length - plan.target));
@@ -773,9 +810,15 @@ export class WarmPools {
         continue;
       }
       const fresh: WarmSandbox[] = [];
+      const old: WarmSandbox[] = [];
       for (const s of alive) {
-        if ("key" in plan && s.warmKey === plan.key) fresh.push(s);
-        else if ("stale" in plan) this.destroy(s.sandboxId, "recipe is stale");
+        ("key" in plan && s.warmKey === plan.key ? fresh : old).push(s);
+      }
+      const replaced =
+        "key" in plan &&
+        fresh.filter((s) => this.isReady(s)).length >= plan.target;
+      for (const s of old) {
+        if ("key" in plan && !replaced) superseded.add(s.sandboxId);
         else this.destroy(s.sandboxId, "stale warm key or pool emptied");
       }
       fresh.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -810,12 +853,12 @@ export class WarmPools {
           !this.destroying.has(s.sandboxId) &&
           !this.destroyAfterBoot.has(s.sandboxId),
       );
-    let total = live.length;
+    let total = live.filter((s) => !superseded.has(s.sandboxId)).length;
     const max = this.maxTotal();
     // A lowered cap (0: warm pools off): the newest warm sandboxes go, never
     // one being claimed.
     const surplus = live
-      .filter((s) => s.state === "warm")
+      .filter((s) => s.state === "warm" && !superseded.has(s.sandboxId))
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     for (const s of surplus) {
       if (total <= max) break;

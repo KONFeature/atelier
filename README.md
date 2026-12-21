@@ -18,7 +18,7 @@ over MCP.
   every later sandbox from a copy-on-write clone. A prebuild is keyed on the
   base image and each repo's HEAD, so a push rebuilds it. A prebuild can keep
   a warm pool: sandboxes booted ahead (none by default), so a spawn takes one
-  in a second or two; a re-bake or a toolbox change replaces them.
+  in a second or two; a re-bake or a toolbox change replaces them (the old ones serve until the new ones are ready).
 - **Agent tasks.** Hand a prompt to the coding agent inside a sandbox
   (OpenCode or pi, over [ACP](https://agentclientprotocol.com)) and collect
   the result later. Agents approve their own permission requests: the VM is the
@@ -58,7 +58,7 @@ sandboxes and GitHub credential instead of a person's.
 |------|---------|
 | `whoami` | The caller, orgs, default image, available toolboxes and recent prebuilds |
 | `get_sandbox` | Read one sandbox or list them; can wait for a status |
-| `create_sandbox` | Start a sandbox; returns the id and a job at once (`running` already when a warm sandbox of the prebuild was ready, after its branch checkout for a `repo`) |
+| `create_sandbox` | Start a sandbox; returns the id and a job at once (`running` already when a warm sandbox of the prebuild was ready, after its repo refresh for a `repo`) |
 | `sandbox_lifecycle` | `pause`, `resume`, `snapshot`, `fork`, `keep_awake` |
 | `destroy_sandbox` | Delete a sandbox |
 | `exec` | Run a command; output is capped, head and tail; per-call `env` (e.g. secrets, never stored) |

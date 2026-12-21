@@ -52,6 +52,7 @@ import type { IdleReaper } from "../idle-reaper.ts";
 import { ownedJobMetadata } from "../job-access.ts";
 import { requireSourceAccess } from "../sandbox-guard.ts";
 import {
+  type BranchSwitch,
   planBranchSwitch,
   planRepoClone,
   prepareRepo,
@@ -105,6 +106,8 @@ export interface SandboxOpsDeps {
 /** A spawn's spec, resolved to what the runtime boots. */
 interface ResolvedSpawn {
   spec: SandboxSpec;
+  /** What resolving it reported, replayed when a cold boot reuses it. */
+  progress?: string[];
   /** A branch switch or clone to run before the processes start. */
   repoSetup?: RepoSetup;
   warnings: string[];
@@ -300,7 +303,7 @@ export class SandboxOps {
    *
    * A spawn of a prebuild recipe with a ready warm sandbox first tries to
    * claim it (`claimWarm`): then the job's sandbox is the claimed one,
-   * already running (its branch switched first), and the job succeeds at once. A named create (the
+   * already running (its repo refreshed first), and the job succeeds at once. A named create (the
    * `atelier.dev/name` annotation) made while another of the caller's with
    * the same name has not dispatched its job yet gets that job.
    */
@@ -367,12 +370,17 @@ export class SandboxOps {
    * job is then a record of the claim (its `sandboxId` the claimed one,
    * succeeded at once). Anything else is a miss, logged with its reason, and
    * the spawn boots cold as usual (from the spec resolved here, if it got
-   * that far): a recipe that needs a bake, another key (resources,
-   * toolboxes, org, env, files), a `repo` with no named recipe. A `repo` on a
-   * named recipe claims, then its branch is checked out in the claimed
-   * sandbox before the job reports it. What a spawn alone decides
-   * (its org, resources, explicit toolboxes) is checked before anything is
-   * resolved.
+   * that far): a recipe that needs a bake (unless the spawn carries a
+   * `repo`, below), another key (resources, toolboxes, org, env, files).
+   * A `repo` with an image source and no named recipe resolves the same way
+   * and claims when it resolves to a stored prebuild whose recipe has a
+   * ready warm sandbox (a clone at boot or a bake is a miss). A `repo` on a
+   * named recipe whose key misses (its repos moved) claims a ready warm
+   * sandbox of the recipe's pool, whatever snapshot it booted from. Every
+   * claim with a `repo` refreshes it in the claimed sandbox (its branch
+   * checked out at its head) before the job reports it. What a spawn alone
+   * decides (its org, resources, explicit toolboxes) is checked before
+   * anything is resolved.
    */
   private async claimWarm(
     user: SandboxActor,
@@ -381,55 +389,72 @@ export class SandboxOps {
   ): Promise<{ job: JobRecord } | { resolved?: ResolvedSpawn }> {
     const { warmPools } = this;
     if (!warmPools) return {};
-    const recipe =
+    const named =
       req.prebuild ??
       ("snapshot" in req.source
         ? this.runtime.prebuildSpec(req.source.snapshot)
         : undefined);
-    if (!recipe) return {};
-    const poolId = warmPoolId(recipe);
+    if (!named && !(req.repo && "image" in req.source)) return {};
+    // A repo-only spawn's pool is the one of the prebuild it resolves to.
+    let poolId = named && warmPoolId(named);
     const cheapMiss = this.cheapWarmMiss(user, req, poolId);
     if (cheapMiss) {
       log.info({ poolId, reason: cheapMiss }, "warm pool miss");
       return {};
     }
-    if (!warmPools.hasReady(poolId)) return {};
-    let resolved: ResolvedSpawn | undefined;
-    try {
-      const outcome = await settledWithin(
-        this.resolveSpawn(user, req, () => {}, { bake: false }),
-        CLAIM_RESOLVE_MS,
-      );
-      if (!outcome.settled) {
-        log.info(
-          { poolId, reason: "spec resolution too slow" },
-          "warm pool miss",
-        );
-        return {};
-      }
-      resolved = outcome.value;
-    } catch (err) {
-      log.info(
-        { poolId, err, reason: "spec resolution failed" },
-        "warm pool miss",
-      );
+    if (
+      poolId === undefined ? !warmPools.anyReady() : !warmPools.hasReady(poolId)
+    ) {
       return {};
     }
-    if (!resolved) {
-      log.info({ poolId, reason: "needs a bake" }, "warm pool miss");
-      return { resolved };
+    // One budget for every resolution of this claim.
+    const deadline = this.now() + CLAIM_RESOLVE_MS;
+    let resolved = await this.probeSpawn(user, req, poolId, deadline);
+    if (poolId === undefined) {
+      const source = resolved?.spec.source;
+      const recipe =
+        source && "snapshot" in source
+          ? this.runtime.prebuildSpec(source.snapshot)
+          : undefined;
+      if (!recipe) return { resolved };
+      poolId = warmPoolId(recipe);
+      const miss = this.cheapWarmMiss(user, req, poolId);
+      if (miss || !warmPools.hasReady(poolId)) {
+        log.info({ poolId, reason: miss ?? "none ready" }, "warm pool miss");
+        return { resolved };
+      }
     }
-    const created = await warmPools.claim(poolId, resolved.spec);
-    if (!created) return { resolved };
-    warmPools.saveDeclared(user.id, resolved.prebuild, resolved.orgId);
-    // The claimed sandbox already reads `running`: switch its branch before
+    let created = resolved && (await warmPools.claim(poolId, resolved.spec));
+    if (!created && named && req.repo) {
+      // Its repos moved past the recipe's snapshots: any ready sandbox of the
+      // pool does, its repo is refreshed below.
+      const snapshot = await warmPools.readySnapshot(poolId);
+      const fresh = snapshot
+        ? await this.probeSpawn(
+            user,
+            { ...req, prebuild: undefined, source: { snapshot } },
+            poolId,
+            deadline,
+          )
+        : undefined;
+      created = fresh && (await warmPools.claim(poolId, fresh.spec));
+      if (created) resolved = fresh;
+    }
+    if (!created || !resolved) return { resolved };
+    warmPools.saveDeclared(
+      user.id,
+      req.prebuild ?? resolved.prebuild,
+      resolved.orgId,
+    );
+    // The claimed sandbox already reads `running`: refresh its repo before
     // any job names it, so nothing sees or writes the old tree.
-    const plan = resolved.repoSetup;
+    const plan =
+      resolved.repoSetup ?? this.refreshPlan(resolved.spec, req.repo);
     const warnings = [...resolved.warnings];
     if (plan) {
       const onLog = (msg: string) =>
         log.info({ sandboxId: created.id, poolId }, msg);
-      const warning = await prepareRepo(
+      const { warning, changed } = await prepareRepo(
         this.runtime,
         created.id,
         plan,
@@ -439,10 +464,7 @@ export class SandboxOps {
       if (warning) {
         warnings.push(warning);
         onLog(`warning: ${warning}`);
-      } else if (plan.build.length > 0) {
-        const setup = this.startRepoSetup(user.id, created.id, plan);
-        onLog(`setup steps run in the background (job ${setup.id})`);
-      } else {
+      } else if (changed && plan.build.length === 0) {
         warnings.push(
           ...(await restartDevServers(
             this.runtime,
@@ -451,6 +473,9 @@ export class SandboxOps {
             onLog,
           )),
         );
+      } else if (changed) {
+        const setup = this.startRepoSetup(user.id, created.id, plan);
+        onLog(`setup steps run in the background (job ${setup.id})`);
       }
     }
     const result = warnings.length > 0 ? { ...created, warnings } : created;
@@ -471,13 +496,58 @@ export class SandboxOps {
     return { job };
   }
 
+  /** The spawn's spec resolved without baking, before `deadline`;
+   * undefined (logged) when it needs a bake, took too long or failed. Its
+   * progress messages are kept for a cold boot that reuses it. */
+  private async probeSpawn(
+    user: SandboxActor,
+    req: CreateSandboxRequest,
+    poolId: string | undefined,
+    deadline: number,
+  ): Promise<ResolvedSpawn | undefined> {
+    const progress: string[] = [];
+    try {
+      const outcome = await settledWithin(
+        this.resolveSpawn(user, req, (m) => progress.push(m), { bake: false }),
+        Math.max(0, deadline - this.now()),
+      );
+      if (outcome.settled && outcome.value)
+        return { ...outcome.value, progress };
+      const reason = outcome.settled
+        ? "needs a bake"
+        : "spec resolution too slow";
+      log.info({ poolId, reason }, "warm pool miss");
+    } catch (err) {
+      log.info(
+        { poolId, err, reason: "spec resolution failed" },
+        "warm pool miss",
+      );
+    }
+    return undefined;
+  }
+
+  /** The refresh of the spawn's `repo` in a claimed sandbox booted from the
+   * resolved `spec`'s snapshot, if that prebuild clones it. */
+  private refreshPlan(
+    spec: SandboxSpec,
+    repo: CreateSandboxRequest["repo"],
+  ): BranchSwitch | undefined {
+    if (!repo || !("snapshot" in spec.source)) return undefined;
+    const { snapshot } = spec.source;
+    const record = this.runtime.listPrebuilds().find((p) => p.ref === snapshot);
+    return (
+      record &&
+      planBranchSwitch(this.runtime, record, repo.url, repo.branch, true)
+    );
+  }
+
   /** Why a spawn cannot match the pool's warm sandboxes, from what it alone
-   * decides: another org (secrets), resources other than the defaults,
-   * explicit toolboxes. Undefined: worth resolving. */
+   * decides: another org (secrets, when its pool is known), resources other
+   * than the defaults, explicit toolboxes. Undefined: worth resolving. */
   private cheapWarmMiss(
     user: SandboxActor,
     req: CreateSandboxRequest,
-    poolId: string,
+    poolId?: string,
   ): string | undefined {
     if (req.toolboxes && req.toolboxes.length > 0) {
       return "explicit toolboxes";
@@ -491,7 +561,9 @@ export class SandboxOps {
       return "resources";
     }
     const orgId = resolveOrgId(this.control, user.id, req.orgId);
-    if (orgId !== this.warmPools?.orgOf(poolId)) return "another org";
+    if (poolId !== undefined && orgId !== this.warmPools?.orgOf(poolId)) {
+      return "another org";
+    }
     return undefined;
   }
 
@@ -705,6 +777,7 @@ export class SandboxOps {
     given?: ResolvedSpawn,
   ) {
     const { runtime } = this;
+    for (const message of given?.progress ?? []) onProgress(message);
     const resolved =
       given ??
       (await this.resolveSpawn(user, body, onProgress, { bake: true }));
@@ -722,7 +795,7 @@ export class SandboxOps {
       ...(plan
         ? {
             beforeProcesses: async (sandboxId: string) => {
-              const warning = await prepareRepo(
+              const { warning } = await prepareRepo(
                 runtime,
                 sandboxId,
                 plan,

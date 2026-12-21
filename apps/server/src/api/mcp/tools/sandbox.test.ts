@@ -436,7 +436,7 @@ describe("create_sandbox", () => {
       expect(fake.calls.created[0]?.source).toEqual({ snapshot: "snap-main" });
       // The checkout first (inside the create), then the bake's build steps.
       expect(fake.calls.exec.map((e) => e.req.command)).toEqual([
-        expect.stringContaining("git checkout -B 'feature/x'"),
+        expect.stringContaining("git checkout -f -B 'feature/x'"),
         "cd app && bun install",
       ]);
       expect(fake.calls.annotations).toEqual([
@@ -527,7 +527,7 @@ describe("create_sandbox", () => {
         snapshot: "snap-explicit-main",
       });
       expect(fake.calls.exec[0]?.req.command).toContain(
-        "git checkout -B 'feature/x'",
+        "git checkout -f -B 'feature/x'",
       );
     });
 
@@ -545,7 +545,7 @@ describe("create_sandbox", () => {
       expect(fake.calls.baked).toHaveLength(0);
       expect(fake.calls.created[0]?.source).toEqual({ snapshot: "snap-other" });
       expect(fake.calls.exec.map((e) => e.req.command)).toEqual([
-        expect.stringContaining("git checkout -B 'feature/x'"),
+        expect.stringContaining("git checkout -f -B 'feature/x'"),
         "cd app && bun install",
       ]);
     });

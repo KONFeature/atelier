@@ -265,9 +265,11 @@ the org's auto-inject toolboxes, default resources. It never bakes itself: a
 recipe whose snapshot went stale (a push, a base image rebuild, every repo
 HEAD resolved) gets the normal `prebuild` job while `prebuild.gitTracking`
 is on (at most every 15 minutes per pool, twice as long after each failed
-one, up to 6 hours), its warm sandboxes are destroyed (a spawn would bake,
-so none could be claimed) and nothing boots meanwhile. While a repo HEAD
-does not resolve, the pool is kept as it is. A warm sandbox has no owner and
+one, up to 6 hours). Its warm sandboxes stay, claimable, while it re-bakes
+(make-before-break): once the new snapshot exists the replacements boot, and
+the old ones are destroyed only when the pool has its target of ready
+sandboxes on it. While a repo HEAD does not resolve, the pool is kept as it
+is. A warm sandbox has no owner and
 carries the
 `atelier.dev/warm-pool` metadata (the pool id; a caller's value is dropped),
 which makes it reachable by nobody, server admins and local mode included,
@@ -285,7 +287,8 @@ restart a stopped pool.
 snapshot, toolset refs, resources, processes, ports, hooks, caches, env and
 files (its processes started with them) and the org. A re-bake, a toolbox
 change (auto-inject set, pinned version, recipe), another default size or
-dev server moves it: the stale warm sandboxes are destroyed and replaced.
+dev server moves it: the stale warm sandboxes are replaced (the old ones go
+when the new ones are ready, see above).
 
 **Claim.** `SandboxOps.startCreate` first checks whether the recipe the spawn
 names (an inline `prebuild`, or the prebuild its `source.snapshot` is) has a
@@ -300,21 +303,38 @@ spec's files (the owner's git credentials included), stores the requester's
 spec (owner, name, org, metadata, annotations; `$secret` refs kept) and
 restarts the idle clock. The `sandbox-create` job then names the claimed
 sandbox and succeeds at once, and `create_sandbox` answers its id with
-`status: "running"` (once the checkout is done, for a `repo` on another
-branch: within 15 s). A recipe that needs a bake, another key or a failed
+`status: "running"` (once the repo is refreshed, for a `repo`: within 15 s).
+A recipe that needs a bake (without a `repo`), another key or a failed
 hand-over (the sandbox is destroyed) boots cold, as before, from the spec
 resolved for the claim when it got that far.
 
-A spawn with `repo` claims too when it names its recipe (an inline `prebuild`
-or a `source.snapshot`); with an image `source` and no recipe it boots cold.
-On the baked branch it is a plain claim. On another, `claimWarm` checks the
-branch out in the claimed sandbox (`prepareRepo`) before it dispatches the
-job, so `create_sandbox` answers once the checkout is done (15 s at most, so the
-request stays inside the server's idle timeout), then
-starts the `sandbox-setup` job in the background when the recipe has build
-steps, as on a cold boot, or else restarts the dev servers that were running.
-A failed or slower checkout is a warning on the result: the sandbox stays
-claimed, on the baked branch.
+A spawn with `repo` claims in three cases, all with the same checks (org,
+default resources, no explicit toolboxes):
+
+- it names its recipe (an inline `prebuild` or a `source.snapshot`) and the
+  key matches;
+- it names its recipe but the key misses because the repos moved past the
+  recipe's snapshot (an inline recipe hashes the live repo HEADs, so after a
+  push it would need a bake): it takes a ready warm sandbox of the recipe's
+  pool whatever snapshot it booted from (`readySnapshot`), the spec resolved
+  for that snapshot (both resolutions share the one 10 s budget). A spawn
+  without `repo` still misses and bakes;
+- it has an image `source` and no recipe: it resolves as a cold spawn would,
+  with bake disabled (only while some pool has a ready sandbox), and claims
+  when that is a stored prebuild whose recipe has a ready warm sandbox. A
+  clone at boot or a bake is a miss, and the cold boot reuses that resolution.
+
+Every such claim refreshes the requested repo in the claimed sandbox
+(`prepareRepo`) before `claimWarm` dispatches the job: the requested branch
+(else the clone's current one) is fetched and checked out at its head, so
+`create_sandbox` answers once that is done (15 s at most, so the request stays
+inside the server's idle timeout). The checkout is forced (a fresh sandbox,
+build steps may have modified tracked files). Only if it switched branch or
+moved HEAD does it start the `sandbox-setup` job in the background when the
+recipe has build steps, as on a cold boot, or else restart the dev servers
+that were running; if it changed nothing, nothing runs. The recipe's other repos stay as baked. A failed
+or slower checkout is a warning on the result: the sandbox stays claimed, as
+it was baked.
 
 Hits and misses are logged with the reason. A `claiming` row that no
 claim in flight holds (its hand-over and then its destroy failed) is
@@ -349,8 +369,10 @@ declared ones; within each, a pool keeps the warm sandboxes it has, then the
 rest goes one per pool per round, and a pool with no share is not even
 checked for staleness. A pool that cannot use its share in a pass (its
 recipe stale, its spec unresolved, its boots backing off or stopped) keeps
-only the warm sandboxes it has (none while stale), and the rest of its
-share goes to the next pools in the same pass. Lowering it destroys the newest warm sandboxes
+only the warm sandboxes it has, and the rest of its
+share goes to the next pools in the same pass. Old-snapshot warm sandboxes
+kept until their replacements are ready do not count against the cap, so a
+pool transiently holds more than its size while a replacement boots. Lowering it destroys the newest warm sandboxes
 (never one being claimed) until they fit, not counting one already being
 destroyed or due to be once its boot ends, and 0 turns warm pools off (no
 claim either). A pool whose org was deleted keeps none. A warm sandbox boots from its
@@ -743,7 +765,7 @@ Conventions (`api/mcp/format.ts`):
   Params that apply to one mode only are rejected in the other.
 - **Async by default.** `create_sandbox` returns `{id, status: "creating",
   jobId}` at once (`running` when it claimed a
-  [warm sandbox](#warm-pools), after its branch checkout when it had one), and `get_sandbox` with `waitSeconds` (up to
+  [warm sandbox](#warm-pools), after its repo refresh when it had a `repo`), and `get_sandbox` with `waitSeconds` (up to
   50) waits for a status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
   wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`. A
   client with the Tasks extension gets a task instead (below).

@@ -274,10 +274,10 @@ describe("warm pools", () => {
       .list()
       .find((j) => j.kind === "prebuild" && j.metadata?.warmPool);
     expect(bake).toBeDefined();
-    // Nothing could claim the stale one (a spawn would bake): destroyed,
-    // and nothing boots meanwhile.
+    // The stale one stays (claimable) while the bake runs; nothing boots.
     await h.warm.settled();
-    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+    expect(h.warmIds()).toEqual([stale as string]);
+    expect(h.runtime.getStatus(stale as string)).toBe("running");
     expect((await h.settledJob(bake?.id as string)).status).toBe("succeeded");
 
     await h.warm.reconcile();
@@ -288,6 +288,99 @@ describe("warm pools", () => {
     expect(h.runtime.getStatus(stale as string)).toBeUndefined();
     const freshSource = (await h.runtime.get(fresh as string)).bootedFrom?.ref;
     expect(freshSource).not.toBe(ref);
+  });
+
+  test("the stale warm sandbox stays until its replacement is ready", async () => {
+    const h = setup();
+    const recipe: PrebuildSpec = {
+      source: { image: IMAGE },
+      repos: [{ url: "https://github.com/acme/app", clonePath: "app" }],
+    };
+    const { ref } = await h.bake(h.admin, recipe);
+    await h.setPool(ref, 1);
+    const [stale] = h.warmIds();
+    h.head.value = "2".repeat(40);
+    h.clock.now += LOOKUP_TTL;
+    await h.warm.reconcile();
+    const bake = h.jobs.list().find((j) => j.kind === "prebuild");
+    await h.settledJob(bake?.id as string);
+
+    // The replacement cannot boot: the old one is not given up.
+    const create = h.runtime.create.bind(h.runtime);
+    h.runtime.create = async () => {
+      throw new Error("no capacity");
+    };
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.warmIds()).toEqual([stale as string]);
+    expect(h.runtime.getStatus(stale as string)).toBe("running");
+
+    h.runtime.create = create;
+    h.clock.now += 60 * 60_000;
+    await h.warm.reconcile();
+    await h.warm.settled();
+    expect(h.warmIds()).toHaveLength(1);
+    expect(h.warmIds()).not.toContain(stale as string);
+    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+  });
+
+  const addNote = (h: ReturnType<typeof setup>) =>
+    h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "notes",
+      description: "a note",
+      build: [],
+      paths: [],
+      files: [{ path: "/home/dev/.note", content: "hi" }],
+    });
+
+  test("the old warm sandbox serves while its replacement boots, then goes", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const [old] = h.warmIds();
+    const create = h.runtime.create.bind(h.runtime);
+    let release = () => {};
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    h.runtime.create = async (spec, opts) => {
+      await gate;
+      return create(spec, opts);
+    };
+
+    addNote(h);
+    await h.warm.reconcile();
+    expect(h.warmIds()).toHaveLength(2);
+    expect(h.runtime.getStatus(old as string)).toBe("running");
+
+    release();
+    await h.warm.settled();
+    expect(h.warmIds()).toHaveLength(1);
+    expect(h.warmIds()).not.toContain(old as string);
+    expect(h.runtime.getStatus(old as string)).toBeUndefined();
+  });
+
+  test("boots that stopped on the new key give up the old warm sandbox", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const [old] = h.warmIds();
+    h.runtime.create = async () => {
+      throw new Error("no capacity");
+    };
+    const pass = async () => {
+      h.clock.now += 3 * 60 * 60_000;
+      await h.warm.reconcile();
+      await h.warm.settled();
+    };
+
+    addNote(h);
+    await pass();
+    // Retrying: the old one is kept.
+    expect(h.warmIds()).toEqual([old as string]);
+    for (let i = 0; i < 5; i++) await pass();
+    expect(h.warmIds()).toEqual([]);
+    expect(h.runtime.getStatus(old as string)).toBeUndefined();
   });
 
   const REPO_RECIPE: PrebuildSpec = {
@@ -316,6 +409,7 @@ describe("warm pools", () => {
     const h = setup();
     const { ref } = await h.bake(h.admin, REPO_RECIPE);
     await h.setPool(ref, 1);
+    const [stale] = h.warmIds();
     const bake = h.runtime.prebuild.bind(h.runtime);
     h.runtime.prebuild = async () => {
       throw new Error("build failed");
@@ -327,7 +421,7 @@ describe("warm pools", () => {
     const [first] = rebakes(h);
     expect((await h.settledJob(first?.id as string)).status).toBe("failed");
     await h.warm.settled();
-    expect(h.rows()).toEqual([]);
+    expect(h.warmIds()).toEqual([stale as string]);
 
     // Past the 15-minute interval, but one failure doubles it.
     h.clock.now += 16 * 60_000;
@@ -342,10 +436,11 @@ describe("warm pools", () => {
     expect((await h.settledJob(second?.id as string)).status).toBe("succeeded");
     await h.warm.reconcile();
     await h.warm.settled();
-    expect(h.rows()).toHaveLength(1);
+    expect(h.warmIds()).toHaveLength(1);
+    expect(h.warmIds()).not.toContain(stale as string);
   });
 
-  test("with prebuild.gitTracking off, a stale recipe is not re-baked and its warm sandboxes go", async () => {
+  test("with prebuild.gitTracking off, a stale recipe is not re-baked and its warm sandboxes stay", async () => {
     const h = setup();
     const { ref } = await h.bake(h.admin, REPO_RECIPE);
     await h.setPool(ref, 1);
@@ -357,8 +452,8 @@ describe("warm pools", () => {
     await h.warm.reconcile();
     await h.warm.settled();
     expect(rebakes(h)).toEqual([]);
-    expect(h.rows()).toEqual([]);
-    expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+    expect(h.warmIds()).toEqual([stale as string]);
+    expect(h.runtime.getStatus(stale as string)).toBe("running");
   });
 
   test("a re-bake job carries the recipe's labels, never server-owned keys", async () => {
