@@ -130,6 +130,35 @@ describe("ToolboxOps.resolveForSpawn", () => {
       }),
     ).rejects.toThrow(ForbiddenError);
   });
+
+  test("a sandbox only uses its own org's toolboxes", async () => {
+    const home = control.organizationService.create("Home", "own-home");
+    const away = control.organizationService.create("Away", "own-away");
+    control.userService.upsertFromLogin("own-u", "own-u", "o@x.test", "");
+    control.orgMemberService.addMember(home.id, "own-u", "member");
+    control.orgMemberService.addMember(away.id, "own-u", "member");
+    const secure = control.toolboxService.create(away.id, {
+      ...input,
+      slug: "secure",
+      autoInject: false,
+      security: { privileged: true },
+    });
+    const ref = toolboxArtifactName(secure);
+    const spawn = (orgId: string | undefined, picked: boolean) =>
+      ops.resolveForSpawn({
+        orgId,
+        userId: "own-u",
+        selectors: picked ? [ref] : [],
+        toolsets: picked ? [] : [{ ref }],
+      });
+
+    for (const orgId of [home.id, undefined]) {
+      await expect(spawn(orgId, true)).rejects.toThrow(ValidationError);
+      await expect(spawn(orgId, false)).rejects.toThrow(ValidationError);
+    }
+    const own = await spawn(away.id, true);
+    expect(own.applied.map((c) => c.id)).toEqual([secure.id]);
+  });
 });
 
 describe("ToolboxOps pin / publish / deleteVersion", () => {

@@ -438,8 +438,8 @@ export function registerSandboxTools(
           .optional()
           .describe(
             "Extra toolbox selectors to apply (`selector` from `whoami`, " +
-              "e.g. tb/<toolboxId>). Auto-included toolboxes are applied " +
-              "without listing them.",
+              "e.g. tb/<toolboxId>), from the sandbox's org only (`orgId`). " +
+              "Auto-included toolboxes are applied without listing them.",
           ),
         prebuild: z
           .record(z.string(), z.unknown())
@@ -479,7 +479,8 @@ export function registerSandboxTools(
           .optional()
           .describe(
             "Organization to run in (`orgs[].orgId` from `whoami`). " +
-              "Default: `defaultOrgId`.",
+              "Its secrets and toolboxes are the only ones the sandbox " +
+              "uses. Default: `defaultOrgId`.",
           ),
       }),
       outputSchema: z.object({

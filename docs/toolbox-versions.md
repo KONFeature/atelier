@@ -324,7 +324,10 @@ Status: **implemented**.
   the org with `owner=me` (your personal org, the default) or `owner=org:<id>`.
 - **Artifact name.** A toolbox builds to `tb/<toolboxId>`
   (`toolboxArtifactName`), and `create_sandbox` selects one with the selector
-  `tb/<toolboxId>`. The caller must belong to the toolbox's org, else 403.
+  `tb/<toolboxId>`. The caller must belong to the toolbox's org, else 403, and
+  the toolbox must be the sandbox's org's (`orgId`), else a 400: a sandbox
+  only uses its own org's toolboxes. A toolbox's ref in the spec's `toolsets`
+  must be the sandbox's org's too, else a 400.
   Version rows created before the migration keep their old
   `tb/<ownerType>/<ownerId>/<slug>` refs, and pinned versions still resolve
   through the stored ref. An unpinned toolbox rebuilds once under the new name.
@@ -338,11 +341,11 @@ Status: **implemented**.
   `{privileged?, egress?: "open" | "internet"}`), what every sandbox that
   applies it asks of the runtime. Only a toolbox a spawn picks can ask,
   picked meaning selected by slug or id, or mounted through its toolset ref
-  in the spec's `toolsets` (by a member of its org, like its files and
-  processes), never auto-injected: the toolbox service refuses privileged or
-  internet egress on an auto-inject toolbox (create and patch), since any org
-  member could otherwise switch it on for every sandbox in the org, and
-  `composeSpawnSpec` ignores an auto-inject toolbox's request. At spawn,
+  in the spec's `toolsets` (by a member of its org, the sandbox's, like its
+  files and processes), never auto-injected: the toolbox service refuses
+  privileged or internet egress on an auto-inject toolbox (create and patch),
+  since any org member could otherwise switch it on for every sandbox in the
+  org, and `composeSpawnSpec` ignores an auto-inject toolbox's request. At spawn,
   `composeSpawnSpec` (`api/app/spawn-spec.ts`) merges the spec's own
   `security` with every picked toolbox's (`mergeSandboxSecurity`):
   privileged if any asks, `internet` egress if any asks (the narrower network

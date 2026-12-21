@@ -78,7 +78,7 @@ says why.
 | `subagents` | `auto` | `auto`: each agent alone on a diff of at most 500 changed lines (lockfiles aside), sub-agents suggested on a bigger one (the agent decides). `always` or `never` to choose |
 | `allowed-findings` | | How many minor issues and improvements per category a review reports, for a diff of up to 600 changed lines (*What it reports*) |
 | `reviewer-model` | | The sub-agents' model, `provider/model` as pi-subagents names it (*Customise*) |
-| `toolboxes` | | Toolboxes on top of the org's auto-included ones, comma- or line-separated selectors (*Customise*) |
+| `toolboxes` | | Toolboxes of the sandbox's org (the account's default) on top of its auto-included ones, comma- or line-separated selectors (*Customise*) |
 | `instructions` | | Text added to the agents' prompts (*Customise*) |
 | `instructions-file` | `REVIEW.md` | Instructions read on the PR's target branch, when the file is there. Empty to read none |
 | `parallel` | `true` | The two agents at the same time, each with the whole `agent-timeout-minutes`, when the sandbox's pi-acp allows it (*How a review goes*). `false`: one after the other |

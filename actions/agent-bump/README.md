@@ -75,7 +75,7 @@ changes.
 | `update-workflows` | `false` | `true` lets the agent change `.github/workflows/`: it takes the `workflows` permission (*Security*) |
 | `subagents` | `auto` | `auto`: sub-agents read the release notes when there are more than 6 updates. `always` or `never` to choose |
 | `subagent-model` | | The sub-agents' model, `provider/model` as pi-subagents names it |
-| `toolboxes` | | Toolboxes on top of the org's auto-included ones, comma- or line-separated selectors |
+| `toolboxes` | | Toolboxes of the sandbox's org (the account's default) on top of its auto-included ones, comma- or line-separated selectors |
 | `instructions` | | Text added to the agent's prompt (*Customise*) |
 | `instructions-file` | `DEPENDENCIES.md` | Instructions read on the base branch, when the file is there. Empty to read none |
 | `labels` | | Labels for the pull request, comma- or line-separated. They must exist: checked before the agent starts |
