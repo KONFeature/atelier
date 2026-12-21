@@ -10,7 +10,9 @@
 #      the tool ports);
 #   2. the ingress controller, which proxies the per-sandbox tool Ingresses
 #      (any port: tool ports are spec-declared and not known here).
-# Egress stays unrestricted (sandboxes pull packages, clone repos, call APIs).
+# Egress stays open for a normal sandbox (it pulls packages, clones repos,
+# calls APIs). An internet-only sandbox (`security.egress: "internet"`) gets
+# 86-sandbox-egress.yaml instead.
 #
 # Enforced by k3s's embedded network policy controller. Verify after applying
 # with a probe from one sandbox to another sandbox's :9998 (it must time out).

@@ -205,6 +205,11 @@ if $DO_ROLLOUT; then
   # in-pod agent runs root commands). Idempotent.
   say "Applying 85-network-policy.yaml"
   K apply -f "$ROOT/infra/k8s/85-network-policy.yaml"
+  # The toolsets-only registry proxy must exist before the config that points
+  # sandboxes' toolset pulls and pushes at it. (86-sandbox-egress.yaml is not
+  # applied here: it needs the node's IP, see README.md.)
+  say "Applying 55-toolset-registry.yaml"
+  K apply -f "$ROOT/infra/k8s/55-toolset-registry.yaml"
   say "Applying 30-config.yaml"
   K apply -f "$ROOT/infra/k8s/30-config.yaml"
 

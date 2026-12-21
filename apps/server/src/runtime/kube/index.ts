@@ -1,3 +1,4 @@
+import { InternetEgressPolicyCheck } from "./internet-egress-policy.ts";
 import { KubeClient } from "./kube.client.ts";
 
 export { KubeApiError } from "./kube.client.ts";
@@ -21,3 +22,8 @@ export {
  * Import this instead of constructing `new KubeClient()` in each file.
  */
 export const kubeClient = new KubeClient();
+
+/** The fail-closed check a boot runs before creating an internet-only pod. */
+export const internetEgressPolicyCheck = new InternetEgressPolicyCheck(
+  kubeClient,
+);

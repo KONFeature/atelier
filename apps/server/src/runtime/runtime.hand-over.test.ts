@@ -98,12 +98,25 @@ describe("RuntimeService.handOver", () => {
       { processes: [] },
       { ports: [{ name: "web", port: 3000 }] },
       { source: { image: "registry.test/base:2" } },
+      // The pod's privileges and egress label come from its creation.
+      { security: { privileged: true } },
+      { security: { egress: "internet" } },
     ] satisfies Partial<SandboxSpec>[]) {
       await expect(
         runtime.handOver(id, { ...warm, ...change }),
       ).rejects.toThrow(/booted another/);
     }
     expect(runtime.getLabels(id)?.metadata).toEqual(warm.metadata);
+  });
+
+  test("an explicit open egress is the default it booted with", async () => {
+    const { runtime } = setup();
+    const { id } = await runtime.create(warm);
+    await runtime.handOver(id, {
+      ...warm,
+      security: { privileged: false, egress: "open" },
+    });
+    expect(runtime.getStatus(id)).toBe("running");
   });
 
   test("only a running sandbox", async () => {

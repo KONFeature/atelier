@@ -9,7 +9,77 @@
 import { describe, expect, test } from "bun:test";
 import { VM } from "../../config/constants.ts";
 
-const { buildPvc, buildSandboxPod } = await import("./kube.resources.ts");
+const { buildPvc, buildSandboxPod, buildSandboxService } = await import(
+  "./kube.resources.ts"
+);
+
+type PodSpec = {
+  automountServiceAccountToken?: boolean;
+  enableServiceLinks?: boolean;
+  containers: Array<{ securityContext: unknown }>;
+};
+
+function podOf(security?: Parameters<typeof buildSandboxPod>[0]["security"]) {
+  const pod = buildSandboxPod({
+    sandboxId: "abc123",
+    image: "img",
+    agentPassword: "pw",
+    security,
+  });
+  const spec = pod.spec as PodSpec;
+  return {
+    labels: pod.metadata.labels ?? {},
+    spec,
+    securityContext: spec.containers[0]?.securityContext,
+  };
+}
+
+describe("buildSandboxPod API access", () => {
+  test("no service-account token and no service links", () => {
+    const { spec } = podOf();
+    expect(spec.automountServiceAccountToken).toBe(false);
+    expect(spec.enableServiceLinks).toBe(false);
+  });
+});
+
+describe("buildSandboxPod security", () => {
+  test("default: root with SYS_ADMIN only, no egress label", () => {
+    for (const security of [
+      undefined,
+      {},
+      { privileged: false, egress: "open" as const },
+    ]) {
+      const { labels, securityContext } = podOf(security);
+      expect(securityContext).toEqual({
+        runAsUser: 0,
+        capabilities: { add: ["SYS_ADMIN"] },
+      });
+      expect(labels["atelier.dev/egress"]).toBeUndefined();
+    }
+  });
+
+  test("privileged: a privileged root container", () => {
+    expect(podOf({ privileged: true }).securityContext).toEqual({
+      runAsUser: 0,
+      privileged: true,
+    });
+  });
+
+  test("internet egress: the pod carries the label the policy selects", () => {
+    const { labels } = podOf({ egress: "internet" });
+    expect(labels["atelier.dev/egress"]).toBe("internet");
+    // The sandbox labels the Service selects are still there.
+    expect(labels["atelier.dev/sandbox"]).toBe("abc123");
+    expect(labels["atelier.dev/component"]).toBe("sandbox");
+  });
+
+  test("the Service never selects on the egress label", () => {
+    const service = buildSandboxService("abc123");
+    const selector = (service.spec as { selector: Record<string, string> })
+      .selector;
+    expect(Object.keys(selector)).not.toContain("atelier.dev/egress");
+  });
+});
 
 describe("buildSandboxPod workspace volume", () => {
   const pod = buildSandboxPod({

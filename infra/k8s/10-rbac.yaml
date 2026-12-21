@@ -117,6 +117,12 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["create", "get", "list", "delete", "update"]
+  # Read-only: an internet-only sandbox boots only once the server has read
+  # its egress policy (`kubernetes.internetEgressPolicy`,
+  # 86-sandbox-egress.yaml).
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

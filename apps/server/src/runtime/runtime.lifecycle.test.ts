@@ -1398,6 +1398,27 @@ describe("boot spec resolution", () => {
     });
   });
 
+  test("create, resume and fork boot with the stored spec's security", async () => {
+    const { runtime, backend } = makeResolvingRuntime();
+    const security = { privileged: true, egress: "internet" as const };
+    await runtime.create({ ...spec, security }, { id: "src" });
+    await runtime.pause("src");
+    await runtime.resume("src");
+    await runtime.fork(
+      "src",
+      {
+        derive: (source) => ({ spec: source }),
+        initial: { metadata: {}, annotations: {} },
+      },
+      { id: "dst" },
+    );
+    expect(backend.booted.map((s) => s.security)).toEqual([
+      security,
+      security,
+      security,
+    ]);
+  });
+
   test("a secret that cannot be resolved fails the create with no record", async () => {
     const { runtime, sandboxes, values } = makeResolvingRuntime();
     delete values.KEY;

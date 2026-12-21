@@ -13,7 +13,12 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { SandboxSpec } from "@atelier/spec";
 import { VM } from "../config/constants.ts";
 import { type BootInput, bootSandbox } from "./boot.ts";
-import { KubeApiError, type KubeResource, kubeClient } from "./kube/index.ts";
+import {
+  internetEgressPolicyCheck,
+  KubeApiError,
+  type KubeResource,
+  kubeClient,
+} from "./kube/index.ts";
 import type { KubeDeleteOptions } from "./kube/kube.client.ts";
 import { FakeAgentClient } from "./runtime.test-support.ts";
 
@@ -126,6 +131,66 @@ describe("bootSandbox fresh-volume marker", () => {
     await boot({ reusePvc: true, preserveDisk: true });
     expect(created.some((r) => r.kind === "PersistentVolumeClaim")).toBe(false);
     expect(freshMarker(created)).toBeUndefined();
+  });
+});
+
+describe("bootSandbox security", () => {
+  const internetSpec: SandboxSpec = {
+    ...spec,
+    security: { privileged: true, egress: "internet" },
+  };
+  const podOf = (created: KubeResource[]) => {
+    const pod = created.find((r) => r.kind === "Pod");
+    if (!pod) throw new Error("no Pod was created");
+    return pod;
+  };
+
+  test("internet egress without its NetworkPolicy: refused, nothing created", async () => {
+    const created = captureCreates();
+    const check = spyOn(internetEgressPolicyCheck, "assert").mockRejectedValue(
+      new Error("NetworkPolicy missing"),
+    );
+    spies.push(check);
+    await expect(
+      bootSandbox(ID, internetSpec, { image: "img" }, new FakeAgentClient()),
+    ).rejects.toThrow("NetworkPolicy missing");
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(created).toEqual([]);
+  });
+
+  test("internet egress with its policy: the pod is labelled and privileged", async () => {
+    const created = captureCreates();
+    const check = spyOn(
+      internetEgressPolicyCheck,
+      "assert",
+    ).mockResolvedValue();
+    spies.push(check);
+    await bootSandbox(
+      ID,
+      internetSpec,
+      { image: "img", reusePvc: true, preserveDisk: true },
+      new FakeAgentClient(),
+    );
+    const pod = podOf(created);
+    expect(pod.metadata.labels?.["atelier.dev/egress"]).toBe("internet");
+    const container = (
+      pod.spec as { containers: Array<{ securityContext: unknown }> }
+    ).containers[0];
+    expect(container?.securityContext).toEqual({
+      runAsUser: 0,
+      privileged: true,
+    });
+  });
+
+  test("open egress never reads the policy", async () => {
+    const created = captureCreates();
+    const check = spyOn(internetEgressPolicyCheck, "assert");
+    spies.push(check);
+    await boot({});
+    expect(check).not.toHaveBeenCalled();
+    expect(podOf(created).metadata.labels?.["atelier.dev/egress"]).toBe(
+      undefined,
+    );
   });
 });
 

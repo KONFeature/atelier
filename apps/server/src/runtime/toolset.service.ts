@@ -23,7 +23,7 @@ import { safeNanoid } from "../shared/lib/id.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
 import {
   defaultImage,
-  qualifyImageName,
+  qualifyToolsetName,
 } from "../shared/lib/runtime-config.ts";
 import type { AgentClient } from "./agent/index.ts";
 import { type BuildPods, type OnLog, toolsetToSpec } from "./build-pod.ts";
@@ -130,7 +130,7 @@ export class ToolsetService {
     const source = req.source ?? { image: defaultImage() };
     const { image, snapshotName } = await this.resolver.resolveSource(source);
     const tempId = `ts-${hash.slice(0, 12)}`;
-    const target = `${qualifyImageName(`toolsets/${req.name}`)}:${hash.slice(0, 12)}`;
+    const target = `${qualifyToolsetName(`toolsets/${req.name}`)}:${hash.slice(0, 12)}`;
 
     return this.buildPods.withThrowawayPod(
       tempId,
@@ -193,7 +193,7 @@ export class ToolsetService {
     const source = req.source ?? { image: defaultImage() };
     const { image, snapshotName } = await this.resolver.resolveSource(source);
     const tempId = `tr-${safeNanoid()}`;
-    const target = `${qualifyImageName(`toolsets/${req.name}`)}:refresh-${safeNanoid()}`;
+    const target = `${qualifyToolsetName(`toolsets/${req.name}`)}:refresh-${safeNanoid()}`;
 
     return this.buildPods.withThrowawayPod(
       tempId,
@@ -335,7 +335,7 @@ export class ToolsetService {
     onLog?: OnLog,
   ): Promise<ToolsetRef> {
     if (!this.sandboxes.get(id)) throw new NotFoundError("Sandbox", id);
-    const target = `${qualifyImageName(`toolsets/${req.name}`)}:cap-${safeNanoid()}`;
+    const target = `${qualifyToolsetName(`toolsets/${req.name}`)}:cap-${safeNanoid()}`;
     onLog?.(`Capturing ${req.paths.join(", ")} from ${id}…`);
     const { digest } = await this.agent.captureToolset(
       id,

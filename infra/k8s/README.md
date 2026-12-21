@@ -18,10 +18,56 @@ with it.
 | Node | thin-pool loop device with `--direct-io=on`; `kvm_amd sev=0` on AMD | `kata-atelier-values.yaml` header, `docs/constraints.md` |
 | TopoLVM | StorageClass `topolvm-thin` (Block volumeMode + block snapshots) | `30-config.yaml` `kubernetes.storageClass` |
 | CSI snapshots | VolumeSnapshotClass `atelier-snapshots` | `30-config.yaml` `kubernetes.volumeSnapshotClass` |
-| Zot | `zot.zot.svc:5000` (plain HTTP, k3s `registries.yaml` mirror) | `30-config.yaml` `kubernetes.registryUrl`, `deploy.sh` |
+| Zot | `zot.zot.svc:5000` (plain HTTP, k3s `registries.yaml` mirror), refusing the sandboxes namespace (below) | `30-config.yaml` `kubernetes.registryUrl`, `55-toolset-registry.yaml` upstream, `deploy.sh` |
 | BuildKit | `tcp://buildkitd.buildkit.svc:1234` + Secret `buildkit-client-tls` | `30-config.yaml` `imageBuilder` |
 | cert-manager | ClusterIssuer `letsencrypt-frak` | `30-config.yaml` `toolIngressClusterIssuer`, `70-ingress.yaml` |
 | Traefik | IngressClass `traefik` | `30-config.yaml`, `70-ingress.yaml` |
+| Internet-only egress | NetworkPolicy `sandbox-egress-internet` in `atelier-v2-sandboxes` (infra-core on hetzner-atelier) | `86-sandbox-egress.yaml`, `30-config.yaml` `kubernetes.internetEgressPolicy` (default) |
+
+### Zot must refuse the sandboxes namespace
+
+Sandboxes reach toolsets through the toolsets-only proxy
+(`55-toolset-registry.yaml`, `kubernetes.toolsetRegistryUrl`) and must not
+reach the registry itself: a sandbox that can talk to Zot can read or
+overwrite any base image. The registry's own NetworkPolicy must therefore
+refuse `atelier-v2-sandboxes` (on hetzner-atelier: infra-core's `zot-ingress`,
+TCP 5000 from every namespace but that one). The node keeps pulling base
+images: k3s' network policy controller always accepts traffic from the local
+node, so the containerd mirror is not affected. The proxy, in
+`atelier-v2-system`, is allowed like any other namespace.
+
+Rollout order: the server must point toolsets at the proxy first (apply
+`55-toolset-registry.yaml`, then `30-config.yaml` with
+`kubernetes.toolsetRegistryUrl`, and roll the server), and only then may the
+registry start refusing the sandboxes namespace. Blobs already on a sandbox's
+disk are never pulled again, so running sandboxes are not affected.
+
+### Internet-only egress (`86-sandbox-egress.yaml`)
+
+A sandbox spawned with `security.egress: "internet"` (the security toolbox)
+carries the pod label `atelier.dev/egress: internet`, and
+`sandbox-egress-internet` limits it to DNS, the toolset proxy and the public
+internet. The server reads that policy (`get` on `networkpolicies`,
+`10-rbac.yaml`) before creating such a pod and refuses to boot it while the
+policy is missing, so a cluster without it fails safe.
+
+- On hetzner-atelier, infra-core owns the policy (`tools/atelier.ts`, with
+  the real node IP). Do not apply `86-sandbox-egress.yaml` there.
+- Elsewhere, replace `NODE_PUBLIC_IP` in the file with the node's public IP
+  (one `/32` per node) and apply it by hand. `kubectl apply` refuses the file
+  until the token is replaced, and `deploy.sh` never applies it.
+
+The internet block excludes `0.0.0.0/8`, `10.0.0.0/8` (every pod and
+Service, the kube API's ClusterIP included), `100.64.0.0/10`, `127.0.0.0/8`,
+`169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4`,
+`240.0.0.0/4` and the node's public IP: a hairpin through it reaches the
+cluster's ingress controller (CLIProxy's public hostname resolves to it), the
+kube API (6443) and the kubelet (10250). If your pod or Service CIDRs sit
+outside those ranges, add them. The policy only filters IPv4 by source
+address, so the node must also drop pod IPv6 and spoofed pod addresses (on
+hetzner-atelier, infra-core's `pod-network-guard`): see
+`docs/constraints.md`, "Privileged Sandboxes Need Source Checks on the
+Node".
 
 The atelier-side requirements on the Kata runtime (what the sandbox guest
 assumes) are recorded in `kata-atelier-values.yaml`; keep infra-core's
@@ -36,7 +82,15 @@ release in sync with it when either side changes.
   Zot, materialized by the guest agent at boot into `~/.local`) — no PVC/Job
   (`docs/archive/proposals/composed-prebuild-volumes.md` §6 "kill
   shared-binaries"). A default-deny NetworkPolicy
-  (`85-network-policy.yaml`) admits only the server pod and Traefik.
+  (`85-network-policy.yaml`) admits only the server pod and Traefik. Sandbox
+  pods get no service-account token and no service links (nothing in them
+  calls the Kubernetes API).
+- `atelier-v2-system` also runs `atelier-v2-toolsets`
+  (`55-toolset-registry.yaml`): an nginx in front of Zot that passes
+  `toolsets/` repositories only (pull and push; no other repository, no
+  delete, no cross-repository mount, no catalog), reachable from the
+  sandboxes namespace only. It is the `kubernetes.toolsetRegistryUrl` in
+  `30-config.yaml`.
 - Runtime class: sandboxes run under `kata-atelier-clh-rs` (`30-config.yaml`),
   a kata-deploy `customRuntimes` = stock runtime-rs `clh-runtime-rs` + a Kata
   `config.d` drop-in (virtio-blk + `block_device_cache_direct`) and a 384Mi
@@ -113,6 +167,8 @@ kubectl --context hetzner-atelier apply -f infra/k8s/00-namespaces.yaml
 kubectl --context hetzner-atelier apply -f infra/k8s/10-rbac.yaml
 # check the infra-core prerequisites above exist (at least the runtime class):
 kubectl --context hetzner-atelier get runtimeclass kata-atelier-clh-rs
+# the toolsets-only registry proxy, before the 30-config.yaml that points at it
+kubectl --context hetzner-atelier apply -f infra/k8s/55-toolset-registry.yaml
 kubectl --context hetzner-atelier apply -f infra/k8s/30-config.yaml
 kubectl --context hetzner-atelier apply -f infra/k8s/40-server-pvc.yaml
 # create the secret (above), then:
@@ -124,6 +180,8 @@ kubectl --context hetzner-atelier apply -f infra/k8s/70-ingress.yaml
 kubectl --context hetzner-atelier apply -f infra/k8s/80-forward-auth.yaml
 # default-deny ingress for sandbox pods (only the server + ingress controller get in)
 kubectl --context hetzner-atelier apply -f infra/k8s/85-network-policy.yaml
+# NOT on hetzner-atelier (infra-core owns it): replace NODE_PUBLIC_IP first
+# kubectl apply -f infra/k8s/86-sandbox-egress.yaml
 ```
 
 ## Rebuild images (in-cluster, no local docker)
@@ -146,7 +204,8 @@ infra/k8s/deploy.sh agent dev-base  # bootstrap: rebuild the base-image chain
   different image. The manifest in `50-deployment.yaml` keeps the floating
   `:v2` as the bootstrap value for a first apply.
 - `deploy.sh` applies `60-service.yaml`, `80-forward-auth.yaml`,
-  `85-network-policy.yaml` and `30-config.yaml` before the roll. See
+  `85-network-policy.yaml`, `55-toolset-registry.yaml` and `30-config.yaml`
+  before the roll (never `86-sandbox-egress.yaml`). See
   `docs/setup.md` for the upgrade order.
 - `agent` and `dev-base` are opt-in: the running server builds base images on
   demand through BuildKit (`imageBuilder.kind=buildkit`). Build them by hand

@@ -1,3 +1,4 @@
+import type { SandboxSecurity } from "@atelier/spec";
 import { VM } from "../../config/constants.ts";
 import { config } from "../../shared/lib/config.ts";
 import {
@@ -40,7 +41,15 @@ export type SandboxPodOptions = {
   requests?: Partial<ResourceSpec>;
   limits?: Partial<ResourceSpec>;
   sshPipeKeySecret?: string;
+  /** The spec's `security`: a privileged container, and the egress label the
+   * operator's NetworkPolicy selects. */
+  security?: SandboxSecurity;
 };
+
+/** The pod label `sandbox-egress-internet` (infra/k8s/86-sandbox-egress.yaml)
+ * selects: DNS and the public internet only. Only ever on the pod, never in a
+ * Service selector. */
+const EGRESS_LABEL = "atelier.dev/egress";
 
 /**
  * Sanitize a string for use as a K8s label value.
@@ -83,6 +92,9 @@ const SANDBOX_PORTS: ReadonlyArray<{ name: string; port: number }> = [
 export function buildSandboxPod(options: SandboxPodOptions): KubeResource {
   const namespace = options.namespace ?? config.kubernetes.namespace;
   const labels = sandboxLabels(options.sandboxId, options.workspaceId);
+  if (options.security?.egress === "internet") {
+    labels[EGRESS_LABEL] = "internet";
+  }
 
   const volumeMounts: Array<Record<string, unknown>> = [];
   const volumeDevices: Array<Record<string, unknown>> = [];
@@ -136,6 +148,12 @@ export function buildSandboxPod(options: SandboxPodOptions): KubeResource {
       runtimeClassName: config.kubernetes.runtimeClass,
       hostname: options.sandboxId.slice(0, 8),
       terminationGracePeriodSeconds: 5,
+      // Nothing in the guest talks to the Kubernetes API (the agent, the
+      // boot script and the seed images never read a token), so the pod gets
+      // no service-account token to steal, and no `<SVC>_SERVICE_HOST` env
+      // listing the namespace's Services.
+      automountServiceAccountToken: false,
+      enableServiceLinks: false,
       containers: [
         {
           name: "sandbox",
@@ -152,10 +170,14 @@ export function buildSandboxPod(options: SandboxPodOptions): KubeResource {
           // capset) is the isolation boundary. Pre-cutover, verify in a booted
           // sandbox: `capsh --print` shows cap_sys_admin, and `mount -t
           // squashfs -o ro,loop <blob> /mnt` succeeds.
-          securityContext: {
-            runAsUser: 0,
-            capabilities: { add: ["SYS_ADMIN"] },
-          },
+          //
+          // `security.privileged` (Docker inside the sandbox) widens that to a
+          // privileged container. Still inside the VM: kata-deploy sets
+          // `privileged_without_host_devices`, so no host device reaches the
+          // guest.
+          securityContext: options.security?.privileged
+            ? { runAsUser: 0, privileged: true }
+            : { runAsUser: 0, capabilities: { add: ["SYS_ADMIN"] } },
           ports: SANDBOX_PORTS.map((p) => ({
             name: p.name,
             containerPort: p.port,

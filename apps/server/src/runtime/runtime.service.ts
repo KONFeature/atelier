@@ -123,6 +123,11 @@ function bootShape(spec: SandboxSpec): string {
     ports: spec.ports ?? [],
     hooks: spec.hooks ?? {},
     caches: spec.caches ?? [],
+    // The pod's privileges and egress label are fixed at its creation.
+    security: {
+      privileged: spec.security?.privileged === true,
+      egress: spec.security?.egress ?? "open",
+    },
   });
 }
 
@@ -428,8 +433,8 @@ export class RuntimeService {
   /**
    * Give a running sandbox a new stored spec without booting it again (a
    * warm sandbox taken by a spawn). What its boot fixed must be unchanged:
-   * source, toolsets, resources, processes, ports, hooks and caches
-   * (`ConflictError` otherwise). The rest is applied live: the resolved
+   * source, toolsets, resources, processes, ports, hooks, caches and
+   * security (`ConflictError` otherwise). The rest is applied live: the resolved
    * config (env) is pushed and the spec's files are written, git
    * credentials included, then the spec and its metadata are stored. Its
    * processes keep running: they never see a changed env or file, so a
@@ -446,7 +451,7 @@ export class RuntimeService {
       if (bootShape(record.spec) !== bootShape(spec)) {
         throw new ConflictError(
           `Sandbox ${id} booted another source, toolsets, resources, ` +
-            "processes, ports, hooks or caches than this spec",
+            "processes, ports, hooks, caches or security than this spec",
         );
       }
       const bootSpec = await this.toBootSpec(spec);

@@ -15,6 +15,7 @@ import {
   buildSandboxPod,
   buildSandboxService,
   ensureSharedSshPipeKey,
+  internetEgressPolicyCheck,
   kubeClient,
 } from "./kube/index.ts";
 import { buildPortIngresses } from "./ports.ts";
@@ -90,6 +91,12 @@ export async function bootSandbox(
     spec.resources.diskGb != null
       ? `${spec.resources.diskGb}Gi`
       : defaultVolumeSize();
+
+  // Before anything is created: an internet-only pod without the policy
+  // that confines it would get open egress.
+  if (spec.security?.egress === "internet") {
+    await internetEgressPolicyCheck.assert();
+  }
 
   const agentPassword = generateAgentPassword();
   // The agent refuses calls without this token and the record doesn't exist
@@ -250,6 +257,7 @@ function createSandboxResources(
         pvcName: r.pvcName,
         freshVolume: r.freshVolume,
         sshPipeKeySecret: r.sshKeySecret,
+        security: spec.security,
         requests: {
           cpu: `${Math.max(250, spec.resources.vcpus * 250)}m`,
           memory: `${spec.resources.memoryMb}Mi`,

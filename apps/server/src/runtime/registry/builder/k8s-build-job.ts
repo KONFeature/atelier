@@ -185,6 +185,11 @@ export function buildJobManifest(
         },
         spec: {
           restartPolicy: "Never",
+          // The unpack step reads a mounted ConfigMap and buildctl talks to
+          // buildkitd only: neither calls the Kubernetes API, nor needs the
+          // namespace's Services as environment variables.
+          automountServiceAccountToken: false,
+          enableServiceLinks: false,
           initContainers: [
             {
               name: "unpack",

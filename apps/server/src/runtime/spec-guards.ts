@@ -10,7 +10,7 @@ import {
   type SandboxSpec,
 } from "@atelier/spec";
 import { ValidationError } from "../shared/errors.ts";
-import { qualifyImageName } from "../shared/lib/runtime-config.ts";
+import { qualifyToolsetName } from "../shared/lib/runtime-config.ts";
 import type { SnapshotRecord } from "./store.ts";
 
 /** `spec.toolsets` has no schema-level uniqueness guarantee — TypeBox lacks
@@ -114,9 +114,10 @@ export function mergeResume(
 }
 
 /** Resolve a host-relative toolset ref (`toolsets/<name>@sha256:…`) to a
- * full pullable registry locator by prepending the configured registry. */
+ * full pullable registry locator by prepending the toolset registry (the
+ * host the sandbox pulls from, `kubernetes.toolsetRegistryUrl`). */
 export function resolveToolsetRef(ref: string): string {
-  return qualifyImageName(ref);
+  return qualifyToolsetName(ref);
 }
 
 /** Resolve a spec's `toolsets[]` to full pull references for materialize,

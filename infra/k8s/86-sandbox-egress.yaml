@@ -1,0 +1,80 @@
+# Egress of internet-only sandboxes. A sandbox spawned with
+# `security.egress: "internet"` (the security toolbox: privileged, Docker and
+# packet tools inside) carries the pod label `atelier.dev/egress: internet`.
+# This policy limits such a pod to DNS, the toolset registry proxy
+# (55-toolset-registry.yaml) and the public internet, on every port and
+# protocol, and nothing of the cluster. Other sandboxes keep open egress.
+#
+# The server reads this policy's name from `kubernetes.internetEgressPolicy`
+# (default `sandbox-egress-internet`) and refuses to create an internet-only
+# pod while the policy is missing, so a cluster without it fails safe.
+#
+# REPLACE `NODE_PUBLIC_IP` below with the node's public IP (one /32 per node)
+# before applying. Until then `kubectl apply` refuses this file (the token is
+# not a CIDR), which is the point: a guessed address would leave the real one
+# open. deploy.sh does not apply this file. On hetzner-atelier, infra-core owns
+# this policy (tools/atelier.ts, with the real node IP); see README.md.
+#
+# Excluded from the internet block (pods here are IPv4-only: pod CIDR
+# 10.42/16, Services 10.43/16, both inside 10/8, so there is no IPv6 rule):
+#  - 0/8, 127/8: "this network" and loopback, never a public host.
+#  - 10/8: every pod and Service, the kube API's ClusterIP included.
+#  - 100.64/10 (CGNAT), 172.16/12, 192.168/16: private ranges, whatever the
+#    host or a future CNI puts there.
+#  - 169.254/16: link-local, cloud metadata endpoints.
+#  - 224/4, 240/4: multicast and reserved.
+#  - the node's public IP: a hairpin through it lands on the cluster's own
+#    ingress controller (every public host it serves, an LLM proxy such as
+#    CLIProxy included), the kube API (6443) and the kubelet (10250).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-egress-internet
+  namespace: atelier-v2-sandboxes
+  labels:
+    app.kubernetes.io/name: atelier-v2
+spec:
+  podSelector:
+    matchLabels:
+      atelier.dev/egress: internet
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: atelier-v2-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: atelier-v2
+              app.kubernetes.io/component: toolset-registry
+      ports:
+        - protocol: TCP
+          port: 5000
+    # No `ports`: every port and protocol (security tools need them).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 0.0.0.0/8
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 127.0.0.0/8
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 224.0.0.0/4
+              - 240.0.0.0/4
+              - NODE_PUBLIC_IP/32
