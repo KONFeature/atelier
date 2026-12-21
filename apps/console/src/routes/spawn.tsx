@@ -1,9 +1,11 @@
-import type {
-  CreateSandboxRequest,
-  PrebuildRecord,
-  SandboxSpec,
+import {
+  type CreateSandboxRequest,
+  type PrebuildRecord,
+  type SandboxSpec,
+  type ToolboxConfig,
+  toolboxArtifactName,
 } from "@atelier/spec";
-import { useQueries, useQuery } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, Loader2, Rocket, RotateCw } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -91,9 +93,20 @@ function SpawnPage() {
     });
   }
 
+  // Only the chosen org's toolboxes: the server refuses another org's.
+  const { data: orgToolboxes } = useQuery({
+    ...toolboxesListQuery(`org:${orgId}`),
+    enabled: !!orgId,
+  });
+
   /** Spawn with the page's selected toolboxes layered on top. */
   function spawnWithOptions(request: CreateSandboxRequest) {
-    const toolboxes = [...selectedToolboxes];
+    if (selectedToolboxes.size > 0 && !orgToolboxes) {
+      toast.error("This organization's toolboxes haven't loaded yet");
+      return;
+    }
+    const listed = new Set((orgToolboxes ?? []).map(toolboxArtifactName));
+    const toolboxes = [...selectedToolboxes].filter((s) => listed.has(s));
     spawnFromSpec({
       ...request,
       ...(toolboxes.length > 0 ? { toolboxes } : {}),
@@ -185,10 +198,17 @@ function SpawnPage() {
       <RecentSpawns recents={recents} onSpawnAgain={spawnAgain} />
 
       {(orgs?.length ?? 0) > 1 ? (
-        <OrgPickerCard orgId={orgId} onOrgIdChange={setOrgId} />
+        <OrgPickerCard
+          orgId={orgId}
+          onOrgIdChange={(next) => {
+            setOrgId(next);
+            setSelectedToolboxes(new Set());
+          }}
+        />
       ) : null}
 
       <SpawnOptionsCard
+        toolboxes={orgToolboxes}
         resources={resources}
         onResourcesChange={setResources}
         selectedToolboxes={selectedToolboxes}
@@ -292,28 +312,20 @@ function OrgPickerCard({
 
 // ── shared spawn options (toolboxes + resources) ───────────────────────────
 
-/** Every toolbox the caller can apply: their own + each org's, flattened. */
-function useAllToolboxes() {
-  const { data: orgs } = useQuery(organizationsListQuery());
-  const owners = ["user", ...(orgs ?? []).map((org) => `org:${org.id}`)];
-  const results = useQueries({
-    queries: owners.map((owner) => toolboxesListQuery(owner)),
-  });
-  return results.flatMap((r) => r.data ?? []);
-}
-
 function SpawnOptionsCard({
+  toolboxes,
   resources,
   onResourcesChange,
   selectedToolboxes,
   onSelectedToolboxesChange,
 }: {
+  /** Undefined until the org's list has loaded. */
+  toolboxes: ToolboxConfig[] | undefined;
   resources: { vcpus: string; memoryMb: string };
   onResourcesChange: (next: { vcpus: string; memoryMb: string }) => void;
   selectedToolboxes: Set<string>;
   onSelectedToolboxesChange: (next: Set<string>) => void;
 }) {
-  const toolboxes = useAllToolboxes();
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   function toggleToolbox(selector: string) {
@@ -329,8 +341,8 @@ function SpawnOptionsCard({
         <div className="space-y-1.5">
           <CardTitle className="text-base">Spawn options</CardTitle>
           <CardDescription>
-            Applied to every spawn on this page: toolboxes layered on top and
-            the sandbox's resources.
+            Applied to every spawn on this page: the chosen organization's
+            toolboxes layered on top and the sandbox's resources.
           </CardDescription>
         </div>
         <Button
@@ -382,7 +394,7 @@ function SpawnOptionsCard({
             </div>
           </div>
         ) : null}
-        {toolboxes.length > 0 ? (
+        {!toolboxes ? null : toolboxes.length > 0 ? (
           <div className="space-y-1">
             <Label>Toolboxes</Label>
             <ToolboxPicker
@@ -393,8 +405,8 @@ function SpawnOptionsCard({
           </div>
         ) : (
           <p className="text-sm text-muted-foreground">
-            No toolboxes yet. Add one under Library → Toolboxes to layer a
-            harness or tools onto your sandboxes.
+            This organization has no toolboxes yet. Add one under Library →
+            Toolboxes to layer a harness or tools onto its sandboxes.
           </p>
         )}
       </CardContent>
