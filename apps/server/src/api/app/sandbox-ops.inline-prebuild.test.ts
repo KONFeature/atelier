@@ -66,10 +66,15 @@ beforeAll(async () => {
 });
 
 /** A service account in its own org, as `/mcp` resolves one. */
+let accounts = 0;
 function serviceAccount(): SandboxActor {
-  const org = control.organizationService.create("Scripts", "inline-scripts");
+  const n = ++accounts;
+  const org = control.organizationService.create(
+    "Scripts",
+    `inline-scripts-${n}`,
+  );
   const sa = control.serviceAccountService.create({
-    name: "scripts-bot",
+    name: `scripts-bot-${n}`,
     orgId: org.id,
   });
   return {
@@ -140,5 +145,41 @@ describe("SandboxOps.startCreate with a repo-less inline prebuild", () => {
     expect(commands.filter((c) => c.includes(BUILD_STEP))).toHaveLength(1);
     expect(runtime.getStatus(second.id)).toBe("running");
     expect((await runtime.get(second.id)).bootedFrom?.ref).toBe(ref);
+  });
+});
+
+describe("SandboxOps.startCreate with `repo` and an inline prebuild", () => {
+  const url = "https://github.com/acme/app";
+  const multi: PrebuildSpec = {
+    source: { image: "registry.test/base:1" },
+    repos: [
+      { url, clonePath: "app", branch: "main" },
+      { url: "https://github.com/acme/lib", clonePath: "lib" },
+    ],
+  };
+
+  test("boots cold from the recipe, switched to the branch", async () => {
+    const before = commands.length;
+    const { id } = await create(serviceAccount(), {
+      source: { image: "registry.test/base:1" },
+      prebuild: multi,
+      repo: { url, branch: "feature/x" },
+    });
+    expect(runtime.getStatus(id)).toBe("running");
+    expect(
+      commands
+        .slice(before)
+        .some((c) => c.includes("git checkout") && c.includes("feature/x")),
+    ).toBe(true);
+  });
+
+  test("is refused when the recipe does not clone the repo", async () => {
+    await expect(
+      ops.startCreate(serviceAccount(), {
+        source: { image: "registry.test/base:1" },
+        prebuild: recipe,
+        repo: { url, branch: "feature/x" },
+      }),
+    ).rejects.toThrow("clone that repo");
   });
 });

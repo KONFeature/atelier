@@ -31,8 +31,10 @@ import {
  * the caller's personal org.
  *
  * `repo` is sugar over `prebuild`: boot from a git repo (an existing bake of
- * it, else a quick one-repo prebuild on the `source.image` base). It is
- * refused together with `prebuild` or a `source.snapshot`.
+ * it, else a quick one-repo prebuild on the `source.image` base). With a
+ * `source.snapshot` (a prebuild of that repo) or an inline `prebuild` whose
+ * `repos` clone it, `repo.branch` is the branch that prebuild's clone is
+ * switched to (required with a snapshot source).
  *
  * `resources` is optional here (and each field inside it): the seam fills
  * whatever is missing from the server's `sandbox.defaultVcpus` /

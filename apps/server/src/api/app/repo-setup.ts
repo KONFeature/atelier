@@ -189,6 +189,7 @@ export async function prepareRepo(
   id: string,
   plan: RepoSetup,
   onProgress: (msg: string) => void,
+  timeoutMs = CHECKOUT_TIMEOUT_MS,
 ): Promise<string | undefined> {
   const name = repoShortName(plan.url);
   const failed = (why: string) =>
@@ -211,7 +212,7 @@ export async function prepareRepo(
           ? branchCheckoutCommand(plan.clonePath, plan.branch)
           : repoCloneCommand(plan.url, plan.clonePath, plan.branch),
       cwd: VM.HOME,
-      timeoutMs: CHECKOUT_TIMEOUT_MS,
+      timeoutMs,
     });
     if (res.exitCode !== 0) {
       return failed(lastLine(res.stderr) ?? `exit ${res.exitCode}`);
@@ -284,7 +285,7 @@ export async function runRepoSetup(
 
 /** Restart the running ones of `names`; a lazy dev server nobody opened yet
  * starts on the new dependencies by itself. Returns the failures. */
-async function restartDevServers(
+export async function restartDevServers(
   runtime: SetupRuntime,
   id: string,
   names: string[],

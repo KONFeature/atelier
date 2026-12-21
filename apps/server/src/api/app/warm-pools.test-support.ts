@@ -159,6 +159,7 @@ export function warmPoolHarness() {
   return {
     control,
     runtime,
+    agent,
     jobs,
     warm,
     ops,

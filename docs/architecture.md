@@ -181,7 +181,9 @@ fetches the branch by name; the default branch's is preferred. With an
 image `source` the server picks it among the bakes on that image. With a
 `snapshot` source, `repo` names the branch to switch that prebuild to: the
 console sends the one it picked, knowing the repo's default branch from
-GitHub, which the server does not.
+GitHub, which the server does not. With an inline `prebuild` whose `repos`
+clone the repo (else a 400), `repo` switches that recipe's snapshot the same
+way.
 
 1. Inside the create, after `postCreate` and before any process starts
    (`RuntimeCreateOptions.beforeProcesses`, never stored in the spec, so a
@@ -298,9 +300,23 @@ spec's files (the owner's git credentials included), stores the requester's
 spec (owner, name, org, metadata, annotations; `$secret` refs kept) and
 restarts the idle clock. The `sandbox-create` job then names the claimed
 sandbox and succeeds at once, and `create_sandbox` answers its id with
-`status: "running"`. A recipe that needs a bake, a branch switch or clone,
-another key or a failed hand-over (the sandbox is destroyed) boots cold, as
-before, from the spec resolved for the claim when it got that far. Hits and misses are logged with the reason. A `claiming` row that no
+`status: "running"` (once the checkout is done, for a `repo` on another
+branch: within 15 s). A recipe that needs a bake, another key or a failed
+hand-over (the sandbox is destroyed) boots cold, as before, from the spec
+resolved for the claim when it got that far.
+
+A spawn with `repo` claims too when it names its recipe (an inline `prebuild`
+or a `source.snapshot`); with an image `source` and no recipe it boots cold.
+On the baked branch it is a plain claim. On another, `claimWarm` checks the
+branch out in the claimed sandbox (`prepareRepo`) before it dispatches the
+job, so `create_sandbox` answers once the checkout is done (15 s at most, so the
+request stays inside the server's idle timeout), then
+starts the `sandbox-setup` job in the background when the recipe has build
+steps, as on a cold boot, or else restarts the dev servers that were running.
+A failed or slower checkout is a warning on the result: the sandbox stays
+claimed, on the baked branch.
+
+Hits and misses are logged with the reason. A `claiming` row that no
 claim in flight holds (its hand-over and then its destroy failed) is
 destroyed by the next pass, or dropped when the hand-over had stored the
 claimer's spec.
@@ -727,7 +743,7 @@ Conventions (`api/mcp/format.ts`):
   Params that apply to one mode only are rejected in the other.
 - **Async by default.** `create_sandbox` returns `{id, status: "creating",
   jobId}` at once (`running` when it claimed a
-  [warm sandbox](#warm-pools)), and `get_sandbox` with `waitSeconds` (up to
+  [warm sandbox](#warm-pools), after its branch checkout when it had one), and `get_sandbox` with `waitSeconds` (up to
   50) waits for a status. `name` on `create_sandbox` is an idempotency key. Lifecycle actions
   wait up to `waitSeconds` (default 30) and otherwise return `{jobId}`. A
   client with the Tasks extension gets a task instead (below).

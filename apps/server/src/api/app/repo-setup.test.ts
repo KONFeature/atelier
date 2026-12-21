@@ -234,6 +234,12 @@ describe("prepareRepo: switch", () => {
     expect(progress).toEqual(["switching wallet to feature/x…"]);
   });
 
+  test("the checkout's budget can be narrowed", async () => {
+    const { runtime, calls } = fakeRuntime();
+    await prepareRepo(runtime, "sb", PLAN, () => {}, 15_000);
+    expect(calls.exec[0]?.timeoutMs).toBe(15_000);
+  });
+
   test("a failed checkout is a warning and records nothing", async () => {
     const failing = fakeRuntime(() => ({
       exitCode: 128,

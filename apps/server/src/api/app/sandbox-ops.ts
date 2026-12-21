@@ -57,6 +57,7 @@ import {
   prepareRepo,
   type RepoSetup,
   repoSetupLabel,
+  restartDevServers,
   runRepoSetup,
 } from "./repo-setup.ts";
 import { composeSpawnSpec } from "./spawn-spec.ts";
@@ -76,6 +77,9 @@ const OP_RESUME_WAIT_MS = 120_000;
 /** How long a spawn's warm fast path may spend resolving its spec (a cache
  * hit takes well under a second; past this, it boots cold). */
 const CLAIM_RESOLVE_MS = 10_000;
+/** A claim's inline checkout budget: with the resolve and hand-over, the
+ * create request must answer inside the server's 30 s idle timeout. */
+const CLAIM_CHECKOUT_MS = 15_000;
 
 /** The caller of an operation (the authenticated user). */
 export interface SandboxActor {
@@ -126,8 +130,8 @@ function sandboxLabel(req: CreateSandboxRequest): string {
 
 /** `repo` is sugar over `prebuild` with an image base (the server picks or
  * bakes the prebuild), or names the branch to switch a prebuild `snapshot`
- * source of that repo to (the caller picked it). With a `prebuild` too, no
- * recipe is unambiguous (400). */
+ * source of that repo to (the caller picked it). With an inline `prebuild`
+ * the recipe is the caller's: its `repos` must clone the repo (400). */
 function assertRepoRequest(
   req: CreateSandboxRequest,
   prebuilds: () => readonly PrebuildRecord[],
@@ -135,7 +139,12 @@ function assertRepoRequest(
   const { repo, source } = req;
   if (!repo) return;
   if (req.prebuild) {
-    throw new ValidationError("`repo` cannot be combined with `prebuild`");
+    if (!prebuildRepoFor({ spec: req.prebuild }, repo.url)) {
+      throw new ValidationError(
+        "`repo` with a `prebuild` needs a recipe whose `repos` clone that repo",
+      );
+    }
+    return;
   }
   if ("image" in source) return;
   if (!repo.branch?.trim()) {
@@ -291,7 +300,7 @@ export class SandboxOps {
    *
    * A spawn of a prebuild recipe with a ready warm sandbox first tries to
    * claim it (`claimWarm`): then the job's sandbox is the claimed one,
-   * already running, and the job succeeds at once. A named create (the
+   * already running (its branch switched first), and the job succeeds at once. A named create (the
    * `atelier.dev/name` annotation) made while another of the caller's with
    * the same name has not dispatched its job yet gets that job.
    */
@@ -358,8 +367,10 @@ export class SandboxOps {
    * job is then a record of the claim (its `sandboxId` the claimed one,
    * succeeded at once). Anything else is a miss, logged with its reason, and
    * the spawn boots cold as usual (from the spec resolved here, if it got
-   * that far): a recipe that needs a bake, a branch switch or clone, another
-   * key (resources, toolboxes, org, env, files). What a spawn alone decides
+   * that far): a recipe that needs a bake, another key (resources,
+   * toolboxes, org, env, files), a `repo` with no named recipe. A `repo` on a
+   * named recipe claims, then its branch is checked out in the claimed
+   * sandbox before the job reports it. What a spawn alone decides
    * (its org, resources, explicit toolboxes) is checked before anything is
    * resolved.
    */
@@ -369,7 +380,7 @@ export class SandboxOps {
     options: ReturnType<SandboxOps["prepareCreate"]>["options"],
   ): Promise<{ job: JobRecord } | { resolved?: ResolvedSpawn }> {
     const { warmPools } = this;
-    if (!warmPools || req.repo) return {};
+    if (!warmPools) return {};
     const recipe =
       req.prebuild ??
       ("snapshot" in req.source
@@ -404,16 +415,45 @@ export class SandboxOps {
       );
       return {};
     }
-    if (!resolved || resolved.repoSetup) {
-      log.info(
-        { poolId, reason: resolved ? "repo setup" : "needs a bake" },
-        "warm pool miss",
-      );
+    if (!resolved) {
+      log.info({ poolId, reason: "needs a bake" }, "warm pool miss");
       return { resolved };
     }
     const created = await warmPools.claim(poolId, resolved.spec);
     if (!created) return { resolved };
     warmPools.saveDeclared(user.id, resolved.prebuild, resolved.orgId);
+    // The claimed sandbox already reads `running`: switch its branch before
+    // any job names it, so nothing sees or writes the old tree.
+    const plan = resolved.repoSetup;
+    const warnings = [...resolved.warnings];
+    if (plan) {
+      const onLog = (msg: string) =>
+        log.info({ sandboxId: created.id, poolId }, msg);
+      const warning = await prepareRepo(
+        this.runtime,
+        created.id,
+        plan,
+        onLog,
+        CLAIM_CHECKOUT_MS,
+      );
+      if (warning) {
+        warnings.push(warning);
+        onLog(`warning: ${warning}`);
+      } else if (plan.build.length > 0) {
+        const setup = this.startRepoSetup(user.id, created.id, plan);
+        onLog(`setup steps run in the background (job ${setup.id})`);
+      } else {
+        warnings.push(
+          ...(await restartDevServers(
+            this.runtime,
+            created.id,
+            plan.devServers,
+            onLog,
+          )),
+        );
+      }
+    }
+    const result = warnings.length > 0 ? { ...created, warnings } : created;
     const job = this.jobs.dispatch(
       {
         ...options,
@@ -425,7 +465,7 @@ export class SandboxOps {
       },
       async (_signal, onLog) => {
         onLog(`claimed warm sandbox ${created.id}`);
-        return created;
+        return result;
       },
     );
     return { job };
@@ -522,15 +562,17 @@ export class SandboxOps {
     // (`repo-setup.ts`); else, with `bake: false`, the bare image with the
     // repo cloned at boot; else bake a quick one-repo prebuild below. With a
     // snapshot source (a prebuild of the repo, `assertRepoRequest` checked):
-    // boot it, switched to the branch.
+    // boot it, switched to the branch. With an inline `prebuild`, the recipe's
+    // snapshot, switched likewise (below).
     let prebuild = bodyPrebuild;
     let repoSetup: RepoSetup | undefined;
-    if (repo && "snapshot" in spec.source) {
+    // An inline `prebuild` is the caller's recipe: the server picks no other.
+    if (repo && !bodyPrebuild && "snapshot" in spec.source) {
       const ref = spec.source.snapshot;
       const picked = runtime.listPrebuilds().find((p) => p.ref === ref);
       repoSetup =
         picked && planBranchSwitch(runtime, picked, repo.url, repo.branch);
-    } else if (repo && "image" in spec.source) {
+    } else if (repo && !bodyPrebuild && "image" in spec.source) {
       // Only a bake on the requested base image: another base is another
       // environment.
       const baseImage = spec.source.image;
@@ -604,6 +646,25 @@ export class SandboxOps {
         onProgress(`warning: ${snapshot.warning}`);
       }
       spec = { ...spec, source: { snapshot: snapshot.ref } };
+      if (repo && bodyPrebuild) {
+        const record = runtime
+          .listPrebuilds()
+          .find((p) => p.ref === snapshot.ref);
+        repoSetup =
+          record && planBranchSwitch(runtime, record, repo.url, repo.branch);
+        // A last-good fallback may not clone the repo at all.
+        if (
+          record &&
+          !prebuildRepoFor(record, repo.url) &&
+          repo.branch?.trim()
+        ) {
+          const warning =
+            `The prebuild booted does not clone ${repo.url}: the sandbox is ` +
+            `not on ${repo.branch.trim()}.`;
+          warnings.push(warning);
+          onProgress(`warning: ${warning}`);
+        }
+      }
     }
     if (selectors.length > 0) onProgress("resolving toolboxes…");
     const composed = await composeSpawnSpec(

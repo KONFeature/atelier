@@ -58,7 +58,7 @@ sandboxes and GitHub credential instead of a person's.
 |------|---------|
 | `whoami` | The caller, orgs, default image, available toolboxes and recent prebuilds |
 | `get_sandbox` | Read one sandbox or list them; can wait for a status |
-| `create_sandbox` | Start a sandbox; returns the id and a job at once (`running` already when a warm sandbox of the prebuild was ready) |
+| `create_sandbox` | Start a sandbox; returns the id and a job at once (`running` already when a warm sandbox of the prebuild was ready, after its branch checkout for a `repo`) |
 | `sandbox_lifecycle` | `pause`, `resume`, `snapshot`, `fork`, `keep_awake` |
 | `destroy_sandbox` | Delete a sandbox |
 | `exec` | Run a command; output is capped, head and tail; per-call `env` (e.g. secrets, never stored) |
