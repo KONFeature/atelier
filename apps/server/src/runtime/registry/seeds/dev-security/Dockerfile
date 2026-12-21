@@ -62,9 +62,10 @@ RUN chmod 755 /usr/local/bin/atelier-dockerd
 # arp-scan, bind9-dnsutils (dig, nslookup; `dnsutils` is only a virtual
 # package in trixie), dnsrecon, whois, traceroute, proxychains4. Binaries:
 # gdb, strace, ltrace, binutils, file, xxd, patchelf, valgrind. Web, TLS and
-# password testing: sqlmap, hydra, medusa, john, sslscan, testssl.sh, nikto,
-# whatweb, wafw00f, gobuster, wfuzz, dirb, dirsearch. SMB/AD/SNMP: smbclient,
-# ldap-utils, smbmap, nbtscan, onesixtyone, snmp. Exploitation and scripting:
+# password testing: sqlmap, hydra, medusa, john, sslscan, testssl.sh,
+# whatweb, wafw00f, gobuster, wfuzz, dirb, dirsearch (nikto: upstream, below).
+# SMB/AD/SNMP: smbclient, ldap-utils, smbmap, nbtscan, onesixtyone, snmp.
+# Exploitation and scripting:
 # python3-pwntools (pwn), checksec, python3-ropgadget, python3-capstone,
 # python3-impacket (impacket-*) and python3-venv/pipx for installs into the
 # home. Forensics/firmware: binwalk, foremost, sleuthkit, libimage-exiftool-perl.
@@ -101,7 +102,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     john \
     sslscan \
     testssl.sh \
-    nikto \
     whatweb \
     wafw00f \
     gobuster \
@@ -123,6 +123,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     foremost \
     sleuthkit \
     libimage-exiftool-perl \
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
+    && rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/lintian \
+    && rm -rf /var/cache/apt
+
+# nikto from upstream, pinned and checksummed: Debian only has it in
+# non-free (its test database is not GPL), as a 2013 release. Its Perl
+# modules come from Debian. /opt/nikto/nikto.conf is read before
+# nikto.conf.default: it pins EXECDIR (otherwise a `plugins/` directory in
+# the working directory would be loaded as nikto's), and turns off prompts
+# (an agent's exec has no one to answer), update submissions and the startup
+# version check (the version is this pin: bump it and rebuild to update).
+ARG NIKTO_VERSION=2.6.1
+ARG NIKTO_SHA256=d1ca1acb05d81a5a6f374c0afdd76b33afa0089278631a20673c0210a71d992f
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    perl \
+    libnet-ssleay-perl \
+    libxml-writer-perl \
+    libxml-libxml-perl \
+    && curl -fsSL -o /tmp/nikto.tar.gz \
+         "https://github.com/sullo/nikto/archive/refs/tags/${NIKTO_VERSION}.tar.gz" \
+    && echo "${NIKTO_SHA256}  /tmp/nikto.tar.gz" | sha256sum -c - \
+    && mkdir -p /opt/nikto \
+    && tar -xzf /tmp/nikto.tar.gz -C /opt/nikto --strip-components=2 \
+         --no-same-owner --no-same-permissions "nikto-${NIKTO_VERSION}/program" \
+    && cp /opt/nikto/nikto.conf.default /opt/nikto/nikto.conf \
+    && printf 'EXECDIR=/opt/nikto\nUPDATES=no\nPROMPTS=no\nCLIOPTS=-nocheck\n' \
+         >> /opt/nikto/nikto.conf \
+    && ln -s /opt/nikto/nikto.pl /usr/local/bin/nikto \
+    && nikto -Version \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
     && rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/lintian \
