@@ -307,10 +307,12 @@ Open the domain you set in `infra/k8s/30-config.yaml` (`domain.dashboard`) and l
 
 Sandboxes boot from base images stored in the internal Zot registry. Base
 images are the embedded seeds (`dev-base`, `dev-cloud`, `dev-rust`,
-`dev-browser`, `dev-security`) built by the server through BuildKit, or
-external refs you register. `dev-security` (Docker Engine and OS-level
-security tools) is what the `security` toolbox suggestion spawns on; like
-`dev-rust`, it is built in-cluster only. A server admin builds a seed from Library > Images in the console.
+`dev-browser`, `dev-security`, `dev-security-full`) built by the server through
+BuildKit, or external refs you register. `dev-security` (Docker Engine and
+OS-level security tools) is what the `security` toolbox suggestion spawns on;
+`dev-security-full` adds the heavy opt-in tools (hashcat, JRE/apktool,
+mitmproxy) on top of it. Like `dev-rust`, both are built in-cluster only (build
+`dev-security` before `dev-security-full`). A server admin builds a seed from Library > Images in the console.
 To bootstrap a fresh registry out-of-band, see
 [`infra/k8s/README.md`](../infra/k8s/README.md#rebuild-images-in-cluster-no-local-docker).
 Custom Dockerfile and zip builds do not exist.

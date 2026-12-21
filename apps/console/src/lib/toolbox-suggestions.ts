@@ -256,7 +256,7 @@ const SECURITY: ToolboxSuggestion = {
     "Passwordless sudo and Docker in the sandbox, for security work. Privileged, internet only.",
   secrets: [],
   setup: [
-    "Spawn on the `dev-security` image: build it on Library > Images first. It carries Docker Engine and the OS-level tools (nmap, tcpdump, gdb, sqlmap...); this toolbox adds sudo, starts Docker and brings nuclei, httpx, subfinder, katana and ffuf.",
+    "Spawn on the `dev-security` image: build it on Library > Images first. It carries Docker Engine and the OS-level tools (nmap, tcpdump, gdb, sqlmap, pwntools...); `dev-security-full` adds hashcat, a JRE and apktool, and mitmproxy. This toolbox adds sudo, starts Docker and brings nuclei, httpx, subfinder, katana and ffuf.",
     "Egress is the public internet only: no cluster services, so no CLIProxy. Point the harness at a model endpoint on the internet.",
     "Needs the cluster's `sandbox-egress-internet` NetworkPolicy: without it the sandbox refuses to boot. The Docker backend refuses internet-only sandboxes.",
   ],

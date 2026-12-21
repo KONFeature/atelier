@@ -1,0 +1,21 @@
+{
+  "name": "Security (full)",
+  "description": "dev-security plus the heavy opt-in tooling: hashcat with a CPU OpenCL runtime, a JRE and apktool, and mitmproxy.",
+  "volumeSize": 10,
+  "tools": [
+    "hashcat",
+    "java",
+    "apktool",
+    "mitmproxy"
+  ],
+  "base": "dev-security",
+  "official": true,
+  "dependsOn": ["dev-security"],
+  "substitutions": [
+    {
+      "token": "atelier/dev-security:latest",
+      "kind": "seed",
+      "seed": "dev-security"
+    }
+  ]
+}

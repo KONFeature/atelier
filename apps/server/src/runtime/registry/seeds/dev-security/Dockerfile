@@ -56,29 +56,73 @@ RUN mkdir -p /etc/docker \
 COPY rootfs/usr/local/bin/atelier-dockerd /usr/local/bin/atelier-dockerd
 RUN chmod 755 /usr/local/bin/atelier-dockerd
 
-# OS-level security tools from Debian. Network: nmap, netcat-openbsd (nc),
-# socat, tcpdump, bind9-dnsutils (dig, nslookup; `dnsutils` is only a virtual
-# package in trixie), whois, traceroute. Binaries: gdb, strace, ltrace,
-# binutils, file, xxd. Web and auth testing: sqlmap, hydra. python3-venv and
-# pipx let an agent install Python tools into its home.
+# OS-level security tools from Debian, the [--no-install-recommends] slice
+# an agent can always count on. Network: nmap (nmap + nping; ncat is its own
+# package), ncat, netcat-openbsd (nc), socat, tcpdump, tshark, masscan, hping3,
+# arp-scan, bind9-dnsutils (dig, nslookup; `dnsutils` is only a virtual
+# package in trixie), dnsrecon, whois, traceroute, proxychains4. Binaries:
+# gdb, strace, ltrace, binutils, file, xxd, patchelf, valgrind. Web, TLS and
+# password testing: sqlmap, hydra, medusa, john, sslscan, testssl.sh, nikto,
+# whatweb, wafw00f, gobuster, wfuzz, dirb, dirsearch. SMB/AD/SNMP: smbclient,
+# ldap-utils, smbmap, nbtscan, onesixtyone, snmp. Exploitation and scripting:
+# python3-pwntools (pwn), checksec, python3-ropgadget, python3-capstone,
+# python3-impacket (impacket-*) and python3-venv/pipx for installs into the
+# home. Forensics/firmware: binwalk, foremost, sleuthkit, libimage-exiftool-perl.
+# Heavy opt-in tooling (hashcat + OpenCL runtime, JRE, apktool, mitmproxy) lives
+# in dev-security-full instead, which extends this image.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     nmap \
+    ncat \
     netcat-openbsd \
     socat \
     tcpdump \
+    tshark \
+    masscan \
+    hping3 \
+    arp-scan \
     bind9-dnsutils \
+    dnsrecon \
     whois \
     traceroute \
+    proxychains4 \
     gdb \
     strace \
     ltrace \
     binutils \
     file \
     xxd \
+    patchelf \
+    valgrind \
     python3-venv \
     pipx \
     sqlmap \
     hydra \
+    medusa \
+    john \
+    sslscan \
+    testssl.sh \
+    nikto \
+    whatweb \
+    wafw00f \
+    gobuster \
+    wfuzz \
+    dirb \
+    dirsearch \
+    smbclient \
+    ldap-utils \
+    smbmap \
+    nbtscan \
+    onesixtyone \
+    snmp \
+    python3-pwntools \
+    checksec \
+    python3-ropgadget \
+    python3-capstone \
+    python3-impacket \
+    binwalk \
+    foremost \
+    sleuthkit \
+    libimage-exiftool-perl \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/* \
     && rm -rf /usr/share/doc /usr/share/man /usr/share/info /usr/share/lintian \

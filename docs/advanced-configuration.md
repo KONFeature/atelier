@@ -200,13 +200,15 @@ declared in the config file (`serviceAccounts`, secrets from env vars).
 ## Base images
 
 Base images are seed builds (`dev-base`, `dev-cloud`, `dev-rust`,
-`dev-browser`, `dev-security`, `sandbox-agent`) or registered external refs.
-`dev-security` is the base for security sandboxes: Docker Engine (data root
-`/data/docker`, socket group `dev`, and `atelier-dockerd`, which sizes its
-bridges to the pod's MTU) and OS-level tools such as nmap, tcpdump, gdb and
-sqlmap. It grants no sudo and starts no daemon: the `security` toolbox
-suggestion adds sudo, runs `atelier-dockerd` and makes the sandbox
-privileged, which dockerd needs. Custom Dockerfile and zip builds were
+`dev-browser`, `dev-security`, `dev-security-full`, `sandbox-agent`) or
+registered external refs. `dev-security` is the base for security sandboxes:
+Docker Engine (data root `/data/docker`, socket group `dev`, and
+`atelier-dockerd`, which sizes its bridges to the pod's MTU) and OS-level
+tools such as nmap, tcpdump, gdb, sqlmap, pwntools and impacket.
+`dev-security-full` extends it with the heavy opt-in tooling: hashcat (plus a
+CPU OpenCL runtime), a JRE and apktool, and mitmproxy. Neither grants sudo or
+starts a daemon: the `security` toolbox suggestion adds sudo, runs
+`atelier-dockerd` and makes the sandbox privileged, which dockerd needs. Custom Dockerfile and zip builds were
 removed. A server admin builds a seed from Library > Images, or
 `infra/k8s/deploy.sh` bootstraps them. With `imageBuilder.kind=docker`
 (local mode) the server builds into the host daemon. With `kind=buildkit` an
