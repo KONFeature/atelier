@@ -78,6 +78,22 @@ describe("planBranchSwitch", () => {
     expect(planBranchSwitch(runtime, main, URL, "main")).toBeUndefined();
     expect(planBranchSwitch(runtime, main, URL, "x")?.build).toEqual([]);
   });
+
+  test("a refresh plans the same branch, or the clone's current one", () => {
+    const main = bake("snap-main", [
+      { url: URL, branch: "main", clonePath: "wallet" },
+    ]);
+    const current = planBranchSwitch(runtime, main, URL, undefined, true);
+    expect(current).toMatchObject({ clonePath: "wallet", refresh: true });
+    expect(current?.branch).toBeUndefined();
+    expect(planBranchSwitch(runtime, main, URL, "main", true)).toMatchObject({
+      branch: "main",
+      refresh: true,
+    });
+    expect(planBranchSwitch(runtime, main, URL, "x", true)?.refresh).toBe(
+      undefined,
+    );
+  });
 });
 
 /** Run `script` in `cwd` with bash; resolves stdout, rejects on failure. */
@@ -155,6 +171,44 @@ describe("branchCheckoutCommand", () => {
       sh(branchCheckoutCommand("wallet", "nope"), home),
     ).rejects.toThrow("couldn't find remote ref");
   });
+
+  test("without a branch, updates the current one and says if HEAD moved", async () => {
+    const root = await mkdtemp(join(tmpdir(), "atelier-refresh-"));
+    dirs.push(root);
+    const git = "git -c user.email=t@t -c user.name=t";
+    await sh(
+      [
+        "git init -q -b main origin",
+        "cd origin",
+        `echo 1 > a && git add a && ${git} commit -qm one`,
+        `cd .. && mkdir home && git clone -q --depth 1 "file://${root}/origin" home/wallet`,
+      ].join(" && "),
+      root,
+    );
+    const home = join(root, "home");
+    const command = branchCheckoutCommand("wallet");
+    expect((await sh(command, home)).split("\n").pop()).not.toBe(
+      "atelier:head-moved",
+    );
+    await sh(
+      `cd origin && echo 2 > b && git add b && ${git} commit -qm two`,
+      root,
+    );
+    expect((await sh(command, home)).split("\n").pop()).toBe(
+      "atelier:head-moved",
+    );
+    expect(await sh("ls wallet", home)).toBe("a\nb");
+
+    // No upstream change: a locally modified tracked file is left alone.
+    await sh("echo local > wallet/a", home);
+    expect((await sh(command, home)).split("\n").pop()).not.toBe(
+      "atelier:head-moved",
+    );
+    expect(await sh("cat wallet/a", home)).toBe("local");
+    const named = branchCheckoutCommand("wallet", "main");
+    await sh(named, home);
+    expect(await sh("cat wallet/a", home)).toBe("local");
+  });
 });
 
 const PLAN: BranchSwitch = {
@@ -217,10 +271,11 @@ describe("prepareRepo: switch", () => {
   test("checks out from the home and records the branch", async () => {
     const { runtime, calls } = fakeRuntime();
     const progress: string[] = [];
-    const warning = await prepareRepo(runtime, "sb", PLAN, (m) =>
+    const { warning, changed } = await prepareRepo(runtime, "sb", PLAN, (m) =>
       progress.push(m),
     );
     expect(warning).toBeUndefined();
+    expect(changed).toBe(true);
     expect(calls.exec).toEqual([
       {
         command: branchCheckoutCommand("wallet", "feature/x"),
@@ -232,6 +287,22 @@ describe("prepareRepo: switch", () => {
       [SANDBOX_CHECKOUT_ANNOTATION, `${URL}#feature/x`],
     ]);
     expect(progress).toEqual(["switching wallet to feature/x…"]);
+  });
+
+  test("a refresh changes the tree only when HEAD moved", async () => {
+    const plan = { ...PLAN, refresh: true as const };
+    const still = fakeRuntime();
+    expect(
+      (await prepareRepo(still.runtime, "sb", plan, () => {})).changed,
+    ).toBe(false);
+    const moved = fakeRuntime(() => ({
+      exitCode: 0,
+      stdout: "From origin\natelier:head-moved\n",
+      stderr: "",
+    }));
+    expect(
+      (await prepareRepo(moved.runtime, "sb", plan, () => {})).changed,
+    ).toBe(true);
   });
 
   test("the checkout's budget can be narrowed", async () => {
@@ -246,22 +317,24 @@ describe("prepareRepo: switch", () => {
       stdout: "",
       stderr: "remote: hi\nfatal: couldn't find remote ref refs/heads/x\n",
     }));
-    expect(await prepareRepo(failing.runtime, "sb", PLAN, () => {})).toBe(
+    expect(
+      (await prepareRepo(failing.runtime, "sb", PLAN, () => {})).warning,
+    ).toBe(
       "Could not switch frak-id/wallet to feature/x (fatal: couldn't find " +
         "remote ref refs/heads/x); the sandbox is on the prebuild's branch.",
     );
     expect(failing.calls.annotations).toEqual([]);
 
     const down = fakeRuntime(() => new Error("agent unreachable"));
-    expect(await prepareRepo(down.runtime, "sb", PLAN, () => {})).toContain(
-      "(agent unreachable)",
-    );
+    expect(
+      (await prepareRepo(down.runtime, "sb", PLAN, () => {})).warning,
+    ).toContain("(agent unreachable)");
   });
 
   test("an implausible branch name never reaches the shell", async () => {
     for (const branch of ["-f", "a b", "a..b", "x.lock", "x/", "$(id)"]) {
       const { runtime, calls } = fakeRuntime();
-      const warning = await prepareRepo(
+      const { warning } = await prepareRepo(
         runtime,
         "sb",
         { ...PLAN, branch },
@@ -372,7 +445,7 @@ describe("cloning a repo with no prebuild", () => {
     const onDefault = fakeRuntime();
     const plan = planRepoClone(URL, undefined, ["bun install"]);
     expect(
-      await prepareRepo(onDefault.runtime, "sb", plan, () => {}),
+      (await prepareRepo(onDefault.runtime, "sb", plan, () => {})).warning,
     ).toBeUndefined();
     expect(onDefault.calls.exec).toEqual([
       {
@@ -407,12 +480,14 @@ describe("cloning a repo with no prebuild", () => {
       stderr: "fatal: repository not found\n",
     }));
     expect(
-      await prepareRepo(
-        failing.runtime,
-        "sb",
-        planRepoClone(URL, "x"),
-        () => {},
-      ),
+      (
+        await prepareRepo(
+          failing.runtime,
+          "sb",
+          planRepoClone(URL, "x"),
+          () => {},
+        )
+      ).warning,
     ).toBe(
       "Could not clone frak-id/wallet (fatal: repository not found); the " +
         "sandbox starts without it.",

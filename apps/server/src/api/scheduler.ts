@@ -126,9 +126,9 @@ export function startScheduler(container: ServerContainer): void {
   );
 
   // Warm pools (docs/architecture.md): the safety net behind the event
-  // triggers. Destroys warm sandboxes gone stale (a re-bake, a toolbox
-  // change) or idle past `prebuild.warmPoolIdleDays`, and boots the missing
-  // ones.
+  // triggers. Replaces warm sandboxes gone stale (a re-bake, a toolbox
+  // change), destroys those idle past `prebuild.warmPoolIdleDays`, and boots
+  // the missing ones.
   Bun.cron(
     "* * * * *",
     guarded("warm pool reconcile", () => container.warmPools.reconcile()),

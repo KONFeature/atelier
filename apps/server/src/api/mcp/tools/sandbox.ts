@@ -401,9 +401,9 @@ export function registerSandboxTools(
       description:
         "Start booting a sandbox and return at once `{id, status: " +
         "'creating', jobId}` (a minute or more to boot; `running` at once " +
-        "when a warm sandbox of the `prebuild` was ready; with a `repo` on " +
-        "another branch, once its checkout is done: 15 s at most, then a " +
-        "warning and the baked branch). Then `get_sandbox` " +
+        "when a warm sandbox of the `prebuild` or `repo` was ready; with a " +
+        "`repo`, once it is refreshed to the branch's head: 15 s at most, " +
+        "then a warning and the baked checkout). Then `get_sandbox` " +
         "with `waitSeconds` and `until=running` (with the Tasks extension " +
         "you get a task to follow instead). Pass `name` to make a " +
         "retry safe: your existing sandbox with that name is returned " +
@@ -467,8 +467,12 @@ export function registerSandboxTools(
               "background. With `spec.source.snapshot` = a prebuild of that " +
               "repo: it boots switched to `branch` (required). With an inline " +
               "`prebuild` whose `repos` clone that repo: the same switch " +
-              "(`branch` optional). Either way a warm sandbox of the recipe " +
-              "is claimed when it has one.",
+              "(`branch` optional). Either way a ready warm sandbox of the " +
+              "recipe (of the prebuild a repo-only request resolves to) is " +
+              "claimed, even when the repo moved past its snapshot, and the " +
+              "repo is refreshed in it: the branch (else the current one) " +
+              "fetched and checked out at its head; build steps re-run in " +
+              "the background only if that changed the tree.",
           ),
         orgId: z
           .string()
