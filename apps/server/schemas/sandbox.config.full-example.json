@@ -51,6 +51,8 @@
     "ingressClassName": "",
     "toolIngressClusterIssuer": "",
     "registryUrl": "",
+    "toolsetRegistryUrl": "",
+    "internetEgressPolicy": "sandbox-egress-internet",
     "storageClass": "",
     "volumeSnapshotClass": "",
     "defaultVolumeSize": "10Gi",

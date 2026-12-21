@@ -122,6 +122,49 @@ describe("toolbox suggestions", () => {
     }
   });
 
+  test("security grants sudo and runs dockerd in a privileged, internet-only sandbox", () => {
+    const security = findToolboxSuggestion("security")?.input;
+    expect(security?.source).toEqual({ image: "dev-security" });
+    expect(security?.security).toEqual({
+      privileged: true,
+      egress: "internet",
+    });
+    // Never applied to an org's every spawn without someone picking it.
+    expect(security?.autoInject).toBe(false);
+    expect(security?.files).toEqual([
+      {
+        path: "/etc/sudoers.d/90-atelier-security",
+        content: "dev ALL=(ALL:ALL) NOPASSWD: ALL\n",
+        mode: "440",
+        owner: "root",
+      },
+    ]);
+    expect(security?.processes).toEqual([
+      {
+        name: "dockerd",
+        command: "atelier-dockerd",
+        user: "root",
+        restart: "on-failure",
+        readiness: { cmd: "docker info" },
+      },
+    ]);
+    expect(security?.ports).toBeUndefined();
+    // Every declared path is a binary a build step installs, and Refresh
+    // reinstalls each of them.
+    const tools = ["nuclei", "httpx", "subfinder", "katana", "ffuf"];
+    expect(security?.paths).toEqual(tools.map((t) => `~/.local/bin/${t}`));
+    expect(security?.build[0]).toBe("mkdir -p ~/.local/bin");
+    expect(security?.refresh).toEqual(security?.build.slice(1));
+    for (const tool of tools) {
+      const installs = security?.build.filter(
+        (step) =>
+          step.includes(`${tool}.zip ${tool} -d ~/.local/bin`) ||
+          step.endsWith(`tar -xz -C ~/.local/bin ${tool}`),
+      );
+      expect(installs).toHaveLength(1);
+    }
+  });
+
   test("findToolboxSuggestion is undefined for an unknown id", () => {
     expect(findToolboxSuggestion("nope")).toBeUndefined();
     expect(findToolboxSuggestion(undefined)).toBeUndefined();
@@ -132,12 +175,13 @@ describe("toolbox suggestions", () => {
       "opencode",
       "pi-cliproxy",
       "code-server",
+      "security",
     ]);
     expect(
       pendingSuggestions([{ slug: "opencode" }, { slug: "custom" }]).map(
         (s) => s.id,
       ),
-    ).toEqual(["pi-cliproxy", "code-server"]);
+    ).toEqual(["pi-cliproxy", "code-server", "security"]);
   });
 
   test("missingSecrets lists the secrets the org lacks", () => {

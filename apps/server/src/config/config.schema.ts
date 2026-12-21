@@ -18,6 +18,11 @@ import { type Static, Type } from "@sinclair/typebox";
  * unquoted in a shell line and as a folder name under `~/.ssh/`. */
 export const SSH_ALIAS_PATTERN = "^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$";
 
+/** A Kubernetes object name (DNS-1123 subdomain, at most 253 characters):
+ * safe as one segment of an API path. */
+export const DNS_SUBDOMAIN_PATTERN = "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$";
+export const DNS_SUBDOMAIN_MAX_LENGTH = 253;
+
 const SshConfigSchema = Type.Object(
   {
     /** SSH proxy listen port */
@@ -118,6 +123,27 @@ const KubernetesConfigSchema = Type.Object(
      */
     registryUrl: Type.String({
       default: "",
+    }),
+    /**
+     * Registry host (`host[:port]`, no scheme) sandboxes pull toolsets from
+     * and push them to (materialize; build, refresh and capture). Empty (the
+     * default) uses `registryUrl`. A cluster where sandboxes must not reach
+     * the image registry points this at a toolsets-only proxy in front of it
+     * (infra/k8s/55-toolset-registry.yaml). Base images, image builds and
+     * the server's image checks keep `registryUrl`: the node and the server
+     * reach those, not the sandbox.
+     */
+    toolsetRegistryUrl: Type.String({ default: "" }),
+    /**
+     * NetworkPolicy, in the sandboxes namespace, that confines a pod
+     * labelled `atelier.dev/egress: internet` to DNS and the public
+     * internet. A sandbox whose spec asks for `security.egress: "internet"`
+     * boots only while it exists (infra/k8s/86-sandbox-egress.yaml).
+     */
+    internetEgressPolicy: Type.String({
+      default: "sandbox-egress-internet",
+      pattern: DNS_SUBDOMAIN_PATTERN,
+      maxLength: DNS_SUBDOMAIN_MAX_LENGTH,
     }),
     /**
      * StorageClass for sandbox PVCs.
@@ -561,6 +587,8 @@ export const ENV_VAR_MAPPING = {
   ATELIER_K8S_RUNTIME_CLASS: "kubernetes.runtimeClass",
   ATELIER_K8S_TOOL_INGRESS_ISSUER: "kubernetes.toolIngressClusterIssuer",
   ATELIER_K8S_REGISTRY_URL: "kubernetes.registryUrl",
+  ATELIER_K8S_TOOLSET_REGISTRY_URL: "kubernetes.toolsetRegistryUrl",
+  ATELIER_K8S_INTERNET_EGRESS_POLICY: "kubernetes.internetEgressPolicy",
   ATELIER_K8S_STORAGE_CLASS: "kubernetes.storageClass",
   ATELIER_K8S_VOLUME_SNAPSHOT_CLASS: "kubernetes.volumeSnapshotClass",
   ATELIER_K8S_DEFAULT_VOLUME_SIZE: "kubernetes.defaultVolumeSize",

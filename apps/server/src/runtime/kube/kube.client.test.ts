@@ -50,6 +50,16 @@ describe("resourceExists", () => {
     failGet(c, new KubeApiError("forbidden", 403, "Forbidden"));
     await expect(c.resourceExists("Pod", "p")).rejects.toThrow("forbidden");
   });
+
+  test("a NetworkPolicy is read from networking.k8s.io/v1", async () => {
+    const c = client();
+    const get = spyOn(c, "get").mockResolvedValue({});
+    spies.push(get);
+    expect(await c.resourceExists("NetworkPolicy", "egress")).toBe(true);
+    expect(get).toHaveBeenCalledWith(
+      "/apis/networking.k8s.io/v1/namespaces/ns/networkpolicies/egress",
+    );
+  });
 });
 
 describe("waitForResourceDeleted", () => {

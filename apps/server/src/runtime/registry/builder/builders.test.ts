@@ -168,6 +168,8 @@ describe("buildJobManifest", () => {
         template: {
           spec: {
             restartPolicy: string;
+            automountServiceAccountToken: boolean;
+            enableServiceLinks: boolean;
             initContainers: { name: string }[];
             containers: {
               name: string;
@@ -182,6 +184,9 @@ describe("buildJobManifest", () => {
 
     const podSpec = manifest.spec.template.spec;
     expect(podSpec.restartPolicy).toBe("Never");
+    // Neither container calls the Kubernetes API or reads Service links.
+    expect(podSpec.automountServiceAccountToken).toBe(false);
+    expect(podSpec.enableServiceLinks).toBe(false);
     expect(podSpec.initContainers[0]?.name).toBe("unpack");
     expect(podSpec.containers[0]?.name).toBe("build");
     expect(podSpec.containers[0]?.image).toBe("builder:latest");
@@ -333,7 +338,7 @@ describe("DockerImageBuilder digest resolution", () => {
     const builder = new DockerImageBuilder({ dockerBin });
     const ctx = await mkdtemp(join(tmpdir(), "atelier-fake-ctx-"));
 
-    expect(
+    await expect(
       builder.build(
         {
           contextDir: ctx,

@@ -603,6 +603,8 @@ function resourceCollectionPath(kind: string, namespace: string): string {
     return `/api/v1/namespaces/${namespace}/persistentvolumeclaims`;
   if (normalized === "ingress")
     return `/apis/networking.k8s.io/v1/namespaces/${namespace}/ingresses`;
+  if (normalized === "networkpolicy")
+    return `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`;
   if (normalized === "volumesnapshot") {
     return `/apis/snapshot.storage.k8s.io/v1/namespaces/${namespace}/volumesnapshots`;
   }

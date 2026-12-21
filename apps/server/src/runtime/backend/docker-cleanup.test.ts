@@ -134,6 +134,29 @@ describe("DockerBackend.boot", () => {
     expect(seen).not.toContain("rm -f sandbox-sb1");
   });
 
+  test("refuses internet-only egress before touching Docker", async () => {
+    await expect(
+      makeBackend().boot(
+        "sb1",
+        { ...spec, security: { egress: "internet" } },
+        { image: "registry.test/base:1" },
+        new FakeAgentClient(),
+      ),
+    ).rejects.toThrow(/not supported by the Docker backend/);
+    expect(await calls()).toEqual([]);
+  });
+
+  test("privileged is accepted (the container already is)", async () => {
+    await makeBackend().boot(
+      "sb1",
+      { ...spec, security: { privileged: true, egress: "open" } },
+      { image: "registry.test/base:1", reusePvc: true },
+      new FakeAgentClient(),
+    );
+    const run = (await calls()).find((c) => c.startsWith("run -d"));
+    expect(run).toContain("--privileged --user 0");
+  });
+
   test("no container to remove is fine", async () => {
     process.env.FAKE_DOCKER_RM_STOPPED_FAIL =
       "Error: No such container: sandbox-sb1";

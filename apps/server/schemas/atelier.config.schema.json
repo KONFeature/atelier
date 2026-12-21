@@ -217,6 +217,16 @@
           "default": "",
           "type": "string"
         },
+        "toolsetRegistryUrl": {
+          "default": "",
+          "type": "string"
+        },
+        "internetEgressPolicy": {
+          "default": "sandbox-egress-internet",
+          "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$",
+          "maxLength": 253,
+          "type": "string"
+        },
         "storageClass": {
           "default": "",
           "type": "string"

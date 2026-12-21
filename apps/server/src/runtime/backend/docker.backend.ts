@@ -84,6 +84,16 @@ export class DockerBackend implements SandboxBackend {
     input: BootInput,
     agent: AgentClient,
   ): Promise<BootOutput> {
+    // Every boot (create, resume, fork, build pods) lands here, before
+    // anything is created. `security.privileged` needs nothing: the
+    // container already runs --privileged.
+    if (spec.security?.egress === "internet") {
+      throw new ValidationError(
+        'security.egress "internet" is not supported by the Docker backend: ' +
+          "it cannot restrict a container's egress. Use the Kubernetes " +
+          "backend with the sandbox-egress-internet NetworkPolicy.",
+      );
+    }
     const containerName = this.containerName(id);
     const pvcName = containerName;
     const agentPassword = generateAgentPassword();

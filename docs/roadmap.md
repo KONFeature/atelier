@@ -30,7 +30,12 @@ Security and access:
 - **Agent WebSocket tokens travel in the URL** (`?token=`) because the
   server's relays dial bare URLs. Moving to a header means passing headers
   through `api/ws-relay.ts`, `sessions/acp/acp-stream.ts` and `runtime.attach`.
-- **Sandbox egress is open.** The network policy restricts ingress only.
+- **A normal sandbox's egress is open.** It reaches whatever the cluster
+  lets a pod reach, the cluster's own Services included (not the image
+  registry, once that refuses the sandboxes namespace). Only internet-only
+  sandboxes (`security.egress: "internet"`) are confined, by
+  `sandbox-egress-internet`, to DNS, the toolset proxy and the public
+  internet.
 
 Agent tasks and MCP:
 

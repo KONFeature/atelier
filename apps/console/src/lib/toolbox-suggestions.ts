@@ -219,10 +219,83 @@ const CODE_SERVER: ToolboxSuggestion = {
   },
 };
 
+// ── security ────────────────────────────────────────────────────────────────
+
+/** sudo reads every file in `/etc/sudoers.d` whose name has no dot, owned
+ * by root and not writable by others: 440 like the distro's own. */
+const SECURITY_SUDOERS_PATH = "/etc/sudoers.d/90-atelier-security";
+
+/** The tag of a GitHub repository's latest release, without its `v`, in
+ * `$v`: github.com redirects `releases/latest` to `releases/tag/<tag>`, so
+ * no API call (and no API rate limit shared by the node's egress IP). */
+const latestVersion = (repo: string) =>
+  `v=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/${repo}/releases/latest) && v=\${v##*/v}`;
+/** ProjectDiscovery tools ship `<tool>_<version>_linux_amd64.zip` holding
+ * the static binary at its root. */
+const installProjectDiscovery = (tool: string) =>
+  `${latestVersion(`projectdiscovery/${tool}`)} && curl -fsSL -o /tmp/${tool}.zip "https://github.com/projectdiscovery/${tool}/releases/download/v$v/${tool}_\${v}_linux_amd64.zip" && unzip -o -q /tmp/${tool}.zip ${tool} -d ~/.local/bin && rm -f /tmp/${tool}.zip`;
+const INSTALL_FFUF = `${latestVersion("ffuf/ffuf")} && curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v$v/ffuf_\${v}_linux_amd64.tar.gz" | tar -xz -C ~/.local/bin ffuf`;
+/** Fast-moving tools, in the toolset so Refresh can update them without
+ * rebuilding the image. All static Go binaries. pwntools is left out: its
+ * venv vendors `cryptography`, whose source holds a literal private-key
+ * header that the capture's secret scan refuses. */
+const SECURITY_TOOLS = ["nuclei", "httpx", "subfinder", "katana"] as const;
+const INSTALL_SECURITY_TOOLS = [
+  ...SECURITY_TOOLS.map(installProjectDiscovery),
+  INSTALL_FFUF,
+];
+
+/** An "open" sandbox for security work: passwordless sudo for `dev` and
+ * Docker in the sandbox, on the `dev-security` image (Docker Engine and the
+ * OS-level tools are baked in there). Privileged so dockerd can run inside
+ * the VM; internet-only egress so the cluster stays out of its reach. */
+const SECURITY: ToolboxSuggestion = {
+  id: "security",
+  title: "Security sandbox",
+  summary:
+    "Passwordless sudo and Docker in the sandbox, for security work. Privileged, internet only.",
+  secrets: [],
+  setup: [
+    "Spawn on the `dev-security` image: build it on Library > Images first. It carries Docker Engine and the OS-level tools (nmap, tcpdump, gdb, sqlmap, pwntools...); `dev-security-full` adds hashcat, a JRE and apktool, and mitmproxy. This toolbox adds sudo, starts Docker and brings nuclei, httpx, subfinder, katana and ffuf.",
+    "Egress is the public internet only: no cluster services, so no CLIProxy. Point the harness at a model endpoint on the internet.",
+    "Needs the cluster's `sandbox-egress-internet` NetworkPolicy: without it the sandbox refuses to boot. The Docker backend refuses internet-only sandboxes.",
+  ],
+  input: {
+    slug: "security",
+    description: "Security sandbox: passwordless sudo, Docker in the sandbox",
+    source: { image: "dev-security" },
+    security: { privileged: true, egress: "internet" },
+    build: ["mkdir -p ~/.local/bin", ...INSTALL_SECURITY_TOOLS],
+    paths: [...SECURITY_TOOLS, "ffuf"].map((tool) => `~/.local/bin/${tool}`),
+    refresh: INSTALL_SECURITY_TOOLS,
+    files: [
+      {
+        path: SECURITY_SUDOERS_PATH,
+        content: "dev ALL=(ALL:ALL) NOPASSWD: ALL\n",
+        mode: "440",
+        owner: "root",
+      },
+    ],
+    processes: [
+      {
+        name: "dockerd",
+        // dev-security's wrapper: dockerd with its bridges sized to the
+        // pod's MTU.
+        command: "atelier-dockerd",
+        user: "root",
+        restart: "on-failure",
+        readiness: { cmd: "docker info" },
+      },
+    ],
+    autoInject: false,
+  },
+};
+
 export const TOOLBOX_SUGGESTIONS: readonly ToolboxSuggestion[] = [
   OPENCODE,
   PI_CLIPROXY,
   CODE_SERVER,
+  SECURITY,
 ];
 
 export function findToolboxSuggestion(

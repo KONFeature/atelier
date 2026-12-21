@@ -29,6 +29,12 @@
 # booted before a change keep their old Ingress until they are paused and
 # resumed (a resume re-applies them).
 #
+# Toolsets: `kubernetes.toolsetRegistryUrl` points sandboxes at the
+# toolsets-only proxy (55-toolset-registry.yaml) instead of Zot, which must
+# refuse the sandboxes namespace (README.md). Apply 55 before this file: with
+# the proxy missing, every toolset pull and push fails. Base images keep
+# `registryUrl`.
+#
 # SSH note: `listenPort` (2222) is what the in-server ssh2 gateway binds inside
 # the pod (== Service targetPort). `port` (30222) is what clients dial and is
 # advertised in the sandbox ssh URL — it must equal the NodePort in 60-service
@@ -68,6 +74,7 @@ data:
         "ingressClassName": "traefik",
         "toolIngressClusterIssuer": "letsencrypt-frak",
         "registryUrl": "zot.zot.svc:5000",
+        "toolsetRegistryUrl": "atelier-v2-toolsets.atelier-v2-system.svc:5000",
         "storageClass": "topolvm-thin",
         "volumeSnapshotClass": "atelier-snapshots",
         "defaultVolumeSize": "20Gi",

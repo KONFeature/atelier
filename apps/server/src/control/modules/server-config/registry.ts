@@ -259,6 +259,28 @@ const CONFIG_SPECS = {
       "sets it to its in-cluster registry (e.g. the bundled Zot).",
     validate: registryHost,
   },
+  "kubernetes.toolsetRegistryUrl": {
+    plane: false,
+    label: "Toolset registry URL",
+    description:
+      "Registry host[:port] sandboxes pull toolsets from and push them to " +
+      "(build, refresh, capture). Empty (the default) uses the image " +
+      "registry URL. A cluster where sandboxes must not reach the image " +
+      "registry points it at a toolsets-only proxy in front of it " +
+      "(infra/k8s/55-toolset-registry.yaml). Base images keep the image " +
+      "registry URL.",
+    validate: registryHost,
+  },
+  "kubernetes.internetEgressPolicy": {
+    plane: false,
+    label: "Internet egress NetworkPolicy",
+    description:
+      "NetworkPolicy in the sandboxes namespace that limits a pod labelled " +
+      "atelier.dev/egress=internet to DNS and the public internet. A " +
+      'sandbox with security.egress "internet" boots only while it exists ' +
+      "(infra/k8s/86-sandbox-egress.yaml).",
+    validate: requiredString,
+  },
   "imageBuilder.kind": {
     options: builderKinds,
     plane: false,

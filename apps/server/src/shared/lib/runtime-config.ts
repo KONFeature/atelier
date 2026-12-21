@@ -32,8 +32,9 @@ export function bindRuntimeConfig(getter: PlaneGetter): void {
   plane = getter;
 }
 
-/** OCI registry host for sandbox/prebuild/toolset images. Empty = no external
- * registry (local Docker mode: images live in the local daemon). */
+/** OCI registry host for sandbox and prebuild images (toolsets default to it,
+ * see `toolsetRegistryUrl`). Empty = no external registry (local Docker mode:
+ * images live in the local daemon). */
 export function registryUrl(): string {
   return config.kubernetes.registryUrl;
 }
@@ -47,6 +48,25 @@ export function registryUrl(): string {
 export function qualifyImageName(name: string): string {
   const registry = registryUrl();
   return registry ? `${registry}/${name}` : name;
+}
+
+/** Registry host sandboxes pull toolsets from and push them to:
+ * `kubernetes.toolsetRegistryUrl`, else `registryUrl`. Empty = no external
+ * registry (local Docker mode), like `registryUrl`. */
+function toolsetRegistryUrl(): string {
+  return config.kubernetes.toolsetRegistryUrl || registryUrl();
+}
+
+/** `qualifyImageName` for a toolset repo (`toolsets/<name>...`): the host
+ * the sandbox reaches toolsets on, which may not be the image registry. */
+export function qualifyToolsetName(name: string): string {
+  const registry = toolsetRegistryUrl();
+  return registry ? `${registry}/${name}` : name;
+}
+
+/** NetworkPolicy a sandbox with `security.egress: "internet"` needs. */
+export function internetEgressPolicy(): string {
+  return config.kubernetes.internetEgressPolicy;
 }
 
 /** Base image used for a sandbox/toolset build when the request names none. */

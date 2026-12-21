@@ -9,6 +9,7 @@ import type {
   FileEntry,
   PortEntry,
   ProcessEntry,
+  SandboxSecurity,
   Source,
   ToolboxRefreshStatus,
   ToolboxVersionProvenance,
@@ -222,6 +223,9 @@ export const toolboxes = sqliteTable(
     lastRefresh: text("last_refresh", {
       mode: "json",
     }).$type<ToolboxRefreshStatus>(),
+    /** Guest privileges and egress the toolbox asks for (`SandboxSecurity`,
+     * merged into the spec at spawn); null = asks for nothing. */
+    security: text("security", { mode: "json" }).$type<SandboxSecurity>(),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),
   },

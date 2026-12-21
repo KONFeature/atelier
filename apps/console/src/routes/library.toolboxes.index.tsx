@@ -160,6 +160,12 @@ function ToolboxRow({
                 runs: {toolbox.processes.map((p) => p.name).join(", ")}
               </Badge>
             ) : null}
+            {toolbox.security?.privileged ? (
+              <Badge variant="warning">privileged</Badge>
+            ) : null}
+            {toolbox.security?.egress === "internet" ? (
+              <Badge variant="warning">internet only</Badge>
+            ) : null}
           </div>
           <div className="flex shrink-0 gap-1">
             <Button

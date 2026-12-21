@@ -195,6 +195,11 @@ if $DO_ROLLOUT; then
   # code+config ship together: the restart below recreates the pods, which
   # re-mount the updated ConfigMap. Without this the file edits never reach the
   # cluster and the server falls back to defaults (e.g. imageBuilder.kind).
+  # The server's ServiceAccount and roles first: a release that needs a new
+  # verb (e.g. `get` on networkpolicies for internet-only sandboxes) must have
+  # it before the new server rolls. Idempotent.
+  say "Applying 10-rbac.yaml"
+  K apply -f "$ROOT/infra/k8s/10-rbac.yaml"
   # The forward-auth middleware (and the Service port it calls) must exist
   # before the config that makes new tool Ingresses reference it: Traefik
   # disables a router whose middleware is missing.
@@ -205,6 +210,14 @@ if $DO_ROLLOUT; then
   # in-pod agent runs root commands). Idempotent.
   say "Applying 85-network-policy.yaml"
   K apply -f "$ROOT/infra/k8s/85-network-policy.yaml"
+  # The toolsets-only registry proxy must exist before the config that points
+  # sandboxes' toolset pulls and pushes at it. (86-sandbox-egress.yaml is not
+  # applied here: it needs the node's IP, see README.md.)
+  say "Applying 55-toolset-registry.yaml"
+  K apply -f "$ROOT/infra/k8s/55-toolset-registry.yaml"
+  # Ready before 30-config points every sandbox at it (a first apply pulls
+  # nginx from Docker Hub); a proxy that never comes up stops the deploy here.
+  K rollout status deploy/atelier-v2-toolsets -n "$NS_SYS" --timeout=180s
   say "Applying 30-config.yaml"
   K apply -f "$ROOT/infra/k8s/30-config.yaml"
 

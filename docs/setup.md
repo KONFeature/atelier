@@ -203,6 +203,31 @@ Images are built with BuildKit (`imageBuilder` in `30-config.yaml`): set
 `imageBuilder.kind` to `buildkit` and `imageBuilder.endpoint` to an existing
 `buildkitd`. The endpoint is required; daemonless builds were removed.
 
+Sandboxes should not reach the registry: one that can push to it can
+overwrite a base image. Run the toolsets-only proxy
+(`infra/k8s/55-toolset-registry.yaml`, upstream set to your registry), point
+`kubernetes.toolsetRegistryUrl` at it, and give the registry a NetworkPolicy
+that refuses the sandboxes namespace, in that order (see
+[Keep sandboxes off the image registry](advanced-configuration.md#keep-sandboxes-off-the-image-registry)).
+The node's own image pulls are not affected.
+
+### 7. Internet-only egress (optional — required for internet-only sandboxes)
+
+Sandboxes whose spec or toolbox sets `security.egress: "internet"` (the
+security toolbox) boot only while the `sandbox-egress-internet`
+NetworkPolicy exists. Replace `NODE_PUBLIC_IP` in
+`infra/k8s/86-sandbox-egress.yaml` with the node's public IP, check the
+excluded ranges cover your pod and Service CIDRs, and apply it. Without it the
+server refuses those sandboxes; every other sandbox is unaffected. These
+sandboxes reach no registry but the toolset proxy, so they also need
+prerequisite 6's proxy with `kubernetes.toolsetRegistryUrl` pointing at it:
+with the image registry's URL their toolsets (the security toolbox's
+included) fail to pull. The
+network plugin must enforce egress NetworkPolicies (k3s' embedded controller
+does). The policy trusts pod source addresses, so also drop pod IPv6 and
+spoofed addresses on the node before anyone spawns the security toolbox (see
+[constraints](constraints.md#privileged-sandboxes-need-source-checks-on-the-node)).
+
 ## Installation
 
 ### 1. Create a GitHub OAuth App
@@ -223,6 +248,7 @@ secret, secrets-at-rest key), then apply the manifests in order — full sequenc
 ```bash
 kubectl apply -f infra/k8s/00-namespaces.yaml
 kubectl apply -f infra/k8s/10-rbac.yaml
+kubectl apply -f infra/k8s/55-toolset-registry.yaml # toolsets-only registry proxy
 kubectl apply -f infra/k8s/30-config.yaml
 kubectl apply -f infra/k8s/40-server-pvc.yaml
 # create the atelier-v2-secrets Secret, then:
@@ -231,7 +257,13 @@ kubectl apply -f infra/k8s/60-service.yaml
 kubectl apply -f infra/k8s/70-ingress.yaml
 kubectl apply -f infra/k8s/80-forward-auth.yaml   # forward-auth + wake middlewares
 kubectl apply -f infra/k8s/85-network-policy.yaml # default-deny for sandbox pods
+# optional, after replacing NODE_PUBLIC_IP (see prerequisite 7):
+# kubectl apply -f infra/k8s/86-sandbox-egress.yaml
 ```
+
+Apply `55-toolset-registry.yaml` before a `30-config.yaml` whose
+`kubernetes.toolsetRegistryUrl` points at it, or toolset pulls fail until it
+is up.
 
 Set `auth.defaultOrg` in `30-config.yaml` to the slug of your team org
 (see [Default org](#3-default-org)). `SANDBOX_SECRETS_KEY` in the Secret is
@@ -279,8 +311,12 @@ Open the domain you set in `infra/k8s/30-config.yaml` (`domain.dashboard`) and l
 
 Sandboxes boot from base images stored in the internal Zot registry. Base
 images are the embedded seeds (`dev-base`, `dev-cloud`, `dev-rust`,
-`dev-browser`) built by the server through BuildKit, or external refs you
-register. A server admin builds a seed from Library > Images in the console.
+`dev-browser`, `dev-security`, `dev-security-full`) built by the server through
+BuildKit, or external refs you register. `dev-security` (Docker Engine and
+OS-level security tools) is what the `security` toolbox suggestion spawns on;
+`dev-security-full` adds the heavy opt-in tools (hashcat, JRE/apktool,
+mitmproxy) on top of it. Like `dev-rust`, both are built in-cluster only (build
+`dev-security` before `dev-security-full`). A server admin builds a seed from Library > Images in the console.
 To bootstrap a fresh registry out-of-band, see
 [`infra/k8s/README.md`](../infra/k8s/README.md#rebuild-images-in-cluster-no-local-docker).
 Custom Dockerfile and zip builds do not exist.
@@ -317,7 +353,10 @@ Internet -> Traefik (:443, TLS) -> Ingress -> Service -> Pod:port
   auto-pause never counts as activity.
 - `85-network-policy.yaml` makes the sandbox namespace default-deny for
   ingress and allows only the Atelier server pod and the ingress controller
-  (Traefik in `kube-system`). Egress is open.
+  (Traefik in `kube-system`). Egress is open, except for internet-only
+  sandboxes (`86-sandbox-egress.yaml`: DNS, the toolset proxy and the public
+  internet).
+- Sandbox pods mount no service-account token and get no service links.
 - Sandbox destruction deletes every resource labelled
   `atelier.dev/sandbox={id}` (pods, services, configmaps, PVCs, ingresses,
   volumesnapshots), then the database record; Kubernetes garbage collection
@@ -340,8 +379,14 @@ disposable: anything important belongs in git.
 Rebuild the server and console images and roll the Deployment (see
 [`infra/k8s/README.md`](../infra/k8s/README.md#rebuild-images-in-cluster-no-local-docker)),
 and re-apply any changed manifests under `infra/k8s/`. `deploy.sh` applies
-`60-service.yaml`, `80-forward-auth.yaml`, `85-network-policy.yaml` and
-`30-config.yaml` before it rolls.
+`10-rbac.yaml`, `60-service.yaml`, `80-forward-auth.yaml`,
+`85-network-policy.yaml`, `55-toolset-registry.yaml` (and waits for the proxy
+to be ready) and `30-config.yaml` before it rolls. It never applies
+`86-sandbox-egress.yaml` (it holds the node's IP).
+
+This release adds `get` on `networkpolicies` to the server's Role: without
+`deploy.sh`, re-apply `10-rbac.yaml` before rolling the server, or every
+internet-only sandbox is refused (the server cannot read its egress policy).
 
 ## Upgrading to this release
 
@@ -360,10 +405,19 @@ the MCP surface. Follow this order.
 4. **Apply the manifests the new server depends on, before it rolls:**
 
    ```bash
+   kubectl apply -f infra/k8s/10-rbac.yaml            # get on networkpolicies
    kubectl apply -f infra/k8s/80-forward-auth.yaml    # adds the atelier-wake middleware
    kubectl apply -f infra/k8s/85-network-policy.yaml  # default-deny ingress for sandbox pods
-   kubectl apply -f infra/k8s/30-config.yaml          # wakeIngressAnnotations, defaultOrg
+   kubectl apply -f infra/k8s/55-toolset-registry.yaml  # toolsets-only registry proxy
+   kubectl rollout status -n atelier-v2-system deploy/atelier-v2-toolsets
+   kubectl apply -f infra/k8s/30-config.yaml          # wakeIngressAnnotations, defaultOrg, toolsetRegistryUrl
    ```
+
+   `30-config.yaml` points every sandbox's toolset pulls and pushes at the
+   proxy (`kubernetes.toolsetRegistryUrl`): apply `55-toolset-registry.yaml`
+   and wait for it first, or toolsets fail until it is up. Without the
+   `10-rbac.yaml` change the server cannot read the egress policy and refuses
+   every internet-only sandbox.
 
    The `atelier-wake` middleware must exist before an Ingress references it,
    or Traefik disables that route. The network policy admits the server pod by

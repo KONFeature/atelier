@@ -183,8 +183,8 @@ export class ToolboxOps {
       return [config];
     });
     // The caller's explicit toolsets are already materialized by the spec;
-    // they only contribute their toolbox's harness/files/surface, and only
-    // when the caller belongs to that toolbox's org.
+    // they only contribute their toolbox's harness/files/surface/security,
+    // and only when the caller belongs to that toolbox's org.
     const explicit = input.toolsets.flatMap(({ ref }) => {
       const config = this.forRef(ref);
       const member =

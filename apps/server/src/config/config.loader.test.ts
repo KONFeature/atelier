@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { schemaDefaults, validateConfig } from "./config.loader.ts";
+import { loadConfig, schemaDefaults, validateConfig } from "./config.loader.ts";
 import type { AtelierConfig } from "./config.schema.ts";
 
 /** A production config that passes every production check. */
@@ -47,6 +47,40 @@ describe("validateConfig", () => {
     expect(fields(config)).toEqual([]);
     config.domain.ssh.alias = "atelier; rm -rf ~";
     expect(fields(config)).toContain("/domain/ssh/alias");
+  });
+});
+
+describe("kubernetes security keys", () => {
+  test("defaults: toolsets follow registryUrl, the stock egress policy", () => {
+    const { kubernetes } = schemaDefaults();
+    expect(kubernetes.toolsetRegistryUrl).toBe("");
+    expect(kubernetes.internetEgressPolicy).toBe("sandbox-egress-internet");
+  });
+
+  test("read from their env vars", () => {
+    const env = {
+      ATELIER_K8S_TOOLSET_REGISTRY_URL: "toolsets.example.svc:5000",
+      ATELIER_K8S_INTERNET_EGRESS_POLICY: "egress-public",
+    };
+    Object.assign(process.env, env);
+    try {
+      const { kubernetes } = loadConfig({ skipFile: true });
+      expect(kubernetes.toolsetRegistryUrl).toBe("toolsets.example.svc:5000");
+      expect(kubernetes.internetEgressPolicy).toBe("egress-public");
+    } finally {
+      for (const key of Object.keys(env)) delete process.env[key];
+    }
+  });
+
+  // It goes into a Kubernetes API path unencoded.
+  test("an egress policy name that isn't a DNS-1123 subdomain is a schema error", () => {
+    const config = productionConfig();
+    config.kubernetes.internetEgressPolicy = "egress.public-1";
+    expect(fields(config)).toEqual([]);
+    for (const name of ["../x", "Egress", "a".repeat(254)]) {
+      config.kubernetes.internetEgressPolicy = name;
+      expect(fields(config)).toContain("/kubernetes/internetEgressPolicy");
+    }
   });
 });
 
