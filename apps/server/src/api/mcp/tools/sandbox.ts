@@ -284,12 +284,16 @@ export function registerSandboxTools(
             "With waitSeconds: the status to wait for (default running)",
           ),
       }),
-      outputSchema: z.object({
-        id: z.string().optional(),
-        status: z.string().optional(),
-        error: z.string().optional(),
-        sandboxes: z.array(z.object({}).passthrough()).optional(),
-      }),
+      // The fields the read and the listing share; a read adds the sandbox's
+      // own (`passthrough`, which a client validating results accepts).
+      outputSchema: z
+        .object({
+          id: z.string().optional(),
+          status: z.string().optional(),
+          error: z.string().optional(),
+          sandboxes: z.array(z.object({}).passthrough()).optional(),
+        })
+        .passthrough(),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     safeTool(

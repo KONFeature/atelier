@@ -165,6 +165,10 @@ export async function connectMcp(register: (server: McpServer) => void) {
     server.connect(serverTransport),
     client.connect(clientTransport),
   ]);
+  // As a real client does first: the SDK client checks a result's
+  // `structuredContent` against the tool's `outputSchema` only for the tools
+  // it has listed, so each call below fails on an output its schema refuses.
+  await client.listTools();
 
   return {
     async call(

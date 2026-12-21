@@ -445,13 +445,17 @@ export function registerTaskTools(
           ),
         waitSeconds: waitSecondsSchema,
       }),
-      outputSchema: z.object({
-        tasks: z.array(z.object({}).passthrough()).optional(),
-        taskId: z.string().optional(),
-        sandboxId: z.string().optional(),
-        status: z.string().optional(),
-        turn: z.object({}).passthrough().optional(),
-      }),
+      // The fields a read and the listing share; a read adds its own
+      // (`passthrough`, which a client validating results accepts).
+      outputSchema: z
+        .object({
+          tasks: z.array(z.object({}).passthrough()).optional(),
+          taskId: z.string().optional(),
+          sandboxId: z.string().optional(),
+          status: z.string().optional(),
+          turn: z.object({}).passthrough().optional(),
+        })
+        .passthrough(),
       annotations: {
         readOnlyHint: true,
         openWorldHint: false,
