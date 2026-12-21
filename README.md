@@ -13,7 +13,8 @@ over MCP.
 - **Sandboxes.** Spawn an isolated environment from a repo, a prebuild or a
   snapshot. Pause, resume, snapshot, fork and destroy it. Idle sandboxes pause
   on their own, and a paused sandbox wakes when you open its URL, connect over
-  SSH or run an operation on it.
+  SSH or run an operation on it. A service account's sandbox paused for too
+  long can be destroyed automatically.
 - **Prebuilds.** Clone, install and build once, snapshot the volume, and boot
   every later sandbox from a copy-on-write clone. A prebuild is keyed on the
   base image and each repo's HEAD, so a push rebuilds it. A prebuild can keep

@@ -1,7 +1,7 @@
 # Idle auto-pause: pause sandboxes nobody is using
 
 > Status: **implemented**, defaults are first guesses (no calibration spike);
-> revisit them after the first deployment (§9).
+> revisit them after the first deployment (§11).
 > Code: agent `apps/agent/src/activity/` (`GET /activity`) · runtime
 > `apps/server/src/runtime/activity.ts` (recorder) · policy
 > `apps/server/src/control/modules/idle-policy/` · reaper
@@ -206,19 +206,43 @@ the server Service directly. A failed wake-up arms a 30 s cooldown so a broken
 sandbox is not resumed on every page refresh. A wake counts
 as `lifecycle` activity, so the idle clock restarts.
 
-## 9. Not in scope
+## 9. Paused sandbox retention
+
+A service account's agent creates a sandbox per task and only pauses it. Each
+paused sandbox keeps its volume and pause snapshot, and pins the prebuild
+snapshot it booted from, so storage grows without bound. With
+`sandbox.idle.destroyPausedDays` above 0 (default `0`: never, env
+`ATELIER_IDLE_DESTROY_PAUSED_DAYS`), `api/paused-retention.ts` runs hourly
+from `api/scheduler.ts` and destroys, through `SandboxOps.destroy` (the path of
+`DELETE /v1/sandboxes/:id`), every sandbox that:
+
+- is owned by a service account (`atelier.dev/owner-kind: service`), and
+- is `paused`, and has been for longer than that many days: the creation time
+  of its pause snapshot (the pause time), else its last update.
+
+It skips a warm-pool sandbox, one with the keep-awake annotation, an active
+job or a pending lifecycle op (a resume included). A snapshot another sandbox
+boots from is re-owned by that sandbox, as in any destroy. Each destroy logs
+the sandbox id, owner and paused-since time. Every sandbox is re-read right
+before its own destroy, so one resumed and paused again during a pass is kept.
+
+A failed wake-up resume leaves the sandbox `paused` with its old pause time,
+so it counts as paused since then and a sandbox someone just tried to wake can
+still be destroyed. A destroy that fails leaves the sandbox in `error` (logged
+as a warning) and is not retried: an admin destroys it.
+
+## 10. Not in scope
 
 - A notice before pausing (a console banner).
 - Keeping a sandbox awake with no end: raise `maxKeepAwakeHours` instead.
 - Per-process or per-direction traffic (needs a guest kernel with
   `inet_diag`).
 - Editing the file filter at runtime: it is compiled into the agent.
-- Dormancy: destroying long-paused sandboxes. (Snapshots are collected: a
-  resume deletes the previous pause snapshot, and a destroy sweeps the
-  sandbox's snapshots.)
+- Destroying a person's paused sandbox: only a service account's is ever
+  destroyed (section 9).
 - Persisting the recorder across restarts.
 
-## 10. To check after the first deployment
+## 11. To check after the first deployment
 
 1. Per-minute bytes of an idle sandbox with code-server, opencode web,
    pi-web open, and with VS Code Remote-SSH connected (the Activity card's

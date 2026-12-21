@@ -333,6 +333,11 @@
               "default": 24,
               "minimum": 1,
               "type": "number"
+            },
+            "destroyPausedDays": {
+              "default": 0,
+              "minimum": 0,
+              "type": "number"
             }
           }
         }

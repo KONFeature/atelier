@@ -279,6 +279,10 @@ on Settings > Config, or pin them with their env var.
 | `sandbox.idle.cpu` | `ATELIER_IDLE_CPU` | `false` |
 | `sandbox.idle.cpuMinMillicores` | `ATELIER_IDLE_CPU_MIN_MILLICORES` | `250` |
 | `sandbox.idle.maxKeepAwakeHours` | `ATELIER_IDLE_MAX_KEEP_AWAKE_HOURS` | `24` |
+| `sandbox.idle.destroyPausedDays` | `ATELIER_IDLE_DESTROY_PAUSED_DAYS` | `0` |
+
+`destroyPausedDays` destroys a service account's sandbox once it has been
+paused that many days (`0`: never; a person's sandbox is never destroyed).
 
 Start in `observe`: every sandbox page shows when it would be paused and its
 traffic per minute, so you can check the byte threshold against real idle tabs

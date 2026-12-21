@@ -136,6 +136,10 @@ decrypted (for example a wrong `SANDBOX_SECRETS_KEY`), the previous token
 stays and the next tick tries again. Only an account with no credential gets
 an empty credential file. GitHub calls time out after 10 seconds.
 
+**Paused sandboxes.** A service account's sandbox paused longer than
+`sandbox.idle.destroyPausedDays` is destroyed (off by default, see
+[idle-autopause.md](idle-autopause.md#9-paused-sandbox-retention)).
+
 **Test connection** (console, or `POST
 /api/service-accounts/:id/github/check`) mints a token and shows the bot
 identity, the token's expiry, its permissions and repositories, or GitHub's
