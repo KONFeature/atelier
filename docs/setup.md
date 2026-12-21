@@ -218,7 +218,11 @@ security toolbox) boot only while the `sandbox-egress-internet`
 NetworkPolicy exists. Replace `NODE_PUBLIC_IP` in
 `infra/k8s/86-sandbox-egress.yaml` with the node's public IP, check the
 excluded ranges cover your pod and Service CIDRs, and apply it. Without it the
-server refuses those sandboxes; every other sandbox is unaffected. The
+server refuses those sandboxes; every other sandbox is unaffected. These
+sandboxes reach no registry but the toolset proxy, so they also need
+prerequisite 6's proxy with `kubernetes.toolsetRegistryUrl` pointing at it:
+with the image registry's URL their toolsets (the security toolbox's
+included) fail to pull. The
 network plugin must enforce egress NetworkPolicies (k3s' embedded controller
 does). The policy trusts pod source addresses, so also drop pod IPv6 and
 spoofed addresses on the node before anyone spawns the security toolbox (see
@@ -375,13 +379,14 @@ disposable: anything important belongs in git.
 Rebuild the server and console images and roll the Deployment (see
 [`infra/k8s/README.md`](../infra/k8s/README.md#rebuild-images-in-cluster-no-local-docker)),
 and re-apply any changed manifests under `infra/k8s/`. `deploy.sh` applies
-`60-service.yaml`, `80-forward-auth.yaml`, `85-network-policy.yaml`,
-`55-toolset-registry.yaml` and `30-config.yaml` before it rolls. It never
-applies `86-sandbox-egress.yaml` (it holds the node's IP).
+`10-rbac.yaml`, `60-service.yaml`, `80-forward-auth.yaml`,
+`85-network-policy.yaml`, `55-toolset-registry.yaml` (and waits for the proxy
+to be ready) and `30-config.yaml` before it rolls. It never applies
+`86-sandbox-egress.yaml` (it holds the node's IP).
 
-This release adds `get` on `networkpolicies` to the server's Role: re-apply
-`10-rbac.yaml` before rolling the server, or every internet-only sandbox is
-refused (the server cannot read its egress policy).
+This release adds `get` on `networkpolicies` to the server's Role: without
+`deploy.sh`, re-apply `10-rbac.yaml` before rolling the server, or every
+internet-only sandbox is refused (the server cannot read its egress policy).
 
 ## Upgrading to this release
 
@@ -400,10 +405,19 @@ the MCP surface. Follow this order.
 4. **Apply the manifests the new server depends on, before it rolls:**
 
    ```bash
+   kubectl apply -f infra/k8s/10-rbac.yaml            # get on networkpolicies
    kubectl apply -f infra/k8s/80-forward-auth.yaml    # adds the atelier-wake middleware
    kubectl apply -f infra/k8s/85-network-policy.yaml  # default-deny ingress for sandbox pods
-   kubectl apply -f infra/k8s/30-config.yaml          # wakeIngressAnnotations, defaultOrg
+   kubectl apply -f infra/k8s/55-toolset-registry.yaml  # toolsets-only registry proxy
+   kubectl rollout status -n atelier-v2-system deploy/atelier-v2-toolsets
+   kubectl apply -f infra/k8s/30-config.yaml          # wakeIngressAnnotations, defaultOrg, toolsetRegistryUrl
    ```
+
+   `30-config.yaml` points every sandbox's toolset pulls and pushes at the
+   proxy (`kubernetes.toolsetRegistryUrl`): apply `55-toolset-registry.yaml`
+   and wait for it first, or toolsets fail until it is up. Without the
+   `10-rbac.yaml` change the server cannot read the egress policy and refuses
+   every internet-only sandbox.
 
    The `atelier-wake` middleware must exist before an Ingress references it,
    or Traefik disables that route. The network policy admits the server pod by

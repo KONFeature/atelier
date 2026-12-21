@@ -9,6 +9,10 @@
 # (default `sandbox-egress-internet`) and refuses to create an internet-only
 # pod while the policy is missing, so a cluster without it fails safe.
 #
+# These pods reach no registry but the toolset proxy: the server's
+# `kubernetes.toolsetRegistryUrl` must point at it (30-config.yaml does). With
+# the image registry's URL their toolsets fail to pull.
+#
 # REPLACE `NODE_PUBLIC_IP` below with the node's public IP (one /32 per node)
 # before applying. Until then `kubectl apply` refuses this file (the token is
 # not a CIDR), which is the point: a guessed address would leave the real one

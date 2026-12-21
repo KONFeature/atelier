@@ -203,9 +203,10 @@ infra/k8s/deploy.sh agent dev-base  # bootstrap: rebuild the base-image chain
   with `imagePullPolicy: IfNotPresent`, so a node restart never pulls a
   different image. The manifest in `50-deployment.yaml` keeps the floating
   `:v2` as the bootstrap value for a first apply.
-- `deploy.sh` applies `60-service.yaml`, `80-forward-auth.yaml`,
-  `85-network-policy.yaml`, `55-toolset-registry.yaml` and `30-config.yaml`
-  before the roll (never `86-sandbox-egress.yaml`). See
+- `deploy.sh` applies `10-rbac.yaml`, `60-service.yaml`,
+  `80-forward-auth.yaml`, `85-network-policy.yaml`,
+  `55-toolset-registry.yaml` (waiting for the proxy to be ready) and
+  `30-config.yaml` before the roll (never `86-sandbox-egress.yaml`). See
   `docs/setup.md` for the upgrade order.
 - `agent` and `dev-base` are opt-in: the running server builds base images on
   demand through BuildKit (`imageBuilder.kind=buildkit`). Build them by hand
