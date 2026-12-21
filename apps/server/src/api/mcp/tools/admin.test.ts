@@ -637,6 +637,50 @@ describe("manage_toolbox", () => {
     ).toEqual({ id: tb.id, status: "deleted" });
   });
 
+  test("create and update carry security; null clears it", async () => {
+    const user = newUser();
+    const { call } = await connectAs(user);
+    const created = await call("manage_toolbox", {
+      action: "create",
+      config: {
+        slug: "open-box",
+        description: "d",
+        build: [],
+        paths: [],
+        autoInject: false,
+        security: { privileged: true, egress: "internet" },
+      },
+    });
+    expect(created.data.security).toEqual({
+      privileged: true,
+      egress: "internet",
+    });
+    const cleared = await call("manage_toolbox", {
+      action: "update",
+      id: created.data.id,
+      config: { security: null },
+    });
+    expect(cleared.isError).toBeFalsy();
+    expect(cleared.data.security).toBeUndefined();
+    const invalid = await call("manage_toolbox", {
+      action: "update",
+      id: created.data.id,
+      config: { security: { egress: "none" } },
+    });
+    expect(invalid.isError).toBe(true);
+    const autoInjected = await call("manage_toolbox", {
+      action: "create",
+      config: {
+        slug: "org-wide-box",
+        description: "d",
+        build: [],
+        paths: [],
+        security: { privileged: true },
+      },
+    });
+    expect(autoInjected.isError).toBe(true);
+  });
+
   test("a member manages the org's toolbox; a non-member is refused", async () => {
     const w = world();
     const { call } = await connectAs(w.user);

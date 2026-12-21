@@ -90,6 +90,90 @@ describe("ToolboxService", () => {
     expect(cleared.source).toBeUndefined();
   });
 
+  test("security is stored, kept when absent from a patch, cleared by null", () => {
+    const service = new ToolboxService(new ToolboxRepository());
+    const security = { privileged: true, egress: "internet" as const };
+    const created = service.create("org-security", {
+      slug: "open-box",
+      description: "d",
+      build: [],
+      paths: [],
+      autoInject: false,
+      security,
+    });
+    expect(created.security).toEqual(security);
+    expect(service.get(created.id).security).toEqual(security);
+
+    const kept = service.update(created.id, { description: "d2" });
+    expect(service.get(kept.id).security).toEqual(security);
+
+    const narrowed = service.update(created.id, {
+      security: { egress: "internet" },
+    });
+    expect(service.get(narrowed.id).security).toEqual({ egress: "internet" });
+
+    service.update(created.id, { security: null });
+    expect(service.get(created.id).security).toBeUndefined();
+
+    const plain = service.create("org-security", {
+      slug: "plain-box",
+      description: "d",
+      build: [],
+      paths: [],
+    });
+    expect(service.get(plain.id).security).toBeUndefined();
+  });
+
+  test("security that changes the sandbox is refused on auto-inject toolboxes", () => {
+    const service = new ToolboxService(new ToolboxRepository());
+    const orgId = "org-security-autoinject";
+    const base = { description: "d", build: [], paths: [] };
+    // autoInject defaults to true.
+    expect(() =>
+      service.create(orgId, {
+        ...base,
+        slug: "implicit",
+        security: { privileged: true },
+      }),
+    ).toThrow(ValidationError);
+    expect(() =>
+      service.create(orgId, {
+        ...base,
+        slug: "explicit",
+        autoInject: true,
+        security: { egress: "internet" },
+      }),
+    ).toThrow(ValidationError);
+    // Open egress changes nothing: allowed.
+    expect(() =>
+      service.create(orgId, {
+        ...base,
+        slug: "open-egress",
+        security: { egress: "open" },
+      }),
+    ).not.toThrow();
+
+    const picked = service.create(orgId, {
+      ...base,
+      slug: "picked",
+      autoInject: false,
+      security: { privileged: true },
+    });
+    // Turning auto-inject on while the request stays is refused...
+    expect(() => service.update(picked.id, { autoInject: true })).toThrow(
+      ValidationError,
+    );
+    // ...but clearing the request in the same patch is fine.
+    expect(
+      service.update(picked.id, { autoInject: true, security: null })
+        .autoInject,
+    ).toBe(true);
+    // An auto-inject toolbox cannot gain a request.
+    expect(() =>
+      service.update(picked.id, { security: { egress: "internet" } }),
+    ).toThrow(ValidationError);
+  });
+
   test("listAutoInject orders oldest-first and excludes non-auto-inject", () => {
     const repository = new ToolboxRepository();
     const orgId = "org-order";

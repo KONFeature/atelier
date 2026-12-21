@@ -13,7 +13,11 @@ import {
   SurfacePortsSchema,
   SurfaceProcessesSchema,
 } from "./runtime-surface.ts";
-import { FileSchema, SourceSchema } from "./sandbox-spec.ts";
+import {
+  FileSchema,
+  SandboxSecuritySchema,
+  SourceSchema,
+} from "./sandbox-spec.ts";
 
 /**
  * The registry name a toolbox's artifacts are built under, and the selector a
@@ -154,6 +158,13 @@ export const ToolboxConfigInputSchema = Type.Object(
     refresh: Type.Optional(RefreshStepsSchema),
     /** Run a refresh on this schedule (needs `refresh` commands). */
     refreshSchedule: Type.Optional(ToolboxRefreshScheduleSchema),
+    /**
+     * Guest privileges and outbound network every sandbox the toolbox
+     * applies to asks for, merged at spawn with the spec's own and the other
+     * toolboxes' (`mergeSandboxSecurity`: privileged if any asks, `internet`
+     * egress wins over `open`).
+     */
+    security: Type.Optional(SandboxSecuritySchema),
   },
   { additionalProperties: false, $id: "ToolboxConfigInput" },
 );
@@ -179,6 +190,7 @@ export const ToolboxConfigSchema = Type.Object(
     /** When the schedule next runs a refresh (absent: not scheduled). */
     nextRefreshAt: Type.Optional(Type.String()),
     lastRefresh: Type.Optional(ToolboxRefreshStatusSchema),
+    security: Type.Optional(SandboxSecuritySchema),
     createdAt: Type.String(),
     updatedAt: Type.String(),
   },
@@ -211,6 +223,8 @@ export const ToolboxConfigPatchSchema = Type.Object(
     refreshSchedule: Type.Optional(
       Type.Union([ToolboxRefreshScheduleSchema, Type.Null()]),
     ),
+    /** `null` clears the security request; an absent key keeps it. */
+    security: Type.Optional(Type.Union([SandboxSecuritySchema, Type.Null()])),
   },
   { additionalProperties: false, $id: "ToolboxConfigPatch" },
 );

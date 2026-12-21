@@ -1,0 +1,1 @@
+ALTER TABLE `toolboxes` ADD `security` text;

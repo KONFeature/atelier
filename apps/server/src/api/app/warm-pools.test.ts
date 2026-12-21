@@ -11,10 +11,16 @@ import {
   expect,
   test,
 } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PrebuildSpec } from "@atelier/spec";
+import {
+  canonicalJson,
+  type PrebuildSpec,
+  SANDBOX_ORG_ANNOTATION,
+  type SandboxSpec,
+} from "@atelier/spec";
 
 // Production rules (a service account is never an admin), the admins being
 // the owners of the default org. Set before anything loads the config.
@@ -23,7 +29,7 @@ process.env.ATELIER_DEFAULT_ORG = "wp-admins";
 
 const stores = await import("../../runtime/store.ts");
 const { useTestDatabase } = await import("../../runtime/test-database.ts");
-const { WarmPools, warmPoolId } = await import("./warm-pools.ts");
+const { WarmPools, warmKey, warmPoolId } = await import("./warm-pools.ts");
 const { createJobAccess } = await import("../job-access.ts");
 const { IMAGE, RECIPE, warmPoolHarness } = await import(
   "./warm-pools.test-support.ts"
@@ -421,6 +427,76 @@ describe("warm pools", () => {
     expect(h.warmIds()).toHaveLength(1);
     expect(fresh).not.toBe(stale);
     expect(h.runtime.getStatus(stale as string)).toBeUndefined();
+  });
+
+  test("an auto-inject toolbox cannot make the warm sandboxes privileged", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    const box = h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "open",
+      description: "an open sandbox",
+      build: [],
+      paths: [],
+    });
+    await h.setPool(ref, 1);
+    const [plain] = h.warmIds();
+    const store = new stores.DrizzleSandboxStore();
+    expect(store.get(plain as string)?.spec.security).toBeUndefined();
+
+    // Security applies only where a spawn picks the toolbox: refused on an
+    // auto-inject one, so the warm sandbox stays as it was.
+    expect(() =>
+      h.toolboxes.update(h.admin.id, box.id, {
+        security: { privileged: true },
+      }),
+    ).toThrow("cannot be auto-injected");
+    await h.warm.settled();
+    expect(h.warmIds()).toEqual([plain as string]);
+  });
+
+  test("a spawn picking a security toolbox misses the pool", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds();
+    const box = h.toolboxes.create(h.admin.id, `org:${h.team}`, {
+      slug: "security",
+      description: "an open sandbox",
+      build: [],
+      paths: [],
+      autoInject: false,
+      security: { privileged: true, egress: "internet" },
+    });
+    await h.warm.settled();
+
+    const job = await h.ops.startCreate(
+      h.admin,
+      h.request({ toolboxes: [`tb/${box.id}`], orgId: h.team }),
+    );
+    expect(job.metadata?.warmPool).toBeUndefined();
+    expect(job.metadata?.sandboxId).not.toBe(warmId);
+    await h.settledJob(job.id);
+    const store = new stores.DrizzleSandboxStore();
+    expect(store.get(job.metadata?.sandboxId as string)?.spec.security).toEqual(
+      { privileged: true, egress: "internet" },
+    );
+    expect(h.warmIds()).toEqual([warmId as string]);
+  });
+
+  test("a spawn asking for its own security misses the pool", async () => {
+    const h = setup();
+    const { ref } = await h.bake(h.admin);
+    await h.setPool(ref, 1);
+    const [warmId] = h.warmIds();
+
+    const job = await h.ops.startCreate(
+      h.admin,
+      h.request({ orgId: h.team, security: { egress: "internet" } }),
+    );
+    expect(job.metadata?.warmPool).toBeUndefined();
+    expect(job.metadata?.sandboxId).not.toBe(warmId);
+    await h.settledJob(job.id);
+    expect(h.warmIds()).toEqual([warmId as string]);
   });
 
   test("failed warm boots back off, then stop until the warm key changes", async () => {
@@ -1187,5 +1263,53 @@ describe("warm pools", () => {
       expect((await h.settledJob(job.id)).status).toBe("succeeded");
     }
     await h.warm.settled();
+  });
+});
+
+describe("warmKey", () => {
+  const spec: SandboxSpec = {
+    source: { snapshot: "snap-1" },
+    resources: { vcpus: 2, memoryMb: 4096 },
+    files: [{ path: "/home/dev/.note", content: "hi" }],
+    annotations: { [SANDBOX_ORG_ANNOTATION]: "org-1" },
+  };
+
+  test("privileged or internet egress moves the key", () => {
+    const plain = warmKey(spec);
+    const privileged = warmKey({ ...spec, security: { privileged: true } });
+    const internet = warmKey({ ...spec, security: { egress: "internet" } });
+    expect(new Set([plain, privileged, internet]).size).toBe(3);
+  });
+
+  test("without security the key is the one it was before security existed", () => {
+    const before = createHash("sha256")
+      .update(
+        canonicalJson({
+          source: spec.source,
+          toolsets: [],
+          resources: spec.resources,
+          processes: [],
+          ports: [],
+          hooks: {},
+          caches: [],
+          env: {},
+          files: spec.files,
+          org: "org-1",
+        }),
+      )
+      .digest("hex");
+    expect(warmKey(spec)).toBe(before);
+    expect(warmKey({ ...spec, security: undefined })).toBe(before);
+  });
+
+  test("explicit open egress or privileged: false keys like no security", () => {
+    const plain = warmKey(spec);
+    expect(warmKey({ ...spec, security: { egress: "open" } })).toBe(plain);
+    expect(warmKey({ ...spec, security: { privileged: false } })).toBe(plain);
+    expect(warmKey({ ...spec, security: {} })).toBe(plain);
+    // Only what changes the pod counts.
+    expect(
+      warmKey({ ...spec, security: { privileged: true, egress: "open" } }),
+    ).toBe(warmKey({ ...spec, security: { privileged: true } }));
   });
 });

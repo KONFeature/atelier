@@ -9,6 +9,7 @@
  * starter templates.
  */
 import type {
+  SandboxSecurity,
   ToolboxConfig,
   ToolboxConfigInput,
   ToolboxConfigPatch,
@@ -35,6 +36,26 @@ function scheduledNext(
 ): string | null {
   if (!schedule || steps.length === 0) return null;
   return nextRefreshAt(schedule, from);
+}
+
+/**
+ * A toolbox that changes the sandbox itself (a privileged container, an
+ * internet-only network) applies only where a spawn picks it. Auto-injected,
+ * any member of the org could switch it on for every sandbox in the org, and
+ * internet-only would cut them all off from the cluster's services.
+ * `composeSpawnSpec` also ignores an auto-inject toolbox's request.
+ */
+function refuseAutoInjectedSecurity(
+  autoInject: boolean,
+  security: SandboxSecurity | null | undefined,
+): void {
+  const asks = security?.privileged === true || security?.egress === "internet";
+  if (autoInject && asks) {
+    throw new ValidationError(
+      "A toolbox that asks for a privileged or internet-only sandbox cannot be " +
+        "auto-injected: set autoInject to false and pick it per spawn",
+    );
+  }
 }
 
 export class ToolboxService {
@@ -67,6 +88,8 @@ export class ToolboxService {
       );
     }
     if (input.refreshSchedule) validateRefreshSchedule(input.refreshSchedule);
+    const autoInject = input.autoInject ?? true;
+    refuseAutoInjectedSecurity(autoInject, input.security);
     const refresh = input.refresh ?? [];
     const next = scheduledNext(input.refreshSchedule, refresh, new Date());
     const now = new Date().toISOString();
@@ -82,12 +105,13 @@ export class ToolboxService {
       processes: input.processes,
       ports: input.ports,
       files: input.files,
-      autoInject: input.autoInject ?? true,
+      autoInject,
       refresh,
       ...(input.refreshSchedule
         ? { refreshSchedule: input.refreshSchedule }
         : {}),
       ...(next ? { nextRefreshAt: next } : {}),
+      ...(input.security ? { security: input.security } : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -108,6 +132,10 @@ export class ToolboxService {
   update(id: string, patch: ToolboxConfigPatch): ToolboxConfig {
     const existing = this.get(id);
     if (patch.refreshSchedule) validateRefreshSchedule(patch.refreshSchedule);
+    refuseAutoInjectedSecurity(
+      patch.autoInject ?? existing.autoInject,
+      patch.security === undefined ? existing.security : patch.security,
+    );
     const updated = this.repository.update(id, {
       ...patch,
       ...this.rescheduled(existing, patch),

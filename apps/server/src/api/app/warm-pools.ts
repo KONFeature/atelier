@@ -37,6 +37,7 @@ import {
   prebuildRecipeKey,
   SANDBOX_ORG_ANNOTATION,
   SANDBOX_WARM_POOL_METADATA,
+  type SandboxSecurity,
   type SandboxSpec,
   type SetPrebuildWarmPoolRequest,
 } from "@atelier/spec";
@@ -103,13 +104,34 @@ export function warmPoolId(recipe: PrebuildSpec): string {
     .slice(0, 32);
 }
 
+/** The part of `security` that changes the pod, normalized: privileged
+ * and internet egress only. `undefined` when it asks for neither (`open`
+ * egress and `privileged: false` boot the same pod as no `security`, which
+ * is what `RuntimeService.handOver` compares). */
+function warmSecurity(
+  security: SandboxSecurity | undefined,
+): SandboxSecurity | undefined {
+  const privileged = security?.privileged === true;
+  const internet = security?.egress === "internet";
+  if (!privileged && !internet) return undefined;
+  return {
+    ...(privileged ? { privileged: true } : {}),
+    ...(internet ? { egress: "internet" as const } : {}),
+  };
+}
+
 /**
  * What a claim cannot change in a booted sandbox, hashed: the boot's
  * source, toolsets, resources, processes, ports, hooks and caches, the env
- * and files its processes started with, and the org (its secrets). Two
- * specs with the same key boot the same sandbox, whoever owns it.
+ * and files its processes started with, the org (its secrets) and the
+ * merged security (the pod's privileges and egress label). Two specs with
+ * the same key boot the same sandbox, whoever owns it. `security` is hashed
+ * only when it asks for privileged or internet egress (`warmSecurity`), so
+ * the keys of sandboxes that ask for neither stay what they were before it
+ * existed.
  */
 export function warmKey(spec: SandboxSpec): string {
+  const security = warmSecurity(spec.security);
   return createHash("sha256")
     .update(
       canonicalJson({
@@ -123,6 +145,7 @@ export function warmKey(spec: SandboxSpec): string {
         env: spec.env ?? {},
         files: spec.files ?? [],
         org: spec.annotations?.[SANDBOX_ORG_ANNOTATION] ?? null,
+        ...(security ? { security } : {}),
       }),
     )
     .digest("hex");

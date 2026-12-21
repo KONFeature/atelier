@@ -6,6 +6,7 @@
  * have, minus the owner.
  */
 import {
+  mergeSandboxSecurity,
   type PrebuildSpec,
   runtimeSurfaceOf,
   SANDBOX_ORG_ANNOTATION,
@@ -54,9 +55,11 @@ export interface SpawnSpecInput {
  * merged BEFORE enrichment; the spec's own file at the same path wins), run
  * enrichment, dedupe the toolsets, layer the runtime surface (the prebuild's
  * dev servers, then the toolboxes', then the spec's own: see
- * `spawnSurface`) and stamp the org. The result keeps its `$secret` refs:
- * they are resolved at every boot. `shadowed` names the prebuild entries a
- * toolbox replaced.
+ * `spawnSurface`), merge the spec's own security request with every picked
+ * toolbox's, explicit toolset refs included (`mergeSandboxSecurity`; absent
+ * when none asks) and stamp the org. The result keeps its `$secret` refs:
+ * they are resolved at every boot.
+ * `shadowed` names the prebuild entries a toolbox replaced.
  */
 export async function composeSpawnSpec(
   { runtime, control, toolboxes }: SpawnSpecDeps,
@@ -97,12 +100,25 @@ export async function composeSpawnSpec(
     toolboxes: toolboxSurface(applied),
     own: enriched,
   });
+  // Only toolboxes the spawn picks can change the sandbox's privileges or
+  // network. Picked means selected by slug/id or mounted through its toolset
+  // ref in the spec's `toolsets` (the caller is a member of its org), never
+  // auto-injected: the toolbox service refuses `security` on auto-inject
+  // ones, and this keeps a row that slipped past it from applying org-wide.
+  const { security: ownSecurity, ...rest } = enriched;
+  const security = mergeSandboxSecurity(
+    ownSecurity,
+    ...applied
+      .filter((config) => !config.autoInject)
+      .map((config) => config.security),
+  );
   return {
     spec: {
-      ...enriched,
+      ...rest,
       toolsets,
       processes: surface.processes,
       ports: surface.ports,
+      ...(security ? { security } : {}),
       ...(orgId
         ? {
             annotations: {

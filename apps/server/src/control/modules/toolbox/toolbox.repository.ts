@@ -21,6 +21,7 @@ function rowToConfig(row: typeof toolboxes.$inferSelect): ToolboxConfig {
     refreshSchedule: row.refreshSchedule ?? undefined,
     nextRefreshAt: row.nextRefreshAt ?? undefined,
     lastRefresh: row.lastRefresh ?? undefined,
+    security: row.security ?? undefined,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -85,6 +86,7 @@ export class ToolboxRepository {
         refresh: record.refresh,
         refreshSchedule: record.refreshSchedule ?? null,
         nextRefreshAt: record.nextRefreshAt ?? null,
+        security: record.security ?? null,
         createdAt: record.createdAt,
         updatedAt: record.updatedAt,
       })
@@ -137,6 +139,7 @@ export class ToolboxRepository {
         ToolboxConfig,
         | "harness"
         | "source"
+        | "security"
         | "refreshSchedule"
         | "nextRefreshAt"
         | "lastRefresh"
@@ -144,6 +147,7 @@ export class ToolboxRepository {
     > & {
       harness?: string | null;
       source?: ToolboxConfig["source"] | null;
+      security?: ToolboxConfig["security"] | null;
       refreshSchedule?: string | null;
       nextRefreshAt?: string | null;
     },
@@ -161,6 +165,10 @@ export class ToolboxRepository {
       patch.source === undefined
         ? existing.source
         : (patch.source ?? undefined);
+    const security =
+      patch.security === undefined
+        ? existing.security
+        : (patch.security ?? undefined);
     const refreshSchedule =
       patch.refreshSchedule === undefined
         ? existing.refreshSchedule
@@ -174,6 +182,7 @@ export class ToolboxRepository {
       ...patch,
       harness,
       source,
+      security,
       refreshSchedule,
       nextRefreshAt,
       id: existing.id,
@@ -199,6 +208,7 @@ export class ToolboxRepository {
         refresh: updated.refresh,
         refreshSchedule: updated.refreshSchedule ?? null,
         nextRefreshAt: updated.nextRefreshAt ?? null,
+        security: updated.security ?? null,
         updatedAt: updated.updatedAt,
       })
       .where(eq(toolboxes.id, id))

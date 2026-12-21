@@ -193,6 +193,7 @@ function toolboxView(
     autoInclude: tb.autoInject,
     appliesTo: appliesTo(tb),
     ...(tb.harness ? { harness: tb.harness } : {}),
+    ...(tb.security ? { security: tb.security } : {}),
     activeVersion: activeId
       ? { id: activeId, ...(active ? { label: active.label } : {}) }
       : null,
@@ -510,9 +511,11 @@ export function registerAdminTools(
               "([{path, content|{$secret}, mode?, owner?}]), " +
               "`autoInject` (default true), `refresh` (update commands a " +
               "refresh runs, max 100), `refreshSchedule` (cron, UTC, e.g. " +
-              "`0 4 * * *` or `@daily`, at most hourly; needs `refresh`). " +
-              "update takes any of them except `slug`; `source`/`harness`/" +
-              "`refreshSchedule` null clears.",
+              "`0 4 * * *` or `@daily`, at most hourly; needs `refresh`), " +
+              "`security` ({privileged?, egress?: open|internet}, merged " +
+              "into every sandbox it applies to). update takes any of them " +
+              "except `slug`; `source`/`harness`/`refreshSchedule`/" +
+              "`security` null clears.",
           ),
         sandboxId: z
           .string()
