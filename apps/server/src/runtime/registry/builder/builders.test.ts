@@ -338,7 +338,7 @@ describe("DockerImageBuilder digest resolution", () => {
     const builder = new DockerImageBuilder({ dockerBin });
     const ctx = await mkdtemp(join(tmpdir(), "atelier-fake-ctx-"));
 
-    expect(
+    await expect(
       builder.build(
         {
           contextDir: ctx,

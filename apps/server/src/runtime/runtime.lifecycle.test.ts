@@ -55,7 +55,9 @@ describe("RuntimeService lifecycle", () => {
   test("create rejects a duplicate id", async () => {
     const { runtime } = makeRuntime();
     await runtime.create(spec, { id: "sb1" });
-    expect(runtime.create(spec, { id: "sb1" })).rejects.toThrow(ConflictError);
+    await expect(runtime.create(spec, { id: "sb1" })).rejects.toThrow(
+      ConflictError,
+    );
   });
 
   test("beforeProcesses runs once, after postCreate and before processes", async () => {
@@ -121,9 +123,9 @@ describe("RuntimeService lifecycle", () => {
     await runtime.create(spec, { id: "sb1" });
 
     await runtime.pause("sb1");
-    expect(runtime.pause("sb1")).rejects.toThrow(ConflictError); // paused
+    await expect(runtime.pause("sb1")).rejects.toThrow(ConflictError); // paused
     await runtime.resume("sb1");
-    expect(runtime.resume("sb1")).rejects.toThrow(ConflictError); // running
+    await expect(runtime.resume("sb1")).rejects.toThrow(ConflictError); // running
 
     sandboxes.update("sb1", { status: "error" });
     await runtime.resume("sb1"); // error is resumable (recovery route)
@@ -228,7 +230,7 @@ describe("RuntimeService lifecycle", () => {
     const { runtime, sandboxes } = makeRuntime();
     await runtime.create(spec, { id: "sb1" });
     sandboxes.update("sb1", { status: "error" });
-    expect(runtime.snapshot("sb1")).rejects.toThrow(ConflictError);
+    await expect(runtime.snapshot("sb1")).rejects.toThrow(ConflictError);
   });
 
   // ── toolset mount bookkeeping (docs/archive/proposals/toolset-overlay-squashfs.md §6-7) ────────
@@ -470,13 +472,13 @@ describe("prebuild processes/ports", () => {
     expect(() => runtime.setPrebuildSurface(ref, surface, bob)).toThrow(
       ForbiddenError,
     );
-    expect(
+    await expect(
       runtime.prebuild(
         { ...baked, ...surface },
         { saveSurface: true, createdBy: "bob" },
       ),
     ).rejects.toThrow(ForbiddenError);
-    expect(
+    await expect(
       runtime.prebuild(
         { ...baked, ...surface },
         { force: true, saveSurface: true, createdBy: "bob" },
