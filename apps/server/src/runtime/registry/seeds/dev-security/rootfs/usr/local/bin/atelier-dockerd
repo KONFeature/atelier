@@ -8,7 +8,36 @@
 # that don't fit are dropped instead of being fragmented. So use the MTU of
 # the interface holding the default route, for the default bridge and for
 # every network created later (compose).
+#
+# cgroup v2: the sandbox's own processes sit in the root of its cgroup
+# namespace, and a cgroup holding processes can't hand the domain controllers
+# (memory, io) to its children. dockerd then makes its `docker` cgroup
+# threaded, and `docker run --memory` or `--cpus` fails ("cannot enter cgroupv2
+# ... it is in threaded mode"). So, as moby's own dind entrypoint does, move
+# every process into a child `init` cgroup and enable every controller for the
+# children, before dockerd creates its cgroup. Only at the root of our own
+# cgroup namespace (`0::/`): never a host's cgroups, and a restart (already in
+# `init`) skips it. A process that exits mid-move is skipped; one forked
+# during a pass (the agent's readiness probe) is left in the root, where it
+# makes enabling the controllers fail: so the pass is retried. Without the
+# controllers dockerd still runs, only perhaps without container limits.
 set -eu
+if [ -f /sys/fs/cgroup/cgroup.controllers ] &&
+  [ "$(cat /proc/self/cgroup)" = "0::/" ]; then
+  mkdir -p /sys/fs/cgroup/init
+  enabled=
+  for _ in 1 2 3 4 5; do
+    xargs -rn1 </sys/fs/cgroup/cgroup.procs >/sys/fs/cgroup/init/cgroup.procs || :
+    if sed -e 's/ / +/g' -e 's/^/+/' /sys/fs/cgroup/cgroup.controllers \
+      >/sys/fs/cgroup/cgroup.subtree_control 2>/dev/null; then
+      enabled=1
+      break
+    fi
+    sleep 1
+  done
+  [ -n "$enabled" ] ||
+    echo "atelier-dockerd: cgroup controllers not enabled; --memory and --cpus may fail" >&2
+fi
 dev=$(ip -o route show default 2>/dev/null | awk '{ print $5; exit }')
 mtu=$(cat "/sys/class/net/${dev:-eth0}/mtu" 2>/dev/null || echo 1500)
 exec dockerd \
