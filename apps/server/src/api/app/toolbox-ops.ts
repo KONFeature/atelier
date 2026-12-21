@@ -155,12 +155,15 @@ export class ToolboxOps {
   /**
    * Resolve the toolboxes a spawn applies: the spawn
    * org's auto-inject toolboxes, then the explicitly picked `tb/<id>`
-   * selectors. `orgId` is optional (`undefined` skips the org tier — spawn
-   * bare, never throw); a selected toolbox must belong to an org the caller is
-   * in. A toolbox without `paths` (process-only, files-only) produces no
-   * toolset but is still applied. A single toolbox's build failure is logged
-   * and skipped, never fails the spawn. Without a `userId` (a warm pool's
-   * boot, which has no caller) only the org's auto-inject toolboxes apply.
+   * selectors. A sandbox only uses its own org's toolboxes: a selected toolbox,
+   * or one mounted through the spec's own `toolsets`, must belong to `orgId`,
+   * else it throws, and with `orgId` undefined (spawn bare) none is accepted.
+   * A selected toolbox also needs the caller in its org, and a mounted one
+   * contributes its harness/files/surface/security only then. A toolbox
+   * without `paths` (process-only, files-only) produces no toolset but is
+   * still applied. A single toolbox's build failure is logged and skipped,
+   * never fails the spawn. Without a `userId` (a warm pool's boot, which has
+   * no caller) only the org's auto-inject toolboxes apply.
    */
   async resolveForSpawn(input: {
     orgId?: string;
@@ -173,6 +176,14 @@ export class ToolboxOps {
     const autoInject = input.orgId
       ? toolboxService.listAutoInject(input.orgId)
       : [];
+    const requireSpawnOrg = (ref: string, config: ToolboxConfig) => {
+      if (config.orgId !== input.orgId) {
+        throw new ValidationError(
+          `toolbox ${ref} belongs to another org than the sandbox's: ` +
+            "pick the sandbox's org with `orgId`",
+        );
+      }
+    };
     const selected = input.selectors.flatMap((selector) => {
       const config = this.forRef(selector);
       if (!config) return [];
@@ -180,6 +191,7 @@ export class ToolboxOps {
         throw new ValidationError("toolbox selectors need a caller");
       }
       orgMemberService.requireMembership(config.orgId, userId);
+      requireSpawnOrg(selector, config);
       return [config];
     });
     // The caller's explicit toolsets are already materialized by the spec;
@@ -187,11 +199,12 @@ export class ToolboxOps {
     // and only when the caller belongs to that toolbox's org.
     const explicit = input.toolsets.flatMap(({ ref }) => {
       const config = this.forRef(ref);
+      if (!config) return [];
+      requireSpawnOrg(ref, config);
       const member =
-        config &&
         userId !== undefined &&
         orgMemberService.getMembership(config.orgId, userId);
-      return config && member ? [config] : [];
+      return member ? [config] : [];
     });
 
     const applied = [

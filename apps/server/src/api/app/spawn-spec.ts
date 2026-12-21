@@ -102,7 +102,7 @@ export async function composeSpawnSpec(
   });
   // Only toolboxes the spawn picks can change the sandbox's privileges or
   // network. Picked means selected by slug/id or mounted through its toolset
-  // ref in the spec's `toolsets` (the caller is a member of its org), never
+  // ref in the spec's `toolsets` (a member of its org, the sandbox's), never
   // auto-injected: the toolbox service refuses `security` on auto-inject
   // ones, and this keeps a row that slipped past it from applying org-wide.
   const { security: ownSecurity, ...rest } = enriched;
