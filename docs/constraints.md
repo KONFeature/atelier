@@ -26,6 +26,7 @@ The host charges a sandbox VM's guest RAM to the pod's memory cgroup, so if gues
 - **Go runtime (`kata-atelier-clh`)**: guest RAM = limit + `default_memory` (2 GiB), always larger than the cgroup. Cannot be made safe by tuning the pod.
 - **runtime-rs (`kata-atelier-clh-rs`)**: guest RAM = limit (static sizing). A runaway process hits the guest OOM killer instead, and the VM survives. This holds only with all three of: `block_device_cache_direct = true` in the runtime drop-in, a 384Mi RuntimeClass overhead, and a thin-pool backing device that doesn't charge buffered host page cache to pods (on hetzner-atelier, the loop device must be attached with `losetup --direct-io=on`). See `infra/k8s/kata-atelier-values.yaml`.
 - `spec.resources.memoryMb` is therefore the guest's entire RAM under runtime-rs: size it for the workload, including page cache.
+- **The rootfs isn't covered**: it is virtio-fs, and virtiofsd runs in the pod's cgroup, so what it writes is charged to the pod on top of the guest's RAM, with only the RuntimeClass overhead to absorb it. `sandbox-boot.sh` therefore puts `/tmp` on the workspace disk (`/data/tmp`, emptied at each boot). Keep other heavy writes under `/home/dev`, `/tmp` or `/data`.
 
 Diagnose with `dmesg -T | grep "Killed process"` on the node (the victim is `cloud-hyperviso`), or `oom_kill` in the pod cgroup's `memory.events`.
 
