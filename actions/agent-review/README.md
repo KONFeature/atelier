@@ -97,8 +97,8 @@ comment by that account, `github-actions[bot]`.
    needs, such as the model key.
 2. **Its coding agent.** On a big diff the prompts have pi delegate to its
    `reviewer` sub-agent (pi-subagents' built-in one), so the org's sandboxes
-   need pi with [pi-subagents](https://github.com/nicobailon/pi-subagents),
-   unless `subagents` is `never`. The two agents are two ACP sessions of the
+   need pi with [pi-subagents](https://github.com/nicobailon/pi-subagents) 0.91
+   or later, unless `subagents` is `never`. The two agents are two ACP sessions of the
    same pi install. To run them at the same time, its ACP bridge must be
    [`@konfeature/pi-acp`](https://github.com/KONFeature/pi-acp), a fork of
    pi-acp that keeps several sessions; with upstream pi-acp they run one

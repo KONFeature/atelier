@@ -91,9 +91,9 @@ changes.
    not the reviewer's org.
 2. **Its coding agent.** With `subagents` other than `never`, the agent hands
    the release notes to pi-subagents' built-in `scout`, so the org's sandboxes
-   need pi with [pi-subagents](https://github.com/nicobailon/pi-subagents). The
-   console's Library suggests a pi toolbox that has it. Make it auto-included
-   in the org.
+   need pi with [pi-subagents](https://github.com/nicobailon/pi-subagents) 0.91
+   or later. The console's Library suggests a pi toolbox that has it. Make it
+   auto-included in the org.
 3. **A service account** in that org, with a GitHub credential that can push
    and open pull requests: a GitHub App installed on this repository only,
    its token narrowed with

@@ -103,10 +103,9 @@ export function improvementsPrompt(
     ...(fresh
       ? [
           subagents
-            ? `Sub-agents can help with ${scope} (call \`subagents_enable\` first if \`subagent\` isn't available
-   yet): the workflow suggests them for its size. Whether to use them, and how many, is your call: delegate what one
-   careful reader can't cover well in the time, and look at the rest yourself. You have up to ${pr.minutes} minutes
-   for all of it. Every patch gets looked at for each category, by you or a sub-agent.
+            ? `Sub-agents can help with ${scope}: the workflow suggests them for its size.
+   Whether to use them, and how many, is your call: delegate what one careful reader can't cover well in the time,
+   and look at the rest yourself. You have up to ${pr.minutes} minutes for all of it. Every patch gets looked at for each category, by you or a sub-agent.
    - A \`reviewer\` sub-agent can read, grep, find and ls, but has no shell: it can't run git, tests or the diff
      command. Point it to its patches in \`${patches}\`, to the files at the head, which it reads around each change,
      and to the whole repository, which it searches.
@@ -114,7 +113,7 @@ export function improvementsPrompt(
      lockfiles and generated files aside), a category split by area (each app, service, package), about one
      sub-agent per 5,000 lines; at most 9 in all.
    - Run them in parallel and wait for them in this turn:
-     \`subagent({ workflow: "parallel", async: false, args: { tasks: [{ agent: "reviewer", ${subagents.model ? `model: "${subagents.model}", ` : ""}task: "..." }, ...] } })\`.
+     \`subagent({ async: false, tasks: [{ agent: "reviewer", ${subagents.model ? `model: "${subagents.model}", ` : ""}task: "..." }, ...] })\`.
      \`async: false\` matters: your turn must not end before you have their results and the file below is written.${
        subagents.model
          ? `

@@ -86,7 +86,7 @@ ${
   setting === "always"
     ? "Read the release notes with sub-agents"
     : `With more than ${SOLO_MAX_UPDATES} updates whose release notes need reading, read them with sub-agents`
-}, in parallel (call \`subagents_enable\` first if \`subagent\` isn't available yet):
+}, in parallel:
 - Give each \`scout\` sub-agent (it can run commands: curl, gh, grep) one group of updates that move together, at
   most ${MAX_SCOUTS} scouts (put small groups together): the names, both versions, the working directory, and what to
   report: the breaking changes, deprecations and configuration changes between the two versions, with links; where
@@ -94,7 +94,7 @@ ${
   instructions, and, in these words: "Do not edit, write or create any file, not even a notes or output file, and
   run no install and no git command that changes anything. Your final reply is the report."
 - Run them together and wait for them in this turn:
-  \`subagent({ workflow: "parallel", async: false, args: { tasks: [{ agent: "scout", ${model ? `model: "${model}", ` : ""}task: "..." }, ...] } })\`.
+  \`subagent({ async: false, tasks: [{ agent: "scout", ${model ? `model: "${model}", ` : ""}task: "..." }, ...] })\`.
   \`async: false\` matters: your turn must not end before you have their reports, and the result file is written
   after them.${
     model
