@@ -199,7 +199,7 @@ describe("sub-agents", () => {
 
   test("with them, they're a suggestion: whether and how many is the agent's call", () => {
     const text = prompt(undefined);
-    expect(text).toContain("the\n   workflow suggests them for its size");
+    expect(text).toContain("the workflow suggests them for its size");
     expect(text).toContain("Whether to use them, and how many, is your call");
     expect(text).toContain("Every patch gets read, by you or a sub-agent");
     expect(text).not.toContain("at least two");
