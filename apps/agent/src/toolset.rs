@@ -186,9 +186,9 @@ async fn detect_build_format() -> BlobFormat {
     select_build_format(|fs| listed.split_whitespace().any(|w| w == fs))
 }
 /// Packaging stages the selected path-sets into a scratch tree here, on the
-/// PVC-backed home (the overlay's `/data/upper`), NOT the pod's small
-/// ephemeral rootfs `/tmp`: a node_modules-heavy staged copy can be many
-/// hundreds of MB and the pod declares no ephemeral-storage budget.
+/// PVC-backed home (the overlay's `/data/upper`), NOT the pod's ephemeral
+/// rootfs: a node_modules-heavy staged copy can be many hundreds of MB and
+/// the pod declares no ephemeral-storage budget.
 /// Dot-prefixed and not bare `/home/dev`, so build/capture can sweep it at the
 /// start of every call (sweep-stage-scratch.sh) without touching user files:
 /// the scripts' EXIT-trap cleanup is best-effort and a live capture sandbox

@@ -122,6 +122,16 @@ mkdir -p /data/upper /data/work /data/toolsets
 # covers the window before the agent's first materialize.
 chown 1000:1000 /data/upper
 
+# ── /tmp on the workspace disk ────────────────────────────────────────
+# The rootfs is virtio-fs: the host charges its writes to the pod's memory, on
+# top of the guest's RAM, so a big install in /tmp could get the whole VM
+# OOM-killed. Emptied at every boot, as it was on the ephemeral rootfs.
+rm -rf /data/tmp
+if ! mkdir -m 1777 /data/tmp || ! mount --bind /data/tmp /tmp; then
+    echo "sandbox-boot: failed to mount /data/tmp at /tmp" >&2
+    exit 1
+fi
+
 # ── Loop devices for toolset blob mounts ──────────────────────────
 # The agent loop-mounts each toolset blob (crate::toolset). `mount -o
 # loop` needs /dev/loop-control to allocate a device plus /dev/loopN nodes; a
