@@ -34,6 +34,7 @@ pod $P "$RC" $P 1
 if ready $P && agent_health $P; then pass "agent healthy after $(($(date +%s) - t0))s"; else fail "pod/agent never became ready"; K describe pod $P | tail -15; exit 1; fi
 K logs $P | grep -qE "formatting (new|fresh) workspace device" && pass "fresh disk formatted by the mkfs guard" || fail "no fresh-format log line"
 gexec $P sh -c 'mount | grep -q "^/dev/atelier-data on /data type ext4"' && pass "/data is ext4 on /dev/atelier-data" || fail "/data not mounted from the block device"
+gexec $P sh -c 'mount | grep -q "^/dev/atelier-data on /tmp type ext4"' && pass "/tmp is on the workspace disk" || fail "/tmp is on the virtio-fs rootfs"
 echo "  device: $(gexec $P sh -c 'lsblk -dno NAME,SIZE $(readlink -f /dev/atelier-data)')  guest: $(gexec $P nproc) vCPU, $(gexec $P sh -c "free -m | awk '/Mem/{print \$2}'") MiB"
 
 say "== toolset materialize + home overlay"
@@ -59,7 +60,7 @@ EOF
 )
 case "$rename" in OK*) pass "lower dir rename (${rename#OK }) sets trusted.overlay.redirect";; SKIP*) echo "  skip: ${rename#SKIP } (set TOOLSET_REF)";; *) fail "lower dir rename: $rename";; esac
 
-say "== memory bound: page-cache churn then an anon hog (${MEM:-2Gi} pod)"
+say "== memory bound: page-cache churn, small files in /tmp, then an anon hog (${MEM:-2Gi} pod)"
 K cp "$HERE/guest/stress.sh" "$P:/tmp/stress.sh" >/dev/null 2>&1
 gexec $P sh /tmp/stress.sh 2>&1 | sed 's/^/  guest| /'
 sleep 3

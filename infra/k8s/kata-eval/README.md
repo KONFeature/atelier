@@ -29,10 +29,10 @@ Exits 0 only if every check passes:
 | Check | What it proves |
 |-------|----------------|
 | Node prerequisites | Thin-pool loop device has direct I/O; `kvm_amd sev` is off (runtime-rs CLH fails every VM start otherwise) |
-| Fresh boot | Block PVC passthrough, the mkfs guard formats a new disk, `/data` is ext4 on `/dev/atelier-data` |
+| Fresh boot | Block PVC passthrough, the mkfs guard formats a new disk, `/data` is ext4 on `/dev/atelier-data`, `/tmp` is on it too |
 | Materialize + overlay | Agent `POST /toolsets`, erofs loop mount, `/home/dev` overlay, `/run/home-ready`, sshd, writes as `dev` |
 | Lower-dir rename | `redirect_dir` + `trusted.overlay.*` on the ext4 upper (the reason for the block-PVC design) |
-| Memory bound | 3 x 1.5 GiB page-cache churn then an anon hog: the host must **not** OOM-kill the VM; the guest OOM killer takes the hog |
+| Memory bound | 3 x 1.5 GiB page-cache churn, 200k small files in `/tmp`, then an anon hog: the host must **not** OOM-kill the VM; the guest OOM killer takes the hog |
 | Disk portability | With a rollback class: the disk resumes on it and back without reformat or data loss |
 | Teardown | The pod's VMM process exits with the pod |
 
