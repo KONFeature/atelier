@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { McpTask } from "./atelier.ts";
 import { deadlineIn, redact, sandboxes } from "./sandbox.ts";
 
@@ -109,6 +109,10 @@ describe("an agent's turn", () => {
 });
 
 describe("an agent's turn run as an MCP task", () => {
+  afterEach(() => {
+    setSystemTime();
+  });
+
   test("is polled until it completes, its progress logged once each", async () => {
     const atelier = fakeTaskAtelier([
       { statusMessage: "Read package.json" },
@@ -167,6 +171,33 @@ describe("an agent's turn run as an MCP task", () => {
       runTurn(target, "review", deadlineIn(40), "reviewer"),
     ).rejects.toThrow("the reviewer never started");
     expect(atelier.calls.at(-1)).toEqual(["tasks/cancel", { taskId: "t1.0" }]);
+  });
+
+  test("that started runs on past that, though nothing is in progress", async () => {
+    const atelier = fakeTaskAtelier([
+      { statusMessage: "Run ls" },
+      {},
+      {
+        status: "completed",
+        result: turnResult({
+          taskId: "t1",
+          status: "idle",
+          turn: { reply: "done" },
+        }),
+      },
+    ]);
+    // A minute passes between two polls: the second is past the start timeout.
+    const getTask = async (taskId: string) => {
+      setSystemTime(Date.now() + 60_000);
+      return atelier.getTask(taskId);
+    };
+    const { runTurn } = sandboxes({ ...atelier, getTask }, quiet, "", {
+      startTimeoutMs: 90_000,
+      pollSeconds: 0,
+    });
+    const task = await runTurn(target, "review", deadlineIn(40));
+    expect(task.turn.reply).toBe("done");
+    expect(atelier.calls.map(([call]) => call)).not.toContain("tasks/cancel");
   });
 
   test("past the deadline is cancelled", async () => {

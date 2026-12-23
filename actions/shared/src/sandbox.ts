@@ -215,7 +215,9 @@ export function sandboxes(
           `the ${label} took longer than ${deadline.minutes} minutes`,
         );
       }
-      if (!task.statusMessage && Date.now() - sent > startTimeoutMs) {
+      // No message only says nothing is in progress now: an agent that showed
+      // one before has started.
+      if (!shown && !task.statusMessage && Date.now() - sent > startTimeoutMs) {
         await cancel();
         throw new Error(neverStarted(label));
       }
