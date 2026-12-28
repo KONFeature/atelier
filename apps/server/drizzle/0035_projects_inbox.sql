@@ -126,4 +126,5 @@ ALTER TABLE `agent_tasks` ADD `branch` text;--> statement-breakpoint
 ALTER TABLE `agent_tasks` ADD `last_activity_at` text;--> statement-breakpoint
 ALTER TABLE `agent_tasks` ADD `cost_usd` real;--> statement-breakpoint
 ALTER TABLE `agent_tasks` ADD `pending_turn` text;--> statement-breakpoint
+ALTER TABLE `agent_tasks` ADD `held` integer DEFAULT false NOT NULL;--> statement-breakpoint
 CREATE INDEX `idx_agent_tasks_project` ON `agent_tasks` (`project_id`);

@@ -212,6 +212,22 @@ export class ProjectStore {
       .map(toEvent);
   }
 
+  /** A person asked for something after `since`. */
+  instructedSince(projectId: string, since: string): boolean {
+    const row = getDatabase()
+      .select({ seq: projectEvents.seq })
+      .from(projectEvents)
+      .where(
+        and(
+          eq(projectEvents.projectId, projectId),
+          inArray(projectEvents.kind, ["message", "decision"]),
+          gt(projectEvents.at, since),
+        ),
+      )
+      .get();
+    return row !== undefined;
+  }
+
   /** The id chosen at launch for the project's first session. */
   soloTaskId(projectId: string): string {
     const row = getDatabase()

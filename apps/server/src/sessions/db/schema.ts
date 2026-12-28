@@ -52,6 +52,8 @@ export const agentTasks = sqliteTable(
     /** JSON `PendingTurn`, only while a turn runs: what a restarted server
      * needs to pick the turn up again. */
     pendingTurn: text("pending_turn"),
+    /** Cancelled by a person: queued messages wait for their next one. */
+    held: integer("held", { mode: "boolean" }).notNull().default(false),
   },
   (t) => [
     index("idx_agent_tasks_owner").on(t.ownerId),

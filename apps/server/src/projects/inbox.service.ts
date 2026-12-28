@@ -136,6 +136,15 @@ export class InboxService {
     const questions = tasks
       .openQuestions({ sandboxId: task.sandboxId })
       .filter((q) => q.taskId === task.taskId);
+    for (const { questionId, status } of questions) {
+      const item = inbox.get(`itm_${questionId}`);
+      const unanswered =
+        item?.status === "dismissed" ||
+        (item?.status === "answered" && item.answer?.kind === "message");
+      if (status === "released" && unanswered) {
+        tasks.withdrawQuestion(questionId);
+      }
+    }
     const wanted: NewItem[] = questions.map((q) => ({
       ...base,
       id: `itm_${q.questionId}`,

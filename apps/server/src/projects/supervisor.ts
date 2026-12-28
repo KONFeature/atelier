@@ -410,6 +410,10 @@ export class Supervisor {
       .open({ projectId: id })
       .some((open) => open.kind === "question");
     if (!counts || asking || current.queuedMessages > 0) return;
+    const wentOn = projects.instructedSince(
+      id,
+      new Date(mergedAt).toISOString(),
+    );
     // Once per pull request: a project may go on after its merge.
     const closed = transaction(() => {
       const merged =
@@ -419,7 +423,9 @@ export class Supervisor {
           taskId: task.taskId,
           data: { url: pull.url, state: "merged" },
           key: `merged:${id}:${pull.url}`,
-        }) && projects.update(id, { lifecycle: "done" }, ["active"]);
+        }) &&
+        !wentOn &&
+        projects.update(id, { lifecycle: "done" }, ["active"]);
       if (!merged) return undefined;
       return inbox.closeOpen(
         { projectId: id },

@@ -347,6 +347,21 @@ describe("items", () => {
     });
   });
 
+  test("a question nobody will answer stops counting as open", async () => {
+    await launch();
+    h.tasks.ask(session(), "q1");
+    h.tasks.ask(session(), "q2");
+    for (const q of h.tasks.questions.values()) q.status = "released";
+    await set({ state: "idle" });
+    const [first, second] = server.inbox.open();
+    if (!first || !second) throw new Error("no questions");
+    server.inbox.dismiss(first, "owner");
+    const answer = { kind: "message" as const, text: "neither" };
+    server.inbox.answer(second, { revision: 1, answer }, "owner");
+    await server.supervisor.settled();
+    expect(h.tasks.openQuestions({})).toEqual([]);
+  });
+
   test("a deleted sandbox leaves only the failure", async () => {
     const id = await launch();
     h.tasks.ask(session(), "q1");
@@ -738,6 +753,23 @@ describe("pull request", () => {
     server.inbox.dismiss(openItem(), "owner");
     await poll();
     expect(detail(id).status).toBe("done");
+  });
+
+  test("a merge doesn't close the result of what was asked after it", async () => {
+    const id = await start();
+    await set({ state: "idle", result });
+    await Bun.sleep(5);
+    Object.assign(pull, merged, { mergedAt: new Date().toISOString() });
+    await Bun.sleep(5);
+    server.projects.message(project(id), { text: "now the docs" }, "owner");
+    await server.supervisor.settled();
+    await set({ state: "idle", lastReply: "Docs: I need X." });
+    await poll();
+    expect(openItem()).toMatchObject({
+      kind: "result",
+      body: "Docs: I need X.",
+    });
+    expect(detail(id).status).toBe("waiting");
   });
 
   test("a merge older than the project ends nothing", async () => {

@@ -197,6 +197,8 @@ interface Hold {
 export class TaskQuestions {
   /** The dialogs a turn waits on in this process, by question. */
   private readonly holds = new Map<string, Hold>();
+  /** Closed while the agent was out of reach: its task, by question. */
+  private readonly unheard = new Map<string, string>();
   private readonly holdMs: number;
 
   constructor(
@@ -225,6 +227,7 @@ export class TaskQuestions {
       .update(`${taskId}:${dialog.id}`)
       .digest("hex")
       .slice(0, 24)}`;
+    this.unheard.delete(questionId);
     let question = store.getQuestion(questionId);
     if (!question) {
       const form = parseDialog(dialog.request);
@@ -324,29 +327,54 @@ export class TaskQuestions {
           },
     );
     if (!recorded) throw closed(questionId);
+    if (!hold && status === "holding") this.unheard.set(questionId, taskId);
     hold?.end(inTurn ? { action: "accept", content: values } : CANCEL);
     return { taskId, ...(messageId && { messageId }) };
   }
 
   /** Release the questions of a recovered turn whose dialog wasn't replayed.
-   * Returns whether there were any. */
+   * Returns whether the agent still waits on one. */
   releaseLost(taskId: string): boolean {
     const { store } = this.deps;
-    const lost = store
-      .openQuestions({ taskId })
-      .filter((q) => q.status === "holding" && !this.holds.has(q.questionId));
-    for (const { questionId } of lost) store.endHold(questionId, "released");
-    return lost.length > 0;
+    const lost = this.held(taskId).filter((id) => !this.holds.has(id));
+    for (const id of lost) store.endHold(id, "released");
+    return this.forgetUnheard(taskId) || lost.length > 0;
+  }
+
+  /** Nobody will answer it. */
+  withdraw(questionId: string): void {
+    this.deps.store.endHold(questionId, "withdrawn");
+    this.holds.get(questionId)?.end(CANCEL);
+  }
+
+  /** A person's message stands in for the answers the turn waits on. */
+  replace(taskId: string): void {
+    for (const id of this.held(taskId)) {
+      if (!this.holds.has(id)) this.unheard.set(id, taskId);
+      this.withdraw(id);
+    }
   }
 
   /** The turn ended: nothing waits any more. What a failed turn asked stays
    * open, since an answer can still restart the work. */
   endTurn(taskId: string, failed: boolean): void {
-    const { store } = this.deps;
-    for (const { questionId, status } of store.openQuestions({ taskId })) {
-      if (status !== "holding") continue;
-      store.endHold(questionId, failed ? "released" : "withdrawn");
-      this.holds.get(questionId)?.end(CANCEL);
+    for (const id of this.held(taskId)) {
+      this.deps.store.endHold(id, failed ? "released" : "withdrawn");
+      this.holds.get(id)?.end(CANCEL);
     }
+    this.forgetUnheard(taskId);
+  }
+
+  private held(taskId: string): string[] {
+    return this.deps.store
+      .openQuestions({ taskId })
+      .filter((q) => q.status === "holding")
+      .map((q) => q.questionId);
+  }
+
+  private forgetUnheard(taskId: string): boolean {
+    const ids = [...this.unheard].filter(([, task]) => task === taskId);
+    for (const [id] of ids) this.unheard.delete(id);
+    return ids.length > 0;
   }
 }

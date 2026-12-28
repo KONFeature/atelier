@@ -316,7 +316,7 @@ interface TaskRecord {
   opening?: Promise<void>;
   /** Already logged that its owner may not run it. */
   heldBack?: boolean;
-  /** Cancelled outside a project: the queue waits for the next message. */
+  /** Cancelled by a person: the queue waits for their next message. */
   held?: boolean;
   /** The queued messages are sent one round at a time. */
   draining?: Promise<void>;
@@ -612,9 +612,18 @@ export class AgentTaskService implements ProjectTasks {
         `Task ${taskId} has no turn in flight (${status})`,
       );
     }
-    task.held = !task.projectId;
+    task.held = true;
     await this.stopTurn(task);
     return this.view(task, {});
+  }
+
+  /** A person aborts the session itself: its queue must not restart it. */
+  holdSession(sandboxId: string, sessionId: string): void {
+    for (const task of this.tasks.values()) {
+      if (task.sandboxId !== sandboxId || task.sessionId !== sessionId)
+        continue;
+      if (this.statusOf(task) === "running") task.held = true;
+    }
   }
 
   /** End the task: cancel any in-flight turn, close the agent session and
@@ -705,7 +714,7 @@ export class AgentTaskService implements ProjectTasks {
     store.addMessage(input);
     const delivery = await this.send(task, input.messageId);
     // It replaces an answer. Only now, so the agent has it when its dialog ends.
-    if (input.actor.kind === "user") this.questions.endTurn(task.id, false);
+    if (input.actor.kind === "user") this.questions.replace(task.id);
     return delivery;
   }
 
@@ -733,6 +742,10 @@ export class AgentTaskService implements ProjectTasks {
 
   openQuestions(filter: TaskFilter): TaskQuestion[] {
     return this.deps.store.openQuestions(filter);
+  }
+
+  withdrawQuestion(questionId: string): void {
+    this.questions.withdraw(questionId);
   }
 
   async cancelTurn(taskId: string): Promise<void> {
@@ -798,7 +811,10 @@ export class AgentTaskService implements ProjectTasks {
 
   /** Send what is queued and tell how one stored message fared. */
   private async send(task: TaskRecord, messageId: string): Promise<Delivery> {
-    task.held = false;
+    if (task.held) {
+      task.held = false;
+      this.persist(task);
+    }
     task.retry = undefined;
     const sent = await this.sendQueued(task);
     const delivered = this.deps.store.getMessage(messageId)?.deliveredAt;
@@ -830,7 +846,8 @@ export class AgentTaskService implements ProjectTasks {
         const turn = task.turns.at(-1);
         if (turn?.status === "running") {
           // Steering ahead of the prompt itself would find no turn.
-          if (turn.recovering || !task.pendingTurn) break;
+          if (turn.recovering || turn.cancelRequested) break;
+          if (!task.pendingTurn) break;
           if (!(await task.handle?.steer(textOf(message)))) break;
           store.markDelivered(messageId, turn.index);
           sent.set(messageId, "steered");
@@ -1161,7 +1178,7 @@ export class AgentTaskService implements ProjectTasks {
     task.lastError = turn.error;
     task.pendingTurn = undefined;
     // The agent drops what it was sent but hadn't read, and doesn't say what.
-    if (turn.status === "cancelled") {
+    if (turn.status === "cancelled" || failed) {
       this.deps.store.requeueSteered(
         task.id,
         turn.index,
@@ -1534,7 +1551,7 @@ export class AgentTaskService implements ProjectTasks {
       costUsd: stored.costUsd,
       pendingTurn,
       baseStatus: stored.status,
-      held: !stored.projectId && stored.status === "cancelled",
+      held: stored.held,
       turnOffset: stored.turnCount - interrupted.length,
       lastPrompt: stored.lastPrompt,
       lastReply: stored.lastReply,
@@ -1574,6 +1591,7 @@ export class AgentTaskService implements ProjectTasks {
       lastActivityAt: new Date(task.lastActivityAt).toISOString(),
       costUsd: task.costUsd,
       pendingTurn: task.pendingTurn,
+      held: task.held,
     };
   }
 

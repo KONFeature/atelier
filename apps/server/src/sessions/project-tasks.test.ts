@@ -496,6 +496,30 @@ describe("questions", () => {
     expect(fake.steered).toEqual([]);
   });
 
+  test("answered while reconnecting, its dialog lost: the turn ends first", async () => {
+    for (const reply of ["answer", "message"]) {
+      const { fake } = await started();
+      void fake.dialog("d1");
+      fake.state.recovery = new Error("unreachable");
+      const after = makeService(fake);
+      const questionId = after.openQuestions({})[0]?.questionId ?? "";
+      if (reply === "answer") {
+        await after.answer({ questionId, values, actor });
+      } else {
+        await after.deliver(message());
+      }
+      fake.state.recovery = "running";
+      fake.prompts.length = 0;
+      await after.recover();
+      await settle();
+      expect(fake.state.cancelled).toBe(1);
+      expect(fake.steered).toEqual([]);
+      fake.endRecovered({ stopReason: "cancelled" });
+      await settle();
+      expect(fake.prompts).toHaveLength(1);
+    }
+  });
+
   test("the agent withdrawing the dialog closes the question", async () => {
     const { fake, service } = await started();
     const abort = new AbortController();
@@ -670,23 +694,43 @@ describe("deliver", () => {
     expect(service.snapshot(TASK)?.queuedMessages).toBe(0);
   });
 
-  test("cancelled outside a project, the queue waits for a message", async () => {
-    const fake = makeFake();
-    const service = makeService(fake);
-    const { taskId } = await service.dispatchTask(OWNER, {
-      sandboxId: SANDBOX,
-      prompt: "x",
-    });
+  test("cancelled by a person, the queue waits for a message", async () => {
+    const { fake, service } = await started();
     fake.state.steerable = false;
-    await service.deliver(message({ taskId }));
-    expect((await service.cancel(OWNER, taskId)).status).toBe("cancelled");
+    await service.deliver(message());
+    expect((await service.cancel(OWNER, TASK)).status).toBe("cancelled");
     fake.prompts.length = 0;
     for (const s of [service, makeService(fake)]) {
       await s.drain();
-      expect(s.snapshot(taskId)?.state).toBe("cancelled");
+      expect(s.snapshot(TASK)?.state).toBe("cancelled");
     }
-    await service.deliver(message({ taskId, messageId: "m2", text: "go" }));
+    await service.deliver(message({ messageId: "m2", text: "go" }));
     expect(fake.prompts.map((p) => p.text)).toEqual(["also this\n\ngo"]);
+  });
+
+  test("an aborted session isn't restarted by its queue", async () => {
+    const { fake, service } = await started();
+    await settle();
+    await service.deliver(message());
+    service.holdSession(SANDBOX, SESSION);
+    fake.finish("cancelled");
+    await settle();
+    expect(service.snapshot(TASK)).toMatchObject({
+      state: "cancelled",
+      queuedMessages: 1,
+    });
+  });
+
+  test("a message the agent hadn't read when it crashed is sent again", async () => {
+    const { fake, service } = await started();
+    await settle();
+    await service.deliver(message());
+    const [first] = fake.prompts.splice(0);
+    first?.reject(new Error("acp restarted"));
+    await settle();
+    expect(fake.prompts.map((p) => p.text)).toEqual([
+      expect.stringContaining("also this"),
+    ]);
   });
 
   test("a message stored before a crash is sent after the restart", async () => {

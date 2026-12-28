@@ -151,6 +151,10 @@ class FakeTasks implements ProjectTasks {
     );
   }
 
+  withdrawQuestion(questionId: string) {
+    this.questions.delete(questionId);
+  }
+
   async cancelTurn(taskId: string) {
     this.set(taskId, { state: "cancelled" });
   }

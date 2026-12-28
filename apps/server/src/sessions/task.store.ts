@@ -85,6 +85,7 @@ export interface StoredTask {
   lastActivityAt?: string;
   costUsd?: number;
   pendingTurn?: PendingTurn;
+  held?: boolean;
 }
 
 export interface StoredQuestion extends TaskQuestion {
@@ -121,7 +122,8 @@ export interface TaskStore {
   getQuestion(id: string): StoredQuestion | undefined;
   /** Those still to be answered, oldest first. */
   openQuestions(filter: TaskFilter & { taskId?: string }): StoredQuestion[];
-  /** Move a question the turn waits on; false when it no longer does. */
+  /** Release a question the turn waits on, or withdraw an open one; false
+   * when it isn't any more. */
   endHold(id: string, status: "released" | "withdrawn"): boolean;
   /** Record the answer to an open question, with the message that carries it
    * when it can't go back in the turn. False when it isn't open any more. */
@@ -141,13 +143,13 @@ export interface TaskStore {
   /** The turn never reached the agent: its messages are to be sent again.
    * False when it had none. */
   requeueMessages(taskId: string, turn: number): boolean;
-  /** Send again what was added to a turn after its start, which the agent may
+  /** Queue again what was added to a turn after its start, which the agent may
    * not have read. */
   requeueSteered(taskId: string, turn: number, startedAt: string): void;
 }
 
 const MAYBE_READ =
-  "(Sent before you were stopped. Skip it if you already handled it.)\n";
+  "(Sent before your last turn was cut short. Skip it if you already handled it.)\n";
 
 type Row = typeof agentTasks.$inferSelect;
 
@@ -162,6 +164,7 @@ function toRow(task: StoredTask): Row {
     lastActivityAt: task.lastActivityAt ?? null,
     costUsd: task.costUsd ?? null,
     pendingTurn: task.pendingTurn ? JSON.stringify(task.pendingTurn) : null,
+    held: task.held ?? false,
   };
 }
 
@@ -177,6 +180,7 @@ function fromRow(row: Row): StoredTask {
     lastActivityAt,
     costUsd,
     pendingTurn,
+    held,
     ...rest
   } = row;
   return {
@@ -190,6 +194,7 @@ function fromRow(row: Row): StoredTask {
     ...(branch !== null && { branch }),
     ...(lastActivityAt !== null && { lastActivityAt }),
     ...(costUsd !== null && { costUsd }),
+    ...(held && { held }),
     ...(pendingTurn !== null && {
       pendingTurn: JSON.parse(pendingTurn) as PendingTurn,
     }),
@@ -353,7 +358,15 @@ export class DrizzleTaskStore implements TaskStore {
     const moved = getDatabase()
       .update(taskQuestions)
       .set({ status })
-      .where(and(eq(taskQuestions.id, id), eq(taskQuestions.status, "holding")))
+      .where(
+        and(
+          eq(taskQuestions.id, id),
+          inArray(
+            taskQuestions.status,
+            status === "withdrawn" ? OPEN : ["holding"],
+          ),
+        ),
+      )
       .returning({ id: taskQuestions.id })
       .all();
     return moved.length > 0;

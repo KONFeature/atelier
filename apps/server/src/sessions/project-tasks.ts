@@ -120,6 +120,8 @@ export interface ProjectTasks {
     actor: Actor;
   }): Promise<Delivery>;
   openQuestions(filter: TaskFilter): TaskQuestion[];
+  /** Nobody will answer it: it no longer counts as open. */
+  withdrawQuestion(questionId: string): void;
 
   cancelTurn(taskId: string): Promise<void>;
   /** The only way a project's task is deleted. */
