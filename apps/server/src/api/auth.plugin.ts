@@ -5,7 +5,7 @@
 
 import { Elysia } from "elysia";
 import type { AuthUser, ControlContainer } from "../control/index.ts";
-import { ForbiddenError } from "../shared/errors.ts";
+import { ForbiddenError, UnauthorizedError } from "../shared/errors.ts";
 import { publicBaseUrl } from "./oauth/base-url.ts";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -27,6 +27,24 @@ export function refuseCrossSite(request: Request, hasCookie: boolean): void {
   if (origin !== new URL(publicBaseUrl(request)).origin) {
     throw new ForbiddenError("Cross-origin request refused");
   }
+}
+
+/** The person behind the session cookie. An API key, in a header or in the
+ * cookie, is refused: an agent holding one must not decide for a person. */
+export async function browserSession(
+  control: Pick<ControlContainer, "authService">,
+  request: Request,
+  token: unknown,
+): Promise<AuthUser> {
+  if (request.headers.has("authorization")) {
+    throw new ForbiddenError("Only a browser session can do this, not a token");
+  }
+  const user =
+    typeof token === "string" && token
+      ? await control.authService.verifySession(token)
+      : null;
+  if (!user) throw new UnauthorizedError("Invalid or expired session");
+  return user;
 }
 
 export function createAuthPlugin(control: ControlContainer) {
