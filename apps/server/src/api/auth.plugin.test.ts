@@ -87,6 +87,14 @@ describe("cookie-authenticated requests", () => {
   });
 });
 
+test("an Authorization header does not excuse the cookie", async () => {
+  const headers = { ...COOKIE, authorization: "Basic x", origin: EVIL };
+  expect(await status("POST", headers)).toEqual(REFUSED);
+  expect(await status("GET", { ...headers, upgrade: "websocket" })).toEqual(
+    REFUSED,
+  );
+});
+
 test("a bearer token is not bound to an origin", async () => {
   const headers = { authorization: "Bearer key", origin: EVIL };
   expect(await status("POST", headers)).toEqual(ALLOWED);

@@ -13,14 +13,14 @@ const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 /**
  * Refuse a write or a WebSocket another site makes with the browser's own
  * credentials: the cookie is `SameSite=None`, and CORS hides the answer to a
- * form post but still runs it. A request with an `Authorization` header is
- * exempt, since another origin can't add one without a preflight.
+ * form post but still runs it. A request that only carries an `Authorization`
+ * header is exempt: no browser adds one on its own.
  */
-function refuseCrossSite(request: Request, hasCookie: boolean): void {
+export function refuseCrossSite(request: Request, hasCookie: boolean): void {
   const isUpgrade =
     request.headers.get("upgrade")?.toLowerCase() === "websocket";
   if (SAFE_METHODS.has(request.method) && !isUpgrade) return;
-  if (request.headers.has("authorization")) return;
+  if (!hasCookie && request.headers.has("authorization")) return;
   const origin = request.headers.get("origin");
   // No cookie and no origin is a script calling local mode.
   if (origin === null && !hasCookie) return;

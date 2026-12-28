@@ -54,7 +54,9 @@ export default defineConfig({
         path,
         {
           target: SERVER_TARGET,
-          changeOrigin: true,
+          // The server compares `Origin` with the host it is called on, and
+          // Vite sends no X-Forwarded-Host on a WebSocket upgrade.
+          changeOrigin: false,
           // The server derives its issuer from X-Forwarded-Host in local mode.
           xfwd: true,
           ws: WS_PATHS.has(path),

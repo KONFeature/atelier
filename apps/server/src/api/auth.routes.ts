@@ -27,6 +27,7 @@ import {
   isProduction,
 } from "../shared/lib/config.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
+import { refuseCrossSite } from "./auth.plugin.ts";
 import type { ServerContainer } from "./container.ts";
 import {
   decideForwardAuth,
@@ -459,7 +460,8 @@ export function createAuthRoutes(container: ServerContainer) {
       }
       return { ok: true, user: user.username };
     })
-    .post("/logout", ({ cookie }) => {
+    .post("/logout", ({ cookie, request }) => {
+      refuseCrossSite(request, Boolean(cookie.sandbox_token?.value));
       cookie.sandbox_token?.set(expiredSessionCookie());
       return { ok: true };
     });

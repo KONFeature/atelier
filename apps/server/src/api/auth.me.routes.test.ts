@@ -1,12 +1,12 @@
 /**
  * `/auth/me` is the console's session check: a person whose GitHub token
  * GitHub no longer accepts is signed out (401, session cookie deleted) with a
- * reason the console can show.
+ * reason the console can show. `/auth/logout` only obeys the console.
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Elysia } from "elysia";
 import type { AuthUser } from "../control/index.ts";
-import { config } from "../shared/lib/config.ts";
+import { config, dashboardUrl } from "../shared/lib/config.ts";
 import type { ServerContainer } from "./container.ts";
 
 const person = (id: string): AuthUser => ({
@@ -40,7 +40,10 @@ beforeAll(async () => {
     },
   } as unknown as ServerContainer;
   const { createAuthRoutes } = await import("./auth.routes.ts");
-  app = new Elysia().use(createAuthRoutes(container)) as unknown as Elysia;
+  const { apiErrorHandler } = await import("./error-handler.ts");
+  app = new Elysia()
+    .use(apiErrorHandler)
+    .use(createAuthRoutes(container)) as unknown as Elysia;
 });
 
 afterAll(() => {
@@ -81,4 +84,20 @@ describe("GET /auth/me", () => {
     );
     expect((await me()).status).toBe(401);
   });
+});
+
+test("only the console can sign a person out", async () => {
+  const logout = (origin: string) =>
+    app.handle(
+      new Request("http://localhost/auth/logout", {
+        method: "POST",
+        headers: { cookie: `sandbox_token=${jwt.alice}`, origin },
+      }),
+    );
+  const foreign = await logout("https://evil.test");
+  expect(foreign.status).toBe(403);
+  expect(foreign.headers.get("set-cookie")).toBeNull();
+  const own = await logout(new URL(dashboardUrl).origin);
+  expect(own.status).toBe(200);
+  expect(own.headers.get("set-cookie")).toContain("Max-Age=0");
 });
