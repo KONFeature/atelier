@@ -154,6 +154,7 @@ export function createAuthRoutes(container: ServerContainer) {
     method: headers["x-forwarded-method"],
     accept: headers.accept,
     origin: headers.origin,
+    fetchSite: headers["sec-fetch-site"],
     // Traefik drops the hop-by-hop `Upgrade`, not the key.
     webSocket: Boolean(headers["sec-websocket-key"] ?? headers.upgrade),
   });

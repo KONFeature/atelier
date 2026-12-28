@@ -20,6 +20,8 @@ export interface ForwardedRequest {
   method?: string;
   accept?: string;
   origin?: string;
+  /** `Sec-Fetch-Site`, which no page can set. */
+  fetchSite?: string;
   webSocket?: boolean;
 }
 
@@ -77,6 +79,8 @@ export function isCrossSite(
   const method = (forwarded.method ?? "GET").toUpperCase();
   const safe = ["GET", "HEAD", "OPTIONS"].includes(method) && !webSocket;
   if (safe || origin === undefined) return false;
+  // A form on a `no-referrer` page sends `Origin: null` to its own host.
+  if (forwarded.fetchSite === "same-origin") return false;
   const from = URL.parse(origin);
   if (!from) return true;
   if (from.origin === URL.parse(consoleUrl)?.origin) return false;

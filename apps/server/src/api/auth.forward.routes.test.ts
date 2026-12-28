@@ -136,6 +136,11 @@ describe("GET /auth/forward", () => {
         expect(await status({ ...kind, origin })).toBe(200);
       }
     }
+    const form = { ...write, origin: "null" };
+    expect(await status({ ...form, "sec-fetch-site": "same-origin" })).toBe(
+      200,
+    );
+    expect(await status({ ...form, "sec-fetch-site": "cross-site" })).toBe(403);
     const behindTls = { ...write, "x-forwarded-proto": "http" };
     expect(await status({ ...behindTls, origin: `https://${host}` })).toBe(200);
     expect(await status({ origin: "https://evil.test" })).toBe(200);
