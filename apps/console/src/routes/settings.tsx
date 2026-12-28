@@ -6,6 +6,7 @@ export const Route = createFileRoute("/settings")({
 });
 
 const TABS = [
+  { to: "/settings/notifications", label: "Notifications" },
   { to: "/settings/api-keys", label: "API Keys" },
   { to: "/settings/connected-apps", label: "Connected apps" },
   { to: "/settings/ssh-keys", label: "SSH Keys" },
@@ -27,7 +28,7 @@ function SettingsLayout() {
           <Link
             key={tab.to}
             to={tab.to}
-            className="shrink-0 rounded-md px-3 py-1.5 text-sm text-muted-foreground transition-colors hover:bg-muted hover:text-foreground [&.active]:bg-muted [&.active]:text-foreground"
+            className="flex min-h-11 shrink-0 items-center rounded-md px-3 py-1.5 text-sm sm:min-h-0 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground [&.active]:bg-muted [&.active]:text-foreground"
           >
             {tab.label}
           </Link>

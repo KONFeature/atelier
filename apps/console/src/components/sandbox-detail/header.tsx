@@ -63,7 +63,10 @@ export function SandboxHeader({
   return (
     <div className="space-y-3">
       <div className="flex min-w-0 flex-wrap items-center gap-2">
-        <Link to="/" className="text-sm text-muted-foreground underline">
+        <Link
+          to="/sandboxes"
+          className="text-sm text-muted-foreground underline"
+        >
           Sandboxes
         </Link>
         <span className="text-muted-foreground">/</span>

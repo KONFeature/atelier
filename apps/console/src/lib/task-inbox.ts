@@ -51,15 +51,6 @@ export function groupTasks<T extends InboxTaskLike>(
   return groups;
 }
 
-/** What the nav badge and the tab title count: tasks waiting on the user. */
-export function attentionCount(
-  tasks: readonly InboxTaskLike[],
-  seen: SeenMap,
-): number {
-  const { review, failed } = groupTasks(tasks, seen);
-  return review.length + failed.length;
-}
-
 /** Mark tasks as seen at their current `updatedAt`. Returns the same map when
  * nothing changed, so callers can skip a write. */
 export function markSeen(

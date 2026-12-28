@@ -21,6 +21,7 @@ export function AccountControls({
       <Button
         variant="ghost"
         size="icon"
+        className="size-11 pointer-fine:size-9"
         onClick={toggle}
         aria-label={themeLabel}
         title={themeLabel}
@@ -30,6 +31,7 @@ export function AccountControls({
       <Button
         variant="ghost"
         size="icon"
+        className="size-11 pointer-fine:size-9"
         onClick={onLogout}
         aria-label="Sign out"
         title="Sign out"

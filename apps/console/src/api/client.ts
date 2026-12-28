@@ -9,4 +9,6 @@ import { apiBase } from "@/lib/api-base";
  */
 export const api = treaty<App>(apiBase, {
   fetch: { credentials: "include" },
+  // Eden turns any date-looking string into a Date, an agent's text included.
+  parseDate: false,
 });

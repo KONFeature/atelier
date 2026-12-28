@@ -67,7 +67,7 @@ function SandboxDetailPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            <Link to="/" className="text-sm underline">
+            <Link to="/sandboxes" className="text-sm underline">
               Back to sandboxes
             </Link>
           </CardContent>
@@ -83,7 +83,7 @@ function SandboxDetailPage() {
       <SandboxHeader
         sandbox={sandbox}
         onOpenTerminal={() => setImmersive(true)}
-        onDestroyed={() => navigate({ to: "/" })}
+        onDestroyed={() => navigate({ to: "/sandboxes" })}
       />
 
       <RepoSetupSection sandboxId={sandbox.id} />

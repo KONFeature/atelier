@@ -41,7 +41,7 @@ export function CollapsibleSection({
           aria-expanded={open}
           aria-controls={bodyId}
           onClick={() => setOpen((next) => !next)}
-          className="-ml-1 flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
+          className="-ml-1 flex min-h-11 min-w-0 flex-1 items-center sm:min-h-0 gap-2 rounded-md px-1 py-1 text-left focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring"
         >
           <ChevronRight
             aria-hidden="true"

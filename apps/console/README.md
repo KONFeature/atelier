@@ -50,13 +50,16 @@ docker build --target console -t atelier-console .
 
 | Route | Content |
 |-------|---------|
-| `/` | Task inbox (needs review, running, failed, seen) above the sandbox list |
+| `/` | Launch box, inbox (mine and team), active projects |
+| `/projects/$id` | One project: sessions, open items, message box, budget, history, stop, delete |
+| `/inbox/$id` | One inbox item, where a notification lands |
+| `/sandboxes` | Tasks (needs review, running, failed, seen), sandboxes and their live sessions |
 | `/sandboxes/$id` | Action-first detail: terminal, harness URL, sessions, pause or resume, keep awake, fork, snapshot, destroy; processes, logs, urls, ports, "booted from" |
 | `/sandboxes/$id/sessions` | Live ACP sessions, todos, tasks and terminals |
 | `/spawn` | Repo card with recents, toolbox picker, org picker, advanced spec editor |
 | `/library/*` | Prebuilds, toolboxes and toolsets, images (building is admin only) |
 | `/jobs` | The job feed with logs and cancel |
-| `/settings/*` | API keys, SSH keys, secrets, config, organizations, users |
+| `/settings/*` | Notifications, API keys, SSH keys, secrets, config, organizations, users |
 
 Settings > Config groups keys into "Editable" and "Set by deployment
 (read-only)". Actions that need a server admin are hidden from other users

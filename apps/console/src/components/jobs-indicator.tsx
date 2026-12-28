@@ -70,10 +70,10 @@ export function JobsIndicator() {
     <>
       <Button
         variant="ghost"
-        size="sm"
+        size="touch"
         onClick={() => handleOpenChange(true)}
         title="Job queue"
-        className="gap-2"
+        className="px-3 pointer-fine:h-8"
       >
         {running > 0 ? (
           <Loader2 className="size-4 animate-spin" />

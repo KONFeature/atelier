@@ -2,7 +2,6 @@ import { useQuery } from "@tanstack/react-query";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { type InboxTask, tasksListQuery } from "@/api/queries/tasks";
 import {
-  attentionCount,
   groupTasks,
   loadSeen,
   markSeen,
@@ -11,8 +10,8 @@ import {
   saveSeen,
 } from "@/lib/task-inbox";
 
-// The seen map is shared by every component that reads the inbox (nav badge,
-// home, sandbox pages), so it lives in a tiny store rather than per-hook
+// The seen map is shared by every component that reads the tasks (the
+// sandboxes page, each sandbox's pages), so it lives in a tiny store rather than per-hook
 // state. localStorage stays the source of truth across tabs.
 let seenState: SeenMap | undefined;
 const listeners = new Set<() => void>();
@@ -44,8 +43,7 @@ function subscribe(listener: () => void): () => void {
 
 /**
  * The task inbox: one polled query (`GET /sessions/tasks`, shared by every
- * caller through the query cache, so the nav badge and the inbox never poll
- * twice), grouped by what needs the user, plus the local "seen" state.
+ * caller through the query cache, so two of them never poll twice), grouped by what needs the user, plus the local "seen" state.
  */
 export function useTaskInbox() {
   const query = useQuery(tasksListQuery());
@@ -53,10 +51,6 @@ export function useTaskInbox() {
   const tasks = query.data;
 
   const groups = useMemo(() => groupTasks(tasks ?? [], seen), [tasks, seen]);
-  const attention = useMemo(
-    () => (tasks ? attentionCount(tasks, seen) : 0),
-    [tasks, seen],
-  );
 
   /** Mark tasks seen at their current update (opening or acting on them). */
   const markTasksSeen = useCallback((list: readonly InboxTask[]) => {
@@ -71,7 +65,6 @@ export function useTaskInbox() {
   return {
     tasks,
     groups,
-    attention,
     seen,
     isPending: query.isPending,
     isError: query.isError,

@@ -26,6 +26,24 @@ export const queryKeys = {
     all: ["tasks"] as const,
     list: () => [...queryKeys.tasks.all, "list"] as const,
   },
+  projects: {
+    all: ["projects"] as const,
+    lists: ["projects", "list"] as const,
+    list: (scope: "mine" | "org") =>
+      [...queryKeys.projects.lists, scope] as const,
+    detail: (id: string) => [...queryKeys.projects.all, "detail", id] as const,
+    // Outside `all`: only a deploy changes it.
+    capabilities: ["project-capabilities"] as const,
+  },
+  inbox: {
+    all: ["inbox"] as const,
+    lists: ["inbox", "list"] as const,
+    list: (scope: "mine" | "org") => [...queryKeys.inbox.lists, scope] as const,
+    item: (id: string) => [...queryKeys.inbox.all, "item", id] as const,
+  },
+  push: {
+    device: ["push", "device"] as const,
+  },
   terminal: {
     all: (sandboxId: string) => ["terminal", sandboxId] as const,
     list: (sandboxId: string) =>

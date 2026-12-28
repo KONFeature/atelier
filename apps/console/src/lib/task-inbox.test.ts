@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  attentionCount,
   finishedSince,
   groupTasks,
   markSeen,
@@ -39,19 +38,6 @@ describe("groupTasks", () => {
     expect(groupTasks([task("a", "idle")], seen).seen).toHaveLength(1);
     const later = task("a", "idle", "2026-11-05T11:00:00Z");
     expect(groupTasks([later], seen).review).toHaveLength(1);
-  });
-});
-
-describe("attentionCount", () => {
-  test("counts unseen idle and failed tasks only", () => {
-    const tasks = [
-      task("a", "idle"),
-      task("b", "failed"),
-      task("c", "running"),
-      task("d", "idle"),
-      task("e", "cancelled"),
-    ];
-    expect(attentionCount(tasks, { d: "2026-11-05T10:00:00Z" })).toBe(2);
   });
 });
 

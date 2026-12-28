@@ -175,22 +175,11 @@ function ConsentRequest({ id }: { id: string }) {
     });
   }
 
-  const logoUri = client.logoUri?.startsWith("https://")
-    ? client.logoUri
-    : null;
   const submitting = decision.isPending || decision.isSuccess;
 
   return (
     <ConnectShell>
       <CardHeader className="items-center text-center">
-        {logoUri ? (
-          <img
-            src={logoUri}
-            alt=""
-            referrerPolicy="no-referrer"
-            className="size-12 rounded-md object-contain"
-          />
-        ) : null}
         <CardTitle className="text-xl">
           Connect {client.name} to Atelier?
         </CardTitle>
