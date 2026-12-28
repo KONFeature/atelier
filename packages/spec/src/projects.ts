@@ -1,0 +1,368 @@
+/**
+ * Projects and inbox contract: the wire shapes of `/api/projects`,
+ * `/api/inbox` and `/api/push`, and the JSON columns behind them.
+ */
+import { type Static, Type } from "@sinclair/typebox";
+
+// ── limits ───────────────────────────────────────────────────────────────────
+
+export const PROJECT_LIMITS = {
+  promptChars: 200_000,
+  attachments: 5,
+  attachmentBytes: 5 * 1024 * 1024,
+  checks: 10,
+  commandChars: 1_000,
+  parallelSessions: 3,
+  /** Shortest time between two runs of a mission. */
+  missionMinMinutes: 15,
+  missionMaxAttempts: 100,
+} as const;
+
+// ── shared pieces ────────────────────────────────────────────────────────────
+
+/** Who did something. */
+export type Actor =
+  | { kind: "user"; userId: string }
+  | { kind: "agent"; taskId: string }
+  | { kind: "coordinator" }
+  | { kind: "supervisor" };
+
+export type TaskRole = "solo" | "explore" | "build" | "review";
+
+export type ProjectMode = "solo" | "coordinated";
+export type ProjectLifecycle = "active" | "done" | "failed" | "stopped";
+export type ProjectPhase = "explore" | "decide" | "build" | "review";
+
+/** What a person sees. The last three are the stored lifecycle; the others
+ * are computed from the sandbox, the sessions and the open items. */
+export type ProjectStatus =
+  | "starting"
+  | "running"
+  | "waiting"
+  | "scheduled"
+  | "idle"
+  | "done"
+  | "failed"
+  | "stopped";
+
+/** Commands a person approved. They run in the sandbox. */
+export const ProjectChecksSchema = Type.Object({
+  /** Run in every new worktree, before an agent starts there. */
+  setup: Type.Optional(
+    Type.String({ minLength: 1, maxLength: PROJECT_LIMITS.commandChars }),
+  ),
+  /** All must exit 0 for the work to count as done. */
+  commands: Type.Array(
+    Type.String({ minLength: 1, maxLength: PROJECT_LIMITS.commandChars }),
+    { maxItems: PROJECT_LIMITS.checks },
+  ),
+});
+export type ProjectChecks = Static<typeof ProjectChecksSchema>;
+
+export const ProjectMissionSchema = Type.Object({
+  trigger: Type.Union([
+    Type.Object({
+      kind: Type.Literal("cron"),
+      expression: Type.String({ minLength: 1, maxLength: 100 }),
+    }),
+    Type.Object({
+      kind: Type.Literal("after-run"),
+      delayMinutes: Type.Integer({
+        minimum: PROJECT_LIMITS.missionMinMinutes,
+      }),
+    }),
+  ]),
+  /** A command printing one number on its last line. */
+  measure: Type.Optional(
+    Type.Object({
+      command: Type.String({
+        minLength: 1,
+        maxLength: PROJECT_LIMITS.commandChars,
+      }),
+      better: Type.Union([Type.Literal("lower"), Type.Literal("higher")]),
+      target: Type.Optional(Type.Number()),
+    }),
+  ),
+  maxAttempts: Type.Integer({
+    minimum: 1,
+    maximum: PROJECT_LIMITS.missionMaxAttempts,
+  }),
+});
+export type ProjectMission = Static<typeof ProjectMissionSchema>;
+
+/** One input of a question. */
+export interface QuestionField {
+  /** The key the answer is given under. */
+  key: string;
+  label: string;
+  type: "text" | "boolean" | "select" | "multiselect";
+  /** For `select` and `multiselect`. */
+  options?: { value: string; label: string }[];
+  required?: boolean;
+}
+
+/** Field key to value. */
+export const QuestionAnswerSchema = Type.Record(
+  Type.String({ maxLength: 200 }),
+  Type.Union([
+    Type.String({ maxLength: 20_000 }),
+    Type.Boolean(),
+    Type.Array(Type.String({ maxLength: 2_000 }), { maxItems: 50 }),
+  ]),
+);
+export type QuestionAnswer = Static<typeof QuestionAnswerSchema>;
+
+// ── inbox ────────────────────────────────────────────────────────────────────
+
+export type InboxKind = "question" | "review" | "result" | "failure";
+export type InboxStatus = "open" | "answered" | "dismissed" | "resolved";
+
+export interface PullRequestView {
+  url: string;
+  number: number;
+  state: "open" | "merged" | "closed";
+  checks: "pending" | "passing" | "failing" | "none";
+}
+
+/** What an item needs to be handled without opening the sandbox. */
+export interface InboxDetails {
+  /** `question`: what to fill in. */
+  fields?: QuestionField[];
+  /** `review`: the proposals to pick from. */
+  options?: { id: string; label: string; recommended?: boolean }[];
+  /** `review` of a brief: the commands approving it puts in force. */
+  proposedChecks?: ProjectChecks;
+  branch?: string;
+  headSha?: string;
+  diffStat?: string;
+  pullRequest?: PullRequestView;
+  /** Checks run in the sandbox: information, never proof. */
+  checksPassed?: boolean;
+  costUsd?: number | null;
+  /** A merge fix changed tests another session wrote. */
+  editedOthersTests?: string[];
+}
+
+export interface InboxItemView {
+  id: string;
+  kind: InboxKind;
+  status: InboxStatus;
+  revision: number;
+  title: string;
+  /** Markdown written by an agent: untrusted. */
+  body: string;
+  details: InboxDetails;
+  ownerId: string;
+  ownerName: string;
+  orgId: string;
+  projectId?: string;
+  projectTitle?: string;
+  taskId?: string;
+  sandboxId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const InboxAnswerSchema = Type.Union([
+  /** `question`. */
+  Type.Object({
+    kind: Type.Literal("fields"),
+    values: QuestionAnswerSchema,
+  }),
+  /** `review`: pick an option, or approve when there are none. */
+  Type.Object({
+    kind: Type.Literal("approve"),
+    optionId: Type.Optional(Type.String({ maxLength: 100 })),
+    note: Type.Optional(Type.String({ maxLength: 20_000 })),
+  }),
+  /** `review`: send it back. */
+  Type.Object({
+    kind: Type.Literal("revise"),
+    comments: Type.Array(
+      Type.Object({
+        quote: Type.Optional(Type.String({ maxLength: 2_000 })),
+        text: Type.String({ minLength: 1, maxLength: 20_000 }),
+      }),
+      { minItems: 1, maxItems: 50 },
+    ),
+  }),
+  /** `result`, `failure`, or any question: say something to the session. */
+  Type.Object({
+    kind: Type.Literal("message"),
+    text: Type.String({ minLength: 1, maxLength: PROJECT_LIMITS.promptChars }),
+  }),
+]);
+export type InboxAnswer = Static<typeof InboxAnswerSchema>;
+
+export const AnswerInboxItemSchema = Type.Object({
+  /** The revision the person saw; an older one is a 409. */
+  revision: Type.Integer({ minimum: 1 }),
+  answer: InboxAnswerSchema,
+});
+export type AnswerInboxItemRequest = Static<typeof AnswerInboxItemSchema>;
+
+// ── projects ─────────────────────────────────────────────────────────────────
+
+export const CreateProjectSchema = Type.Object({
+  prompt: Type.String({
+    minLength: 1,
+    maxLength: PROJECT_LIMITS.promptChars,
+  }),
+  title: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+  /** `go`: one session, right away. `plan`: explore and propose first. */
+  start: Type.Union([Type.Literal("go"), Type.Literal("plan")]),
+  orgId: Type.Optional(Type.String()),
+  repoUrl: Type.Optional(Type.String({ maxLength: 500 })),
+  branch: Type.Optional(Type.String({ maxLength: 250 })),
+  budgetUsd: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+  attachments: Type.Optional(
+    Type.Array(
+      Type.Object({
+        name: Type.String({ minLength: 1, maxLength: 300 }),
+        mediaType: Type.String({ maxLength: 200 }),
+        /** Base64. */
+        content: Type.String({
+          maxLength: Math.ceil((PROJECT_LIMITS.attachmentBytes * 4) / 3) + 4,
+        }),
+      }),
+      { maxItems: PROJECT_LIMITS.attachments },
+    ),
+  ),
+});
+export type CreateProjectRequest = Static<typeof CreateProjectSchema>;
+
+/** Settings only a person may change. */
+export const UpdateProjectSchema = Type.Object({
+  title: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+  checks: Type.Optional(ProjectChecksSchema),
+  budgetUsd: Type.Optional(
+    Type.Union([Type.Number({ exclusiveMinimum: 0 }), Type.Null()]),
+  ),
+  mission: Type.Optional(Type.Union([ProjectMissionSchema, Type.Null()])),
+});
+export type UpdateProjectRequest = Static<typeof UpdateProjectSchema>;
+
+export const ProjectMessageSchema = Type.Object({
+  text: Type.String({ minLength: 1, maxLength: PROJECT_LIMITS.promptChars }),
+  /** A session to talk to; the coordinator (or the solo session) without. */
+  taskId: Type.Optional(Type.String()),
+});
+export type ProjectMessageRequest = Static<typeof ProjectMessageSchema>;
+
+export interface ProjectSessionView {
+  taskId: string;
+  title: string;
+  role: TaskRole;
+  state:
+    | "opening"
+    | "recovering"
+    | "running"
+    | "blocked"
+    | "idle"
+    | "incomplete"
+    | "failed"
+    | "cancelled";
+  branch?: string;
+  /** Builders only. */
+  integration?:
+    | "waiting"
+    | "merging"
+    | "merged"
+    | "conflict"
+    | "check_failed"
+    | "environment";
+  lastReply: string;
+  error?: string;
+  costUsd: number | null;
+  lastActivityAt: string;
+  createdAt: string;
+}
+
+export interface ProjectSummary {
+  id: string;
+  title: string;
+  mode: ProjectMode;
+  status: ProjectStatus;
+  phase?: ProjectPhase;
+  orgId: string;
+  ownerId: string;
+  ownerName: string;
+  repoUrl?: string;
+  sandboxId?: string;
+  openItems: number;
+  /** null when no session reported a cost. */
+  costUsd: number | null;
+  budgetUsd?: number;
+  prUrl?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ProjectEventKind =
+  | "created"
+  /** `data.text`: a person or the coordinator said something. */
+  | "message"
+  | "brief"
+  | "approved"
+  | "decision"
+  | "session_started"
+  | "session_ended"
+  | "integration"
+  | "attempt"
+  | "pull_request"
+  | "budget"
+  | "lifecycle";
+
+export interface ProjectEventView {
+  seq: number;
+  kind: ProjectEventKind;
+  actor: Actor;
+  /** For a `user` actor. */
+  actorName?: string;
+  taskId?: string;
+  data: Record<string, unknown>;
+  at: string;
+}
+
+export interface ProjectDetail extends ProjectSummary {
+  prompt: string;
+  brief: string;
+  plan: string;
+  checks?: ProjectChecks;
+  approvedAt?: string;
+  mission?: ProjectMission;
+  nextRunAt?: string;
+  branch?: string;
+  sessions: ProjectSessionView[];
+  items: InboxItemView[];
+  /** The latest 200, oldest first. */
+  events: ProjectEventView[];
+}
+
+/** What this server can do, so the console hides what it can't. */
+export interface ProjectCapabilities {
+  /** A coordinator model is configured. */
+  coordinated: boolean;
+  push: boolean;
+}
+
+// ── push ─────────────────────────────────────────────────────────────────────
+
+export const PushSubscriptionSchema = Type.Object({
+  endpoint: Type.String({ maxLength: 2_000 }),
+  keys: Type.Object({
+    p256dh: Type.String({ maxLength: 200 }),
+    auth: Type.String({ maxLength: 100 }),
+  }),
+});
+export type PushSubscriptionRequest = Static<typeof PushSubscriptionSchema>;
+
+/** The payload of a push: fixed text, never an agent's. */
+export interface PushPayload {
+  title: string;
+  /** Same-origin path to open. */
+  path: string;
+  /** Replaces an earlier notification with the same tag. */
+  tag: string;
+}

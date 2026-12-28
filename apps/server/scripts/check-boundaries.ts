@@ -11,6 +11,8 @@ import { dirname, relative, resolve } from "node:path";
  *                sessions/, api/, ssh/, harnesses/;
  *   - sessions/  talks to sandboxes only through runtime's barrel: no
  *                control/, api/, ssh/, no runtime internals;
+ *   - projects/  projects and inbox: sessions' barrel only, everything else
+ *                (sandboxes, access, encryption) arrives as callbacks;
  *   - control/   same: no api/, sessions/, ssh/, no runtime internals;
  *   - harnesses/ pure harness definitions + spec merge: imports no other
  *                server module;
@@ -31,7 +33,15 @@ interface Rule {
   reason: string;
 }
 
-const SIBLINGS = ["runtime", "control", "sessions", "api", "ssh", "harnesses"];
+const SIBLINGS = [
+  "runtime",
+  "control",
+  "sessions",
+  "projects",
+  "api",
+  "ssh",
+  "harnesses",
+];
 const dir = (...names: string[]) => new RegExp(`^(?:${names.join("|")})/`);
 /** A file nested inside a runtime sub-folder: runtime/<dir>/<file>. */
 const RUNTIME_INTERNALS = /^runtime\/[^/]+\/[^/]+/;
@@ -39,20 +49,32 @@ const RUNTIME_INTERNALS = /^runtime\/[^/]+\/[^/]+/;
 const RULES: Rule[] = [
   {
     from: "runtime/",
-    forbidden: [dir("control", "sessions", "api", "ssh", "harnesses")],
+    forbidden: [
+      dir("control", "sessions", "projects", "api", "ssh", "harnesses"),
+    ],
     reason: "runtime/ must compile without the other server modules",
   },
   {
     from: "sessions/",
-    forbidden: [dir("control", "api", "ssh"), RUNTIME_INTERNALS],
+    forbidden: [dir("control", "projects", "api", "ssh"), RUNTIME_INTERNALS],
     reason:
       "sessions/ talks to sandboxes only through the runtime API — import " +
       "runtime/'s barrel (../runtime/index.ts), not its internals, and " +
       "never control/",
   },
   {
+    from: "projects/",
+    forbidden: [
+      dir("runtime", "control", "api", "ssh", "harnesses"),
+      /^sessions\/(?!index\.ts$)/,
+    ],
+    reason:
+      "projects/ imports sessions/'s barrel only; sandboxes, access and " +
+      "encryption are injected by api/container.ts",
+  },
+  {
     from: "control/",
-    forbidden: [dir("api", "sessions", "ssh"), RUNTIME_INTERNALS],
+    forbidden: [dir("api", "sessions", "projects", "ssh"), RUNTIME_INTERNALS],
     reason:
       "control/ imports runtime/'s interface (index), never its internals, " +
       "and nothing above it",
@@ -60,7 +82,7 @@ const RULES: Rule[] = [
   {
     from: "harnesses/",
     forbidden: [
-      dir("runtime", "control", "sessions", "api", "ssh", "config", "shared"),
+      dir(...SIBLINGS.filter((s) => s !== "harnesses"), "config", "shared"),
     ],
     reason: "harnesses/ is a leaf: it imports no other server module",
   },

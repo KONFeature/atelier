@@ -233,6 +233,7 @@ export function createSessionsRoutes(container: ServerContainer) {
               t.Literal("idle"),
               t.Literal("failed"),
               t.Literal("cancelled"),
+              t.Literal("incomplete"),
             ]),
           ),
           limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),

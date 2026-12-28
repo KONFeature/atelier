@@ -88,7 +88,18 @@ const STORED_REPLY_CHARS = 8_000;
  * fails the next turn fast). Only `closed` is terminal. */
 type TaskStatus = StoredTaskStatus | "closed";
 
-type TurnStatus = "running" | "completed" | "failed" | "cancelled";
+type TurnStatus =
+  | "running"
+  | "completed"
+  /** Stopped before its work was done (`max_tokens`, a refusal). */
+  | "incomplete"
+  | "failed"
+  | "cancelled";
+
+function turnStatusOf(stopReason: string): TurnStatus {
+  if (stopReason === "end_turn") return "completed";
+  return stopReason === "cancelled" ? "cancelled" : "incomplete";
+}
 
 interface TaskToolCallView {
   id: string;
@@ -510,7 +521,7 @@ export class AgentTaskService {
       if (!task.handle) throw new Error("the task's agent session is closed");
       const response = await task.handle.prompt(turn.prompt);
       turn.stopReason = response.stopReason;
-      status = response.stopReason === "cancelled" ? "cancelled" : "completed";
+      status = turnStatusOf(response.stopReason);
     } catch (err) {
       status = "failed";
       turn.error = errorMessage(err);
@@ -659,6 +670,8 @@ export class AgentTaskService {
         return "failed";
       case "cancelled":
         return "cancelled";
+      case "incomplete":
+        return "incomplete";
       case "completed":
         return "idle";
     }

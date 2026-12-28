@@ -70,7 +70,13 @@ const waitSecondsSchema = z
       "immediately).",
   );
 
-const statusSchema = z.enum(["running", "idle", "failed", "cancelled"]);
+const statusSchema = z.enum([
+  "running",
+  "idle",
+  "incomplete",
+  "failed",
+  "cancelled",
+]);
 
 function clip(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max)}…` : value;
@@ -224,6 +230,13 @@ function turnTaskSource(
         }
         case "completed":
           return { ...base, status: "completed", result: text(taskView(view)) };
+        case "incomplete":
+          return {
+            ...base,
+            status: "completed",
+            ...(turn.stopReason ? { statusMessage: turn.stopReason } : {}),
+            result: text(taskView(view)),
+          };
         case "failed":
           // The turn is the tool's work: a failed one is a tool error.
           return {

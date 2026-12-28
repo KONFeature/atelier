@@ -1,0 +1,126 @@
+/**
+ * What projects/ needs from sessions/. `AgentTaskService` implements it. No
+ * method checks access: the caller does, and passes who acted.
+ */
+import type {
+  Actor,
+  QuestionAnswer,
+  QuestionField,
+  TaskRole,
+} from "@atelier/spec";
+import type { TaskResult } from "./task.store.ts";
+
+export type TaskState =
+  | "opening"
+  /** A turn was running when the server restarted; being picked up. */
+  | "recovering"
+  | "running"
+  /** The turn is held open by a question. */
+  | "blocked"
+  | "idle"
+  /** The turn stopped before its work was done (`max_tokens`, a refusal). */
+  | "incomplete"
+  | "failed"
+  | "cancelled";
+
+export interface TaskSnapshot {
+  taskId: string;
+  projectId?: string;
+  ownerId: string;
+  sandboxId: string;
+  role?: TaskRole;
+  branch?: string;
+  cwd: string;
+  title: string;
+  source: "mcp" | "console" | "project";
+  state: TaskState;
+  /** Turns so far, the current one included. */
+  turnCount: number;
+  lastReply: string;
+  lastError?: string;
+  result?: TaskResult;
+  /** null = the agent didn't report one. */
+  costUsd: number | null;
+  /** Last update from the agent, of any kind; reads never move it. */
+  lastActivityAt: string;
+  createdAt: string;
+}
+
+export interface StartTaskInput {
+  /** Chosen and stored by the caller: the same id never starts twice. */
+  taskId: string;
+  projectId: string;
+  ownerId: string;
+  sandboxId: string;
+  role: TaskRole;
+  /** Must exist in the sandbox. */
+  cwd: string;
+  branch?: string;
+  title: string;
+  prompt: string;
+}
+
+export interface TaskQuestion {
+  questionId: string;
+  taskId: string;
+  turn: number;
+  /** Untrusted agent text. */
+  text: string;
+  fields: QuestionField[];
+  /** `holding`: the turn waits. `released`: it no longer does, and an answer
+   * arrives as a message. Both are open. */
+  status: "holding" | "released" | "answered" | "withdrawn";
+  askedAt: string;
+}
+
+export interface MessageInput {
+  /** Idempotency key: a repeat changes nothing. */
+  messageId: string;
+  taskId: string;
+  text: string;
+  actor: Actor;
+  /** `external` text (a PR comment) is wrapped and marked as data. */
+  trust: "instruction" | "external";
+}
+
+export type Delivery = "in_turn" | "steered" | "prompted" | "queued";
+
+export interface TaskFilter {
+  projectId?: string;
+  sandboxId?: string;
+}
+
+export interface ProjectTasks {
+  /** Pick up the turns a restart interrupted. Call once, after `onChange`
+   * listeners are attached. */
+  recover(): Promise<void>;
+  /** A turn is opening, recovering, running or blocked. For the idle reaper. */
+  isBusy(sandboxId: string): boolean;
+
+  /** Resolves once the task is stored and its first turn began. */
+  start(input: StartTaskInput): Promise<TaskSnapshot>;
+  snapshot(taskId: string): TaskSnapshot | undefined;
+  snapshots(filter: TaskFilter): TaskSnapshot[];
+
+  /** Stored first, then sent: steers a running turn, prompts an idle task, or
+   * waits for the turn to end. Resumes a paused sandbox. */
+  deliver(input: MessageInput): Promise<Delivery>;
+  /** Retry what is still queued; safe to call at any time. */
+  drain(): Promise<void>;
+
+  /** Throws ConflictError once answered or withdrawn. */
+  answer(input: {
+    questionId: string;
+    values: QuestionAnswer;
+    actor: Actor;
+  }): Promise<Delivery>;
+  openQuestions(filter: TaskFilter): TaskQuestion[];
+
+  cancelTurn(taskId: string): Promise<void>;
+  /** The only way a project's task is deleted. */
+  forget(taskId: string): Promise<void>;
+
+  /** A task or one of its questions changed. A hint, may repeat: read the
+   * snapshot. Returns the unsubscribe function. */
+  onChange(listener: (taskId: string) => void): () => void;
+}

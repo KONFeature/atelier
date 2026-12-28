@@ -27,7 +27,7 @@ const TASK_POLL_MS = 5_000;
 /** The agent's task, as `send_prompt` and `get_task` return it. */
 interface Task {
   taskId: string;
-  status: "running" | "idle" | "failed" | "cancelled";
+  status: "running" | "idle" | "incomplete" | "failed" | "cancelled";
   turn: {
     reply?: string;
     error?: string;

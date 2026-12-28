@@ -3,12 +3,27 @@
  * service keeps live state (open session, transcript) in memory and writes
  * the durable part through this store, so a restart brings tasks back parked.
  */
-import { and, desc, eq, inArray, lt, type SQL } from "drizzle-orm";
+import type { TaskRole } from "@atelier/spec";
+import { and, desc, eq, inArray, isNull, lt, type SQL } from "drizzle-orm";
 import { getDatabase } from "../shared/lib/db.ts";
 import { agentTasks } from "./db/schema.ts";
 
 /** A task's status. `closed` is never stored: closing deletes the row. */
-export type StoredTaskStatus = "running" | "idle" | "failed" | "cancelled";
+export type StoredTaskStatus =
+  | "running"
+  | "idle"
+  | "incomplete"
+  | "failed"
+  | "cancelled";
+
+/** What a restarted server needs to pick a running turn up again. */
+export interface PendingTurn {
+  /** The wire id of the `session/prompt` request still to be answered. */
+  requestId: string;
+  /** The acp process run it was sent to. */
+  run?: { pid: number; startedAt: string };
+  startedAt: string;
+}
 
 /** Git state of the sandbox's working directory at the end of a turn. Every
  * field is best effort: absent when git said nothing. */
@@ -31,7 +46,7 @@ export interface StoredTask {
   harness: string;
   status: StoredTaskStatus;
   title: string;
-  source: "mcp" | "console";
+  source: "mcp" | "console" | "project";
   turnCount: number;
   lastPrompt: string;
   lastReply: string;
@@ -39,6 +54,12 @@ export interface StoredTask {
   result?: TaskResult;
   createdAt: string;
   updatedAt: string;
+  projectId?: string;
+  role?: TaskRole;
+  branch?: string;
+  lastActivityAt?: string;
+  costUsd?: number;
+  pendingTurn?: PendingTurn;
 }
 
 export interface TaskListFilter {
@@ -58,7 +79,7 @@ export interface TaskStore {
   /** Tasks left `running` by a previous process cannot be running: mark
    * them failed. */
   failInterrupted(message: string): void;
-  /** Forget tasks last touched before `beforeIso`. */
+  /** Forget tasks last touched before `beforeIso`, except a project's. */
   deleteUpdatedBefore(beforeIso: string): void;
 }
 
@@ -69,17 +90,43 @@ function toRow(task: StoredTask): Row {
     ...task,
     lastError: task.lastError ?? null,
     result: task.result ? JSON.stringify(task.result) : null,
+    projectId: task.projectId ?? null,
+    role: task.role ?? null,
+    branch: task.branch ?? null,
+    lastActivityAt: task.lastActivityAt ?? null,
+    costUsd: task.costUsd ?? null,
+    pendingTurn: task.pendingTurn ? JSON.stringify(task.pendingTurn) : null,
   };
 }
 
 function fromRow(row: Row): StoredTask {
-  const { lastError, result, status, source, ...rest } = row;
+  const {
+    lastError,
+    result,
+    status,
+    source,
+    projectId,
+    role,
+    branch,
+    lastActivityAt,
+    costUsd,
+    pendingTurn,
+    ...rest
+  } = row;
   return {
     ...rest,
     status: status as StoredTaskStatus,
     source: source as StoredTask["source"],
     ...(lastError !== null && { lastError }),
     ...(result !== null && { result: JSON.parse(result) as TaskResult }),
+    ...(projectId !== null && { projectId }),
+    ...(role !== null && { role: role as TaskRole }),
+    ...(branch !== null && { branch }),
+    ...(lastActivityAt !== null && { lastActivityAt }),
+    ...(costUsd !== null && { costUsd }),
+    ...(pendingTurn !== null && {
+      pendingTurn: JSON.parse(pendingTurn) as PendingTurn,
+    }),
   };
 }
 
@@ -135,7 +182,9 @@ export class DrizzleTaskStore implements TaskStore {
   deleteUpdatedBefore(beforeIso: string): void {
     getDatabase()
       .delete(agentTasks)
-      .where(lt(agentTasks.updatedAt, beforeIso))
+      .where(
+        and(lt(agentTasks.updatedAt, beforeIso), isNull(agentTasks.projectId)),
+      )
       .run();
   }
 }
