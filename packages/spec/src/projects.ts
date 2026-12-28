@@ -121,7 +121,8 @@ export interface PullRequestView {
   url: string;
   number: number;
   state: "open" | "merged" | "closed";
-  checks: "pending" | "passing" | "failing" | "none";
+  /** `unknown`: the owner's token can't read them. */
+  checks: "pending" | "passing" | "failing" | "none" | "unknown";
 }
 
 /** What an item needs to be handled without opening the sandbox. */
@@ -273,6 +274,8 @@ export interface ProjectSessionView {
     | "environment";
   lastReply: string;
   error?: string;
+  /** Messages the agent hasn't got yet. */
+  queuedMessages: number;
   costUsd: number | null;
   lastActivityAt: string;
   createdAt: string;
@@ -345,6 +348,8 @@ export interface ProjectCapabilities {
   /** A coordinator model is configured. */
   coordinated: boolean;
   push: boolean;
+  /** Sandbox tools and previews live on its subdomains. */
+  sandboxDomain: string;
 }
 
 // ── push ─────────────────────────────────────────────────────────────────────
