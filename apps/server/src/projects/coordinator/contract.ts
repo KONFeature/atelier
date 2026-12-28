@@ -1,0 +1,101 @@
+/**
+ * The seam between the coordinator's model loop and the project it runs. The
+ * loop knows no project, org or owner id: `CoordinatorActions` are bound to
+ * one project and enforce every rule themselves.
+ */
+import type { ProjectChecks, ProjectPhase, TaskRole } from "@atelier/spec";
+import type { TaskState } from "../../sessions/index.ts";
+import type { ProjectEvent } from "../project.store.ts";
+
+/** Set by the deployment only: a sandbox can read any secret of its org. */
+export interface CoordinatorSettings {
+  baseUrl: string;
+  api: "anthropic-messages" | "openai-completions" | "openai-responses";
+  model: string;
+  apiKey: string;
+  /** Dollars per million tokens. Without them the cost of a run is unknown. */
+  prices?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+}
+
+/** What a run knows, rebuilt from the database each time. */
+export interface CoordinatorContext {
+  /** What the person asked for. */
+  prompt: string;
+  brief: string;
+  plan: string;
+  phase: ProjectPhase;
+  /** A person approved `brief` and `checks`. */
+  approved: boolean;
+  checks?: ProjectChecks;
+  /** Oldest first. Those after `cursor` are new since the last run. */
+  events: ProjectEvent[];
+  cursor: number;
+  sessions: CoordinatorSession[];
+  /** What a person still has to answer, by title. */
+  waitingOn: string[];
+  budgetUsd: number | null;
+  spentUsd: number | null;
+}
+
+export interface CoordinatorSession {
+  sessionId: string;
+  role: TaskRole;
+  title: string;
+  state: TaskState;
+  /** Builders: where their work stands. */
+  integration?: string;
+  /** Untrusted agent text: the end of its last report. */
+  lastReply: string;
+}
+
+/** `text` goes to the model. A refusal is thrown, and its message goes too. */
+export interface ActionResult {
+  text: string;
+  /** The run stops here: the project now waits for a person. */
+  ends?: boolean;
+}
+
+export interface CoordinatorActions {
+  startSession(input: {
+    role: "explore" | "build" | "review";
+    title: string;
+    prompt: string;
+  }): Promise<ActionResult>;
+  messageSession(input: {
+    sessionId: string;
+    text: string;
+  }): Promise<ActionResult>;
+  stopSession(input: { sessionId: string }): Promise<ActionResult>;
+  readSession(input: { sessionId: string }): Promise<ActionResult>;
+  askHuman(input: {
+    question: string;
+    /** Markdown: a proposal to read before choosing. */
+    document?: string;
+    options?: { label: string; recommended?: boolean }[];
+  }): Promise<ActionResult>;
+  /** A new brief or new checks need a person's approval; the plan doesn't. */
+  updateBrief(input: {
+    brief?: string;
+    plan?: string;
+    proposedChecks?: ProjectChecks;
+  }): Promise<ActionResult>;
+  finish(input: { summary: string }): Promise<ActionResult>;
+}
+
+export interface CoordinatorRun {
+  outcome: "ended" | "stopped" | "turn_cap" | "aborted" | "error";
+  costUsd: number | null;
+  error?: string;
+}
+
+/** Never rejects. */
+export type RunCoordinator = (
+  context: CoordinatorContext,
+  actions: CoordinatorActions,
+  signal: AbortSignal,
+) => Promise<CoordinatorRun>;
