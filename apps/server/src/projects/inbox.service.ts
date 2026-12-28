@@ -1,0 +1,380 @@
+/**
+ * The inbox: items follow the state of a session (`sync`), and people answer,
+ * claim or dismiss them. Callers check access and who may answer.
+ */
+import type {
+  AnswerInboxItemRequest,
+  InboxItemView,
+  InboxKind,
+} from "@atelier/spec";
+import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from "../shared/errors.ts";
+import { createChildLogger } from "../shared/lib/logger.ts";
+import { answerId, type Deliveries, type Delivery } from "./deliveries.ts";
+import type { Hints } from "./hints.ts";
+import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
+import { checkAnswer, titleOf } from "./launch.ts";
+import {
+  type Project,
+  type ProjectStore,
+  transaction,
+} from "./project.store.ts";
+import type { ProjectSandboxes } from "./sandboxes.ts";
+import { assertCanWork, isBusy } from "./status.ts";
+
+const log = createChildLogger("inbox");
+
+/** Starts the dedupe key of items that hold a person's undelivered text: only
+ * a person closes those. */
+const UNDELIVERED = "undelivered:";
+
+/** Fixed text: a push never carries an agent's words. */
+const PUSH_TITLES: Record<InboxKind, string> = {
+  question: "A session has a question for you",
+  review: "A proposal is waiting for you",
+  result: "A session finished",
+  failure: "A session needs you",
+};
+
+/** The item about how one turn ended: at most one of each per turn. */
+export function turnItemId(
+  task: Pick<TaskSnapshot, "taskId" | "turnCount">,
+  kind: "result" | "failure",
+): string {
+  return `itm_${task.taskId}_${task.turnCount}_${kind}`;
+}
+
+export interface InboxServiceDeps {
+  tasks: ProjectTasks;
+  projects: ProjectStore;
+  inbox: InboxStore;
+  sandboxes: Pick<ProjectSandboxes, "orgOf">;
+  deliveries: Deliveries;
+  hints: Hints;
+  inOrg: (orgId: string, userId: string) => boolean;
+  userName: (userId: string) => string;
+  notify: (
+    userIds: string[],
+    payload: { title: string; path: string; tag: string },
+  ) => Promise<void>;
+}
+
+export class InboxService {
+  constructor(private readonly deps: InboxServiceDeps) {}
+
+  // ── reads ────────────────────────────────────────────────────────────────
+
+  get(id: string): InboxItem | undefined {
+    return this.deps.inbox.get(id);
+  }
+
+  open(filter?: { ownerId?: string; projectId?: string }): InboxItem[] {
+    return this.deps.inbox.open(filter);
+  }
+
+  /** Whose item it is, whoever claimed it: access follows this. Only the org
+   * is left once a session outside any project is gone. */
+  origin(item: Pick<InboxItem, "projectId" | "taskId" | "orgId">): {
+    ownerId: string;
+    orgId: string;
+  } {
+    const { projects, tasks } = this.deps;
+    const source = item.projectId
+      ? projects.get(item.projectId)
+      : item.taskId
+        ? tasks.snapshot(item.taskId)
+        : undefined;
+    return { ownerId: source?.ownerId ?? "", orgId: item.orgId };
+  }
+
+  view(item: InboxItem): InboxItemView {
+    const { projects, tasks, userName } = this.deps;
+    const project = item.projectId ? projects.get(item.projectId) : undefined;
+    const sandboxId =
+      project?.sandboxId ??
+      (item.taskId ? tasks.snapshot(item.taskId)?.sandboxId : undefined);
+    return {
+      id: item.id,
+      kind: item.kind,
+      status: item.status,
+      revision: item.revision,
+      title: item.title,
+      body: item.body,
+      details: item.details,
+      ownerId: item.ownerId,
+      ownerName: userName(item.ownerId),
+      orgId: item.orgId,
+      ...(project && { projectId: project.id, projectTitle: project.title }),
+      ...(item.taskId && { taskId: item.taskId }),
+      ...(sandboxId && { sandboxId }),
+      createdAt: item.createdAt,
+      updatedAt: item.updatedAt,
+    };
+  }
+
+  // ── items follow sessions ────────────────────────────────────────────────
+
+  /** Make the open items of a session match its state. */
+  sync(task: TaskSnapshot, project?: Project): void {
+    const { inbox, projects, tasks, sandboxes } = this.deps;
+    const orgId = project?.orgId ?? sandboxes.orgOf(task.sandboxId);
+    // Nobody can follow up on a session whose sandbox is gone.
+    if (orgId === undefined) {
+      this.resolve({ taskId: task.taskId });
+      return;
+    }
+    const base = {
+      orgId,
+      ownerId: project?.ownerId ?? task.ownerId,
+      projectId: project?.id ?? null,
+      taskId: task.taskId,
+    };
+    const questions = tasks
+      .openQuestions({ sandboxId: task.sandboxId })
+      .filter((q) => q.taskId === task.taskId);
+    const wanted: NewItem[] = questions.map((q) => ({
+      ...base,
+      id: `itm_${q.questionId}`,
+      questionId: q.questionId,
+      kind: "question",
+      dedupeKey: `question:${q.questionId}`,
+      title: titleOf(q.text, "Question"),
+      body: q.text,
+      details: { fields: q.fields },
+    }));
+    const ended = this.turnItem(task, project);
+    // A turn that ended to wait for an answer has nothing else to say, not
+    // even once the answer is on its way: its item is stored closed.
+    const asked = questions.some((q) => {
+      if (q.turn !== task.turnCount - 1) return false;
+      const status = inbox.get(`itm_${q.questionId}`)?.status;
+      return status !== "answered" && status !== "dismissed";
+    });
+    const silent = asked && ended && { ...base, questionId: null, ...ended };
+    if (ended && !asked) wanted.push({ ...base, questionId: null, ...ended });
+    const keep = new Set([
+      ...questions.map((q) => `itm_${q.questionId}`),
+      turnItemId(task, "result"),
+      turnItemId(task, "failure"),
+    ]);
+    const { stale, created, touched } = transaction(() => {
+      const stale = this.closeOpen(
+        { taskId: task.taskId },
+        (item) => !keep.has(item.id),
+      );
+      if (silent && inbox.put(silent) === "created") {
+        inbox.close(silent.id, "resolved");
+      }
+      const outcomes = wanted.map((item) => ({ item, was: inbox.put(item) }));
+      if (project && !isBusy(task) && task.turnCount > 0) {
+        projects.addEvent(project.id, {
+          kind: "session_ended",
+          actor: { kind: "agent", taskId: task.taskId },
+          taskId: task.taskId,
+          data: { state: task.state, costUsd: task.costUsd },
+          key: `ended:${task.taskId}:${task.turnCount}`,
+        });
+      }
+      return {
+        stale,
+        created: outcomes.filter((o) => o.was === "created").map((o) => o.item),
+        touched: outcomes
+          .filter((o) => o.was !== "unchanged")
+          .map((o) => o.item),
+      };
+    });
+    for (const item of [...stale, ...touched]) this.changed(item);
+    for (const item of created) this.push(item);
+  }
+
+  /** Close the open items of a session that no longer exists. */
+  resolve(filter: { taskId: string }): void {
+    for (const item of this.closeOpen(filter)) this.changed(item);
+  }
+
+  /** For use in a transaction: call `changed` on what it returns after. */
+  closeOpen(
+    filter: { taskId?: string; projectId?: string },
+    which: (item: InboxItem) => boolean = () => true,
+  ): InboxItem[] {
+    const { inbox } = this.deps;
+    return inbox
+      .open(filter)
+      .filter(
+        (item) =>
+          !item.dedupeKey.startsWith(UNDELIVERED) &&
+          which(item) &&
+          inbox.close(item.id, "resolved"),
+      );
+  }
+
+  /** Give a person back the text a session refused. */
+  undelivered(delivery: Delivery, reason: string): void {
+    const { inbox, projects } = this.deps;
+    if (!("text" in delivery) || delivery.actor.kind !== "user") return;
+    const { id, taskId, projectId, orgId, actor, text } = delivery;
+    if (projectId && !projects.get(projectId)) return;
+    const item: NewItem = {
+      id: `itm_${id}`,
+      orgId,
+      ownerId: actor.userId,
+      projectId,
+      taskId,
+      questionId: null,
+      kind: "failure",
+      dedupeKey: `${UNDELIVERED}${id}`,
+      title: "Your message wasn't delivered",
+      body: `${reason}\n\nYou wrote:\n\n${text}`,
+      details: {},
+    };
+    if (inbox.put(item) === "created") this.announce(item);
+  }
+
+  /** After the transaction that wrote it. */
+  announce(item: NewItem): void {
+    this.changed(item);
+    this.push(item);
+  }
+
+  private turnItem(
+    task: TaskSnapshot,
+    project?: Project,
+  ):
+    | Pick<NewItem, "id" | "kind" | "dedupeKey" | "title" | "body" | "details">
+    | undefined {
+    const title = project?.title ?? task.title;
+    const { branch, headSha, diffStat } = task.result ?? {};
+    const details = { branch, headSha, diffStat, costUsd: task.costUsd };
+    if (task.state === "idle" && task.turnCount > 0) {
+      return {
+        id: turnItemId(task, "result"),
+        kind: "result",
+        dedupeKey: `result:${project?.id ?? task.taskId}`,
+        title,
+        body: task.lastReply,
+        details,
+      };
+    }
+    if (task.state !== "failed" && task.state !== "incomplete") return;
+    return {
+      id: turnItemId(task, "failure"),
+      kind: "failure",
+      dedupeKey: `failure:${task.taskId}`,
+      title,
+      body:
+        task.state === "failed"
+          ? (task.lastError ?? "The session failed.")
+          : `The session stopped before it was done.\n\n${task.lastReply}`,
+      details,
+    };
+  }
+
+  /** After the transaction that wrote it. */
+  changed(
+    item: Pick<InboxItem, "id" | "projectId" | "taskId" | "orgId">,
+  ): void {
+    this.deps.hints.emit("inbox", { id: item.id, ...this.origin(item) });
+  }
+
+  /** Only for projects: tasks started over MCP don't push. */
+  private push(item: NewItem): void {
+    if (!item.projectId || !this.deps.inOrg(item.orgId, item.ownerId)) return;
+    this.deps
+      .notify([item.ownerId], {
+        title: PUSH_TITLES[item.kind],
+        path: `/inbox/${item.id}`,
+        tag: item.dedupeKey,
+      })
+      .catch((err) => log.warn({ itemId: item.id, err }, "Push failed"));
+  }
+
+  // ── what people do ───────────────────────────────────────────────────────
+
+  answer(
+    item: InboxItem,
+    { revision, answer }: AnswerInboxItemRequest,
+    userId: string,
+  ): void {
+    const { inbox, projects, tasks, deliveries, inOrg } = this.deps;
+    const stale = new ConflictError(
+      "This item was answered, closed or changed since you opened it",
+    );
+    if (item.status !== "open" || item.revision !== revision) throw stale;
+    const project = item.projectId ? projects.get(item.projectId) : undefined;
+    const task = item.taskId ? tasks.snapshot(item.taskId) : undefined;
+    if (!task) throw new ConflictError("There is no session to answer");
+    if (project) assertCanWork(project, tasks, inOrg);
+    else if (!inOrg(item.orgId, task.ownerId)) {
+      throw new ConflictError(
+        "The session's owner is no longer in the organization",
+      );
+    }
+    const { questionId } = item;
+    const actor = { kind: "user" as const, userId };
+    const base = {
+      id: answerId(item.id),
+      taskId: task.taskId,
+      projectId: item.projectId,
+      orgId: item.orgId,
+      actor,
+    };
+    let delivery: Parameters<Deliveries["send"]>[0];
+    if (answer.kind === "fields" && questionId) {
+      const question = tasks
+        .openQuestions({ sandboxId: task.sandboxId })
+        .find((q) => q.questionId === questionId);
+      if (!question) {
+        if (inbox.close(item.id, "resolved")) this.changed(item);
+        throw stale;
+      }
+      checkAnswer(question.fields, answer.values);
+      delivery = { ...base, questionId, values: answer.values };
+    } else if (answer.kind === "message") {
+      delivery = { ...base, text: answer.text };
+    } else {
+      throw new ValidationError(`A ${item.kind} doesn't take this answer`);
+    }
+    transaction(() => {
+      if (!inbox.close(item.id, "answered", { userId, answer, revision })) {
+        throw stale;
+      }
+      if (!project) return;
+      projects.addEvent(project.id, {
+        kind: "decision",
+        actor,
+        taskId: task.taskId,
+        data: { itemId: item.id, title: item.title, answer },
+        key: base.id,
+      });
+      projects.update(project.id, { lifecycle: "active" });
+    });
+    this.changed(item);
+    if (project) this.deps.hints.emit("projects", project);
+    void deliveries.send(delivery);
+  }
+
+  /** Take over an item nobody claimed. Its owner may take it back. */
+  claim(item: InboxItem, userId: string): InboxItem {
+    const { inbox } = this.deps;
+    if (item.status === "open" && item.ownerId === userId) return item;
+    const { ownerId } = this.origin(item);
+    const from = ownerId === userId ? item.ownerId : ownerId;
+    if (!inbox.claim(item.id, from, userId)) {
+      throw new ConflictError("Someone else claimed or closed this item");
+    }
+    const claimed = inbox.get(item.id);
+    if (!claimed) throw new NotFoundError("InboxItem", item.id);
+    this.changed(claimed);
+    return claimed;
+  }
+
+  dismiss(item: InboxItem, userId: string): void {
+    if (this.deps.inbox.close(item.id, "dismissed", { userId })) {
+      this.changed(item);
+    }
+  }
+}

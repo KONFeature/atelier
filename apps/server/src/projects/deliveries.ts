@@ -1,0 +1,144 @@
+/**
+ * Hands stored messages and answers to sessions/. What a person said is saved
+ * first (an event or an answered item), so a delivery that fails is retried,
+ * and one a restart lost is found again. Sessions ignore a repeat.
+ */
+import type { Actor, QuestionAnswer } from "@atelier/spec";
+import type { ProjectTasks } from "../sessions/index.ts";
+import { ConflictError, SandboxError } from "../shared/errors.ts";
+import { createChildLogger } from "../shared/lib/logger.ts";
+import type { InboxStore } from "./inbox.store.ts";
+import type { ProjectStore } from "./project.store.ts";
+
+const log = createChildLogger("project-deliveries");
+
+/** How far back a restart looks for what wasn't delivered. */
+const LOOKBACK_MS = 24 * 60 * 60 * 1000;
+
+export type Delivery = {
+  /** The idempotency key. */
+  id: string;
+  taskId: string;
+  projectId: string | null;
+  orgId: string;
+  actor: Actor;
+  /** Queued again at start: it may have arrived before the restart. */
+  restored?: true;
+} & ({ text: string } | { questionId: string; values: QuestionAnswer });
+
+export interface DeliveriesDeps {
+  tasks: ProjectTasks;
+  projects: ProjectStore;
+  inbox: InboxStore;
+  inOrg: (orgId: string, userId: string) => boolean;
+  /** The session will never take it. */
+  onRefused: (delivery: Delivery, reason: string) => void;
+}
+
+export class Deliveries {
+  private readonly pending = new Map<string, Delivery>();
+  private readonly inFlight = new Map<string, Promise<void>>();
+
+  constructor(private readonly deps: DeliveriesDeps) {}
+
+  /** Never rejects. */
+  send(delivery: Delivery): Promise<void> {
+    this.pending.set(delivery.id, delivery);
+    const running = this.inFlight.get(delivery.id);
+    if (running) return running;
+    const run = this.attempt(delivery).finally(() =>
+      this.inFlight.delete(delivery.id),
+    );
+    this.inFlight.set(delivery.id, run);
+    return run;
+  }
+
+  retry(): void {
+    for (const delivery of this.pending.values()) void this.send(delivery);
+  }
+
+  /** Queue again what an earlier process may not have handed over. */
+  restore(): void {
+    const since = new Date(Date.now() - LOOKBACK_MS).toISOString();
+    for (const event of this.deps.projects.messagesSince(since)) {
+      const project = this.deps.projects.get(event.projectId);
+      if (!project || !event.taskId || !event.key) continue;
+      this.pending.set(event.key, {
+        id: event.key,
+        taskId: event.taskId,
+        projectId: project.id,
+        orgId: project.orgId,
+        actor: event.actor,
+        restored: true,
+        text: String(event.data.text),
+      });
+    }
+    for (const item of this.deps.inbox.answeredSince(since)) {
+      const { answer, taskId, questionId, answeredBy } = item;
+      if (!answer || !taskId || !answeredBy) continue;
+      const base = {
+        id: answerId(item.id),
+        taskId,
+        projectId: item.projectId,
+        orgId: item.orgId,
+        actor: { kind: "user" as const, userId: answeredBy },
+        restored: true as const,
+      };
+      if (answer.kind === "message") {
+        this.pending.set(base.id, { ...base, text: answer.text });
+      } else if (answer.kind === "fields" && questionId) {
+        this.pending.set(base.id, {
+          ...base,
+          questionId,
+          values: answer.values,
+        });
+      }
+    }
+  }
+
+  async settled(): Promise<void> {
+    await Promise.all(this.inFlight.values());
+  }
+
+  private async attempt(delivery: Delivery): Promise<void> {
+    const { tasks, inOrg, onRefused } = this.deps;
+    const { id, taskId, actor } = delivery;
+    try {
+      const task = tasks.snapshot(taskId);
+      if (!task) throw new ConflictError("The session no longer exists");
+      if (!inOrg(delivery.orgId, task.ownerId)) {
+        throw new ConflictError(
+          "The session's owner is no longer in the organization",
+        );
+      }
+      if ("text" in delivery) {
+        await tasks.deliver({
+          messageId: id,
+          taskId,
+          text: delivery.text,
+          actor,
+          trust: "instruction",
+        });
+      } else {
+        const { questionId, values } = delivery;
+        await tasks.answer({ questionId, values, actor });
+      }
+      this.pending.delete(id);
+    } catch (err) {
+      const refused =
+        err instanceof SandboxError &&
+        err.statusCode < 500 &&
+        err.statusCode !== 429;
+      if (refused) this.pending.delete(id);
+      // Most likely it arrived before the restart.
+      if (refused && delivery.restored) return;
+      // A stored message is retried by sessions/ itself (`drain`).
+      log.warn({ id, taskId, err, refused }, "Delivery failed");
+      if (refused) onRefused(delivery, err.message);
+    }
+  }
+}
+
+export function answerId(itemId: string): string {
+  return `answer:${itemId}`;
+}

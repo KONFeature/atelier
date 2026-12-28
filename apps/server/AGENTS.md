@@ -21,6 +21,9 @@ src/
 ├── sessions/   AGENT APP-TIER. ACP client (agent-dispatch, acp-stream) and
 │               persisted agent tasks (task.service, task.store). Uses
 │               runtime's barrel only; never imports control/.
+├── projects/   Work a person launches and follows: projects, the inbox, the
+│               supervisor that moves them forward, web push. Uses sessions'
+│               barrel only; sandboxes and access come in as callbacks.
 ├── harnesses/  Pure harness definitions (opencode, pi) and mergeSpecs. A leaf.
 ├── config/     Config schema (TypeBox), loader, constants. A leaf.
 ├── shared/     Errors, logger, db handle, runtime-config; may reach config/ only.
@@ -53,6 +56,8 @@ Rules in one place: `scripts/check-boundaries.ts`. Run it with
 | MCP routing: 2026-07-28 stateless vs 2025 sessions | `api/mcp/index.ts` |
 | MCP Tasks extension (`tasks/*`, `ServerExtension`) | `api/mcp/task-extension.ts`; job-backed tasks in `api/mcp/job-tasks.ts`; turn tasks in `api/mcp/tools/tasks.ts` |
 | Agent tasks and results | `sessions/task.service.ts`, `sessions/task-result.ts`, `api/sessions.routes.ts` |
+| Turns interrupted by a restart, agent questions, queued messages | `sessions/task.service.ts`, `sessions/task-questions.ts`, `sessions/acp/turn-watch.ts` |
+| Project launch, inbox items, budgets, pull requests, push | `projects/`, `api/app/project-sandboxes.ts`, `api/{projects,inbox,push}.routes.ts` |
 | Secrets resolution at boot | `control/enrichment.ts` (`resolveBootSpec`) |
 | Default org, server admin rule | `control/default-org.ts` |
 | Migrations | `drizzle/` (generate with `bun run db:generate`) |

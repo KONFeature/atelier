@@ -4,7 +4,18 @@
  * (no DI framework).
  */
 import { SANDBOX_ORG_ANNOTATION } from "@atelier/spec";
+import { GitHubPullRequests } from "../control/github-pull-requests.ts";
 import { createControlContainer } from "../control/index.ts";
+import {
+  decryptSecretValueSync,
+  encryptSecretValueSync,
+} from "../control/modules/secret/crypto.ts";
+import {
+  createProjectsContainer,
+  type ProjectsContainer,
+  PullRequests,
+  PushService,
+} from "../projects/index.ts";
 import {
   AgentClient,
   createImageBuilder,
@@ -31,6 +42,7 @@ import {
   bindRuntimeConfig,
   registryUrl,
 } from "../shared/lib/runtime-config.ts";
+import { createProjectSandboxes } from "./app/project-sandboxes.ts";
 import { SandboxOps } from "./app/sandbox-ops.ts";
 import { ToolboxOps } from "./app/toolbox-ops.ts";
 import { WarmPools } from "./app/warm-pools.ts";
@@ -84,7 +96,7 @@ export function createServerContainer() {
     agentClient: agent,
     // sessions/ only sees a callback; the idle rules live in control/.
     onActivity: (sandboxId) => runtime.touch(sandboxId, "agent"),
-    asks: () => false,
+    asks: (sandboxId) => projects.projects.ownsSandbox(sandboxId),
   });
   const sessions = new SessionService({ runtime, dispatch });
   const inOrg = (orgId: string | undefined, userId: string) =>
@@ -105,7 +117,7 @@ export function createServerContainer() {
         runtime.getLabels(sandboxId)?.annotations[SANDBOX_ORG_ANNOTATION],
         ownerId,
       ),
-    projectMayRun: () => true,
+    projectMayRun: (projectId) => projects.projects.mayRun(projectId),
   });
   const terminal = new TerminalService({ agent });
   // The application layer under HTTP and MCP: the only place a request becomes
@@ -180,6 +192,22 @@ export function createServerContainer() {
     credentials: control.gitCredentials,
   });
 
+  const push = new PushService({
+    encrypt: encryptSecretValueSync,
+    decrypt: decryptSecretValueSync,
+  });
+  const projects: ProjectsContainer = createProjectsContainer({
+    tasks,
+    sandboxes: createProjectSandboxes({ runtime, control, sandboxOps }),
+    pullRequests: new PullRequests(
+      (id, request) => runtime.exec(id, request),
+      new GitHubPullRequests(control.gitCredentials),
+    ),
+    inOrg,
+    userName: (id) => control.userService.getById(id)?.username ?? id,
+    notify: (userIds, payload) => push.notify(userIds, payload),
+  });
+
   const serverContainer: ServerContainer = {
     control,
     runtime,
@@ -195,6 +223,8 @@ export function createServerContainer() {
     toolboxOps,
     warmPools,
     gitCredentialRefresh,
+    projects,
+    push,
   };
   return serverContainer;
 }
@@ -214,4 +244,6 @@ export interface ServerContainer {
   toolboxOps: ToolboxOps;
   warmPools: WarmPools;
   gitCredentialRefresh: GitCredentialRefresher;
+  projects: ProjectsContainer;
+  push: PushService;
 }

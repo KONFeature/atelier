@@ -35,6 +35,7 @@ Dockerfile    # multi-target: `server` and `console` images
 | Sandbox lifecycle, backends, prebuilds | `apps/server/src/runtime/` |
 | Identity, orgs, secrets, toolboxes, config keys | `apps/server/src/control/` |
 | Agent tasks and ACP | `apps/server/src/sessions/` |
+| Projects and the inbox | `apps/server/src/projects/` |
 | Harnesses (opencode, pi) | `apps/server/src/harnesses/` |
 | Config schema, loader, env vars | `apps/server/src/config/` |
 | Base images | `apps/server/src/runtime/registry/seeds/` |

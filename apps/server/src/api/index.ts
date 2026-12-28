@@ -12,10 +12,13 @@ import type { ServerContainer } from "./container.ts";
 import { createControlRoutes } from "./control.routes.ts";
 import { apiErrorHandler } from "./error-handler.ts";
 import { healthRoutes } from "./health.routes.ts";
+import { createInboxRoutes } from "./inbox.routes.ts";
 import { longRequests } from "./long-requests.ts";
 import { createMcpRoutes } from "./mcp/index.ts";
 import { createOAuthRoutes } from "./oauth.routes.ts";
 import { createOAuthConsoleRoutes } from "./oauth-console.routes.ts";
+import { createProjectsRoutes } from "./projects.routes.ts";
+import { createPushRoutes } from "./push.routes.ts";
 import { createServiceAccountRoutes } from "./service-accounts.routes.ts";
 import { createSessionsRoutes } from "./sessions.routes.ts";
 import { createV1Routes } from "./v1.routes.ts";
@@ -81,6 +84,9 @@ export function createApp(container: ServerContainer) {
     .use(createControlRoutes(container))
     .use(createServiceAccountRoutes(container))
     .use(createSessionsRoutes(container))
+    .use(createProjectsRoutes(container))
+    .use(createInboxRoutes(container))
+    .use(createPushRoutes(container))
     .use(createMcpRoutes(container))
     .use(createOAuthRoutes(container))
     .use(createOAuthConsoleRoutes(container))
