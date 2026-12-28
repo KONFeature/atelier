@@ -33,6 +33,7 @@ import {
   decideForwardAuth,
   decideWake,
   type ForwardedRequest,
+  isCrossSite,
   isPreviewHost,
   isReturnUrl,
   sandboxIdFromHost,
@@ -152,6 +153,9 @@ export function createAuthRoutes(container: ServerContainer) {
     uri: headers["x-forwarded-uri"],
     method: headers["x-forwarded-method"],
     accept: headers.accept,
+    origin: headers.origin,
+    // Traefik drops the hop-by-hop `Upgrade`, not the key.
+    webSocket: Boolean(headers["sec-websocket-key"] ?? headers.upgrade),
   });
 
   const authRoutes = new Elysia({ prefix: "/auth" })
@@ -402,6 +406,13 @@ export function createAuthRoutes(container: ServerContainer) {
       set.headers["cache-control"] = "no-store";
       if (decision.status === 302) return redirect(decision.location);
       if (decision.status === 200) {
+        if (isCrossSite(forwarded, dashboardUrl, config.domain.baseDomain)) {
+          set.status = 403;
+          return {
+            error: "FORBIDDEN",
+            message: "Cross-origin request refused",
+          };
+        }
         // A tool host of a known sandbox is only for who may access that
         // sandbox (the access rule); a paused one they may reach wakes up.
         // Any other host keeps the plain "signed in" rule.
