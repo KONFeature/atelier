@@ -28,6 +28,7 @@ function harness(config: Record<string, unknown> = {}) {
   const calls: string[] = [];
   const state = {
     work: { turns: 0 },
+    tasksBusy: false,
     jobActive: false,
     opPending: false,
     /** The agent's report, or null for an agent without `/activity`. */
@@ -113,6 +114,7 @@ function harness(config: Record<string, unknown> = {}) {
     runtime: runtime as never,
     jobs: jobs as never,
     dispatch,
+    tasks: { isBusy: () => state.tasksBusy },
     policy,
     warmIds: () => warm,
     now: () => clock.now,
@@ -197,6 +199,10 @@ describe("IdleReaper.tick", () => {
     const holds: ((h: ReturnType<typeof harness>) => void)[] = [
       (h) => {
         h.state.work = { turns: 1 };
+      },
+      (h) => {
+        // A turn being recovered: no connection knows of it.
+        h.state.tasksBusy = true;
       },
       (h) => {
         h.state.jobActive = true;

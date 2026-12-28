@@ -39,6 +39,8 @@ export interface TaskSnapshot {
   lastReply: string;
   lastError?: string;
   result?: TaskResult;
+  /** Messages the agent hasn't got yet. */
+  queuedMessages: number;
   /** null = the agent didn't report one. */
   costUsd: number | null;
   /** Last update from the agent, of any kind; reads never move it. */
@@ -103,9 +105,12 @@ export interface ProjectTasks {
   snapshots(filter: TaskFilter): TaskSnapshot[];
 
   /** Stored first, then sent: steers a running turn, prompts an idle task, or
-   * waits for the turn to end. Resumes a paused sandbox. */
+   * waits for the turn to end or for the project to be allowed to run. Resumes
+   * a paused sandbox. A person's message also withdraws a question the turn
+   * waits on. */
   deliver(input: MessageInput): Promise<Delivery>;
-  /** Retry what is still queued; safe to call at any time. */
+  /** Retry what is still queued, less often as it keeps failing; safe to call
+   * at any time. */
   drain(): Promise<void>;
 
   /** Throws ConflictError once answered or withdrawn. */

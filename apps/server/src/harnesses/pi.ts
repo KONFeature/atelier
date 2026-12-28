@@ -103,8 +103,16 @@ export function piIsNotice(meta: AcpMeta): boolean {
   return piAcpMeta(meta)?.notify != null;
 }
 
+/** pi-acp publishes `_meta.piAcp.running` when a turn starts and ends. */
+function piRunState(meta: AcpMeta): boolean | undefined {
+  const running = piAcpMeta(meta)?.running;
+  return typeof running === "boolean" ? running : undefined;
+}
+
 export const piHarness: Harness = {
   compose: (opts) => composePi(opts as ComposePiOptions | undefined),
   startupNotice: piStartupNotice,
   isNotice: piIsNotice,
+  runState: piRunState,
+  steeringMethod: "_session/steering",
 };

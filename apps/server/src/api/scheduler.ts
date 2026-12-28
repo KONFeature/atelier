@@ -98,6 +98,8 @@ export function startScheduler(container: ServerContainer): void {
     }),
   );
 
+  void guarded("session recovery", () => container.tasks.recover())();
+
   // OAuth retention: expired requests, codes and tokens, grants nobody
   // refreshes any more, clients nobody registered a grant for.
   Bun.cron(

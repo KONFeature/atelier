@@ -16,8 +16,9 @@ import {
 } from "@agentclientprotocol/sdk";
 import type { ServerWebSocket } from "bun";
 import type { AgentClient } from "../runtime/index.ts";
+import { useTestDatabase } from "../runtime/test-database.ts";
 import { AgentTaskService } from "./task.service.ts";
-import { MemoryTaskStore } from "./task.test-support.ts";
+import { DrizzleTaskStore } from "./task.store.ts";
 
 // `agent-dispatch.ts` reads ACP_IDLE_TTL_MS once, at module load, and bun
 // shares one module cache across test files. `acp/agent-dispatch.test.ts`
@@ -176,9 +177,13 @@ function setup() {
       attachUrl: async () => server.url,
     } as unknown as AgentClient,
   });
+  useTestDatabase();
   const tasks = new AgentTaskService({
     dispatch,
-    store: new MemoryTaskStore(),
+    store: new DrizzleTaskStore(),
+    ensureRunning: async () => {},
+    mayRun: () => true,
+    projectMayRun: () => true,
     runtime: {
       getStatus: () => "running",
       exec: async () => ({ exitCode: 0, stdout: "", stderr: "" }),

@@ -3,6 +3,7 @@
  * (runtime/control/sessions) are wired together. Manual-wiring convention
  * (no DI framework).
  */
+import { SANDBOX_ORG_ANNOTATION } from "@atelier/spec";
 import { createControlContainer } from "../control/index.ts";
 import {
   AgentClient,
@@ -25,6 +26,7 @@ import {
   SessionService,
   TerminalService,
 } from "../sessions/index.ts";
+import { isAuthBypassed } from "../shared/lib/config.ts";
 import {
   bindRuntimeConfig,
   registryUrl,
@@ -82,14 +84,28 @@ export function createServerContainer() {
     agentClient: agent,
     // sessions/ only sees a callback; the idle rules live in control/.
     onActivity: (sandboxId) => runtime.touch(sandboxId, "agent"),
+    asks: () => false,
   });
   const sessions = new SessionService({ runtime, dispatch });
+  const inOrg = (orgId: string | undefined, userId: string) =>
+    isAuthBypassed() ||
+    (orgId
+      ? control.orgMemberService.getMembership(orgId, userId) !== undefined
+      : control.userService.getById(userId) !== undefined);
   // Fire-and-forget agent prompts (MCP `send_prompt`): server-driven ACP
   // sessions with captured replies. Durable records, live state in memory; see task.service.ts.
   const tasks = new AgentTaskService({
     runtime,
     dispatch,
     store: new DrizzleTaskStore(),
+    // Built below; only called once a message has to reach a paused sandbox.
+    ensureRunning: (sandboxId) => sandboxOps.ensureRunning(sandboxId),
+    mayRun: ({ ownerId, sandboxId }) =>
+      inOrg(
+        runtime.getLabels(sandboxId)?.annotations[SANDBOX_ORG_ANNOTATION],
+        ownerId,
+      ),
+    projectMayRun: () => true,
   });
   const terminal = new TerminalService({ agent });
   // The application layer under HTTP and MCP: the only place a request becomes
@@ -115,6 +131,7 @@ export function createServerContainer() {
     runtime,
     jobs,
     dispatch,
+    tasks,
     policy: control.idlePolicyService,
     warmIds: () => control.warmPoolService.warmIds(),
   });

@@ -19,4 +19,9 @@ export interface Harness {
   /** Whether a message chunk, by its `_meta`, is a status notice of the
    * harness (or one of its extensions); those are left out too. */
   isNotice?(meta: AcpMeta): boolean;
+  /** Whether the session has a turn running, by the `_meta` of a
+   * `session_info_update`; `undefined` when it doesn't say. */
+  runState?(meta: AcpMeta): boolean | undefined;
+  /** The ACP extension method that adds a message to a running turn. */
+  steeringMethod?: string;
 }

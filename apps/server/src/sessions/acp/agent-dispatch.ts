@@ -16,7 +16,13 @@
  * readers/drivers of this hub — neither owns a socket.
  *
  * Every `session/request_permission` is answered at once with an allow
- * option: sandbox agents auto-approve, the micro-VM is the boundary.
+ * option: sandbox agents auto-approve, the micro-VM is the boundary. Only in a
+ * sandbox that `asks` (a project's) can an agent open a form for a person: it
+ * goes to the session's `onDialog`.
+ *
+ * A turn outlives the server that started it. `recoverTurns` attaches to the
+ * same acp run with its buffered output replayed and follows such a turn to
+ * its end ({@link TurnWatch}).
  *
  * Session identity/title/cwd come from the agent's own `session/list` (ACP
  * 1.1+, capability-gated) rather than a server-local registry, so sessions
@@ -29,11 +35,14 @@
  */
 import {
   type ClientConnection,
+  type CreateElicitationRequest,
+  type CreateElicitationResponse,
   client,
   type ListSessionsResponse,
   methods,
   PROTOCOL_VERSION,
   type PromptResponse,
+  RequestError,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionInfo,
@@ -46,12 +55,17 @@ import type { AgentClient } from "../../runtime/index.ts";
 import { ConflictError } from "../../shared/errors.ts";
 import { safeNanoid } from "../../shared/lib/id.ts";
 import { createChildLogger } from "../../shared/lib/logger.ts";
-import { type AcpTransport, connectAcpWebSocket } from "./acp-stream.ts";
+import {
+  type AcpTransport,
+  type ConnectionHooks,
+  connectAcpWebSocket,
+} from "./acp-stream.ts";
+import { type TurnEnd, TurnWatch } from "./turn-watch.ts";
 
 const log = createChildLogger("agent-dispatch");
 
 /** The part of a harness the dispatch needs; unknown harnesses have none. */
-type HarnessNotices = Pick<Harness, "startupNotice" | "isNotice">;
+type HarnessTraits = Omit<Harness, "compose">;
 
 /**
  * Bounds ACP handshake calls only, never `session/prompt` (a prompt runs for
@@ -95,6 +109,10 @@ const ACP_PROCESS_NAME = "acp";
 interface AcpRun {
   pid: number;
   startedAt: string;
+}
+
+function sameRun(a: AcpRun, b: AcpRun): boolean {
+  return a.pid === b.pid && a.startedAt === b.startedAt;
 }
 
 /** Reads the current run: `null` when acp isn't running, `undefined` when
@@ -147,9 +165,50 @@ export interface SurfaceEvent {
 }
 export type SurfaceListener = (event: SurfaceEvent) => void;
 
+/** A form an agent opened for a person. */
+export interface AgentDialog {
+  /** The same when the acp run is attached again and replays the dialog. */
+  id: string;
+  request: CreateElicitationRequest;
+  /** Aborts when the agent withdraws the dialog or the connection closes. */
+  signal: AbortSignal;
+  /** False once the connection closed: the agent still waits. */
+  readonly connected: boolean;
+}
+
 export interface AgentSessionCallbacks {
   /** Raw ACP `session/update` notifications for this session. */
   onUpdate?: (notification: SessionNotification) => void;
+  /** Any live update, those left out of `onUpdate` included. */
+  onActivity?: () => void;
+  /** Without it every dialog is cancelled. */
+  onDialog?: (dialog: AgentDialog) => Promise<CreateElicitationResponse>;
+}
+
+/** A `session/prompt` about to be sent: what `recoverTurns` needs. */
+export interface SentPrompt {
+  requestId: string;
+  run?: AcpRun;
+}
+
+export interface RecoverTurnInput extends SentPrompt {
+  sessionId: string;
+  cwd: string;
+  harnessId?: string;
+  callbacks: AgentSessionCallbacks;
+  /** The replay reached the start of a turn: forget the updates so far. */
+  onTurnStart: () => void;
+}
+
+export interface RecoveredTurn {
+  session: AgentSession;
+  /** It ended while nothing was attached, so `reload` is safe. */
+  ended: boolean;
+  /** The agent itself said that it runs. */
+  running: boolean;
+  end: Promise<TurnEnd>;
+  /** `session/load`: kills a running turn. The history goes to `onUpdate`. */
+  reload(onUpdate: (notification: SessionNotification) => void): Promise<void>;
 }
 
 export interface OpenAgentSessionInput {
@@ -175,7 +234,14 @@ export interface AgentSession {
    * the session was opened on still runs: a restart the connection didn't
    * see (see {@link AcpRun}) drops the connection and gives false. */
   stillLive(): Promise<boolean>;
-  prompt(text: string): Promise<PromptResponse>;
+  /** `onSending` runs right before the request goes out. */
+  prompt(
+    text: string,
+    onSending?: (sent: SentPrompt) => void,
+  ): Promise<PromptResponse>;
+  /** Add a message to the running turn. False when the agent didn't take it:
+   * no turn runs, or the harness has no steering. */
+  steer(text: string): Promise<boolean>;
   cancel(): Promise<void>;
   close(): Promise<void>;
 }
@@ -211,6 +277,10 @@ function planEntryStatusToTodo(status: string): AgentTodo["status"] {
       return "pending";
   }
 }
+
+/** pi-acp's fallback for an extension's dialog it can't show as a form: a
+ * question for a person, not a permission. */
+const PI_DIALOG_PREFIX = "pi-ui-";
 
 /** The auto-approve answer to a permission request: a persistent allow when
  * offered (so the agent stops asking), else a once-allow, else any option
@@ -252,6 +322,14 @@ class SandboxAcpConnection {
     string,
     (notification: SessionNotification) => void
   >();
+  private readonly dialogHandlers = new Map<
+    string,
+    NonNullable<AgentSessionCallbacks["onDialog"]>
+  >();
+  private readonly sendingHandlers = new Map<
+    string,
+    (sent: SentPrompt) => void
+  >();
   private closed = false;
   /** Whether the agent advertised `sessionCapabilities.close` at initialize. */
   canCloseSession = false;
@@ -259,6 +337,10 @@ class SandboxAcpConnection {
   canListSessions = false;
   /** Whether the agent advertised `loadSession` at initialize. */
   canLoadSession = false;
+  /** Whether the agent advertised `sessionCapabilities.resume`. */
+  private canResumeSession = false;
+  /** Prefix of dialog ids: request ids are unique within one acp run. */
+  private readonly dialogScope: string;
   private holdCount = 0;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   /** When `run` was last confirmed as the current one. */
@@ -270,6 +352,10 @@ class SandboxAcpConnection {
    * into a dead connection. */
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get whenClosed(): Promise<void> {
+    return this.connection.closed;
   }
 
   private constructor(
@@ -289,10 +375,12 @@ class SandboxAcpConnection {
      * the pause until `markBusy` ends it. */
     private readonly touch: () => void,
     /** The acp run this socket attached to; `undefined` if unknown. */
-    private readonly run: AcpRun | undefined,
+    readonly run: AcpRun | undefined,
     private readonly currentRun: AcpRunReader,
     private readonly runWatchMs: number,
-  ) {}
+  ) {
+    this.dialogScope = run ? `${run.pid}:${run.startedAt}` : safeNanoid();
+  }
 
   static async open(
     sandboxId: string,
@@ -302,8 +390,14 @@ class SandboxAcpConnection {
     createdSessions: Map<string, CreatedSessionEntry>,
     touch: () => void,
     run: { at: AcpRun | undefined; read: AcpRunReader; watchMs: number },
+    asks: boolean,
+    recovery: Recovery | undefined,
   ): Promise<SandboxAcpConnection> {
-    const transport = connectAcpWebSocket(url);
+    const transport = connectAcpWebSocket(url, {
+      adopted: recovery?.adopted,
+      onPrompt: (sessionId, requestId) =>
+        conn.sendingHandlers.get(sessionId)?.({ requestId, run: conn.run }),
+    });
     // `conn` is captured by the handlers below; it's assigned before any frame
     // can arrive (handlers only fire after `transport.ready`).
     let conn: SandboxAcpConnection;
@@ -313,8 +407,14 @@ class SandboxAcpConnection {
       })
       .onRequest(methods.client.session.requestPermission, (ctx) => {
         conn.touch();
-        return autoApprove(ctx.params);
+        const { toolCallId } = ctx.params.toolCall;
+        return asks && toolCallId.startsWith(PI_DIALOG_PREFIX)
+          ? { outcome: { outcome: "cancelled" } }
+          : autoApprove(ctx.params);
       })
+      .onRequest(methods.client.elicitation.create, (ctx) =>
+        conn.askPerson(ctx.params, ctx.requestId, ctx.signal),
+      )
       .connect(transport.stream);
     conn = new SandboxAcpConnection(
       sandboxId,
@@ -329,13 +429,15 @@ class SandboxAcpConnection {
       run.read,
       run.watchMs,
     );
+    // Before the socket opens: the replay is the first thing it brings.
+    recovery?.prepare(conn);
 
     try {
       await transport.ready;
       const init = await withTimeout(
         connection.agent.request(methods.agent.initialize, {
           protocolVersion: PROTOCOL_VERSION,
-          clientCapabilities: {},
+          clientCapabilities: asks ? { elicitation: { form: {} } } : {},
         }),
         ACP_HANDSHAKE_TIMEOUT_MS,
         "initialize",
@@ -345,6 +447,8 @@ class SandboxAcpConnection {
       conn.canListSessions =
         init.agentCapabilities?.sessionCapabilities?.list != null;
       conn.canLoadSession = init.agentCapabilities?.loadSession === true;
+      conn.canResumeSession =
+        init.agentCapabilities?.sessionCapabilities?.resume != null;
     } catch (err) {
       conn.close();
       throw err;
@@ -401,6 +505,28 @@ class SandboxAcpConnection {
       this.liveState.set(sessionId, state);
     }
     return state;
+  }
+
+  private async askPerson(
+    request: CreateElicitationRequest,
+    requestId: unknown,
+    signal: AbortSignal,
+  ): Promise<CreateElicitationResponse> {
+    this.touch();
+    const onDialog =
+      "sessionId" in request && typeof request.sessionId === "string"
+        ? this.dialogHandlers.get(request.sessionId)
+        : undefined;
+    if (!onDialog) return { action: "cancel" };
+    const { connection } = this;
+    return onDialog({
+      id: `${this.dialogScope}:${requestId}`,
+      request,
+      signal,
+      get connected() {
+        return !connection.signal.aborted;
+      },
+    });
   }
 
   private handleUpdate(notification: SessionNotification): void {
@@ -475,11 +601,42 @@ class SandboxAcpConnection {
     this.emit({ resource: "sessions" });
   }
 
+  /** Reattach to a session of this acp run, leaving a running turn alone
+   * (`session/load` would kill it). The agent's output reaches us without it,
+   * so an agent that lacks the method is fine. */
+  async resumeSession(sessionId: string, cwd: string): Promise<void> {
+    if (!this.canResumeSession) return;
+    await withTimeout(
+      this.acp.request(methods.agent.session.resume, {
+        sessionId,
+        cwd,
+        mcpServers: [],
+      }),
+      ACP_LOAD_TIMEOUT_MS,
+      "session/resume",
+    );
+  }
+
   registerUpdateHandler(
     sessionId: string,
     handler: (notification: SessionNotification) => void,
   ): void {
     this.updateHandlers.set(sessionId, handler);
+  }
+
+  registerDialogHandler(
+    sessionId: string,
+    handler: AgentSessionCallbacks["onDialog"],
+  ): void {
+    if (handler) this.dialogHandlers.set(sessionId, handler);
+  }
+
+  onSending(
+    sessionId: string,
+    handler: ((sent: SentPrompt) => void) | undefined,
+  ): void {
+    if (handler) this.sendingHandlers.set(sessionId, handler);
+    else this.sendingHandlers.delete(sessionId);
   }
 
   markBusy(sessionId: string, delta: number): void {
@@ -506,11 +663,7 @@ class SandboxAcpConnection {
     const current = await this.currentRun();
     if (this.closed) return false;
     if (current === undefined) return true;
-    if (
-      current &&
-      current.pid === this.run.pid &&
-      current.startedAt === this.run.startedAt
-    ) {
+    if (current && sameRun(current, this.run)) {
       this.runCheckedAt = Date.now();
       return true;
     }
@@ -548,10 +701,16 @@ class SandboxAcpConnection {
     const hadFallback = this.createdSessions.delete(sessionId);
     this.liveState.delete(sessionId);
     this.updateHandlers.delete(sessionId);
+    this.dialogHandlers.delete(sessionId);
+    this.sendingHandlers.delete(sessionId);
     let closed = hadFallback;
     if (this.canCloseSession) {
       try {
-        await this.acp.request(methods.agent.session.close, { sessionId });
+        await withTimeout(
+          this.acp.request(methods.agent.session.close, { sessionId }),
+          ACP_HANDSHAKE_TIMEOUT_MS,
+          "session/close",
+        );
         closed = true;
       } catch (err) {
         log.warn({ sessionId, err }, "session/close failed");
@@ -693,12 +852,20 @@ class SandboxAcpConnection {
     }
     this.liveState.clear();
     this.updateHandlers.clear();
+    this.dialogHandlers.clear();
+    this.sendingHandlers.clear();
     // The connection first, so in-flight requests get `reason` rather than
     // whatever the closing socket would give them.
     this.connection.close(reason);
     this.transport.close();
     this.onGone(this);
   }
+}
+
+/** What a connection dialled to pick turns up again needs before it opens. */
+interface Recovery {
+  adopted: NonNullable<ConnectionHooks["adopted"]>;
+  prepare(conn: SandboxAcpConnection): void;
 }
 
 export class AgentDispatch {
@@ -730,6 +897,8 @@ export class AgentDispatch {
       agentClient: AgentClient;
       /** ACP traffic seen for a sandbox (the `agent` idle signal). */
       onActivity?: (sandboxId: string) => void;
+      /** Whether a person answers the questions of this sandbox's agent. */
+      asks?: (sandboxId: string) => boolean;
       /** Overrides {@link ACP_RUN_WATCH_MS} (tests). */
       runWatchMs?: number;
     },
@@ -792,7 +961,12 @@ export class AgentDispatch {
     return map;
   }
 
-  private connectionFor(sandboxId: string): Promise<SandboxAcpConnection> {
+  /** With `recovery`, there must be no connection yet: it takes the writer
+   * slot over and gets the agent's buffered output first. */
+  private connectionFor(
+    sandboxId: string,
+    recovery?: Recovery,
+  ): Promise<SandboxAcpConnection> {
     const existing = this.connections.get(sandboxId);
     if (existing) return existing;
     const createdSessions = this.createdSessionsFor(sandboxId);
@@ -806,15 +980,21 @@ export class AgentDispatch {
           `The agent process (acp) of sandbox ${sandboxId} isn't running; retry once it has restarted`,
         );
       }
-      const url = await this.deps.agentClient.attachUrl(
-        sandboxId,
-        ACP_PROCESS_NAME,
-        "rw",
-        { replay: false },
+      const url = new URL(
+        await this.deps.agentClient.attachUrl(
+          sandboxId,
+          ACP_PROCESS_NAME,
+          "rw",
+          { replay: recovery !== undefined },
+        ),
       );
+      if (recovery) {
+        url.searchParams.set("takeover", "1");
+        url.searchParams.set("replay", "1");
+      }
       const conn = await SandboxAcpConnection.open(
         sandboxId,
-        url,
+        url.href,
         (self) => {
           // Synchronously, so a dropped connection is never handed out.
           if (this.live.get(sandboxId) === self) this.live.delete(sandboxId);
@@ -835,6 +1015,8 @@ export class AgentDispatch {
           read: () => this.acpRun(sandboxId),
           watchMs: this.deps.runWatchMs ?? ACP_RUN_WATCH_MS,
         },
+        this.deps.asks?.(sandboxId) ?? false,
+        recovery,
       );
       this.live.set(sandboxId, conn);
       return conn;
@@ -937,9 +1119,8 @@ export class AgentDispatch {
   // ── task sessions ──────────────────────────────────────────────────────────────
 
   async openSession(input: OpenAgentSessionInput): Promise<AgentSession> {
-    const harness: HarnessNotices = findHarness(input.harnessId) ?? {};
+    const harness: HarnessTraits = findHarness(input.harnessId) ?? {};
     const conn = await this.freshConnection(input.sandboxId);
-    const acp = conn.acp;
     // Hold for the SESSION'S LIFETIME (released in `close()`), not just for
     // newSession: an open task session is active use, so the socket must not
     // idle-close under it (faithful to the pre-`session/list` behavior where a
@@ -977,51 +1158,13 @@ export class AgentDispatch {
       releaseHold();
       throw err;
     }
-    if (input.callbacks?.onUpdate) {
-      conn.registerUpdateHandler(
-        sessionId,
-        withoutNotices(harness, startupNotice, input.callbacks.onUpdate),
-      );
-    }
-
-    const session: AgentSession = {
-      sessionId,
-      sandboxId: input.sandboxId,
-      get live() {
-        return !conn.isClosed;
-      },
-      stillLive: () => conn.verifyRun(),
-      prompt: async (text) => {
-        // Re-resolve the owning connection each prompt. If it dropped (acp
-        // restart / idle-close race) and was replaced, the agent-side session
-        // no longer exists on the new connection (we don't session/load), so
-        // fail fast with an actionable error instead of prompting into a dead
-        // or mismatched socket.
-        const active = await this.connectionFor(input.sandboxId);
-        if (active !== conn || conn.isClosed) {
-          throw new Error(
-            `ACP session ${sessionId} is no longer live (connection was replaced); reopen the session`,
-          );
-        }
-        conn.markBusy(sessionId, 1);
-        try {
-          return await acp.request(methods.agent.session.prompt, {
-            sessionId,
-            prompt: [{ type: "text", text }],
-          });
-        } finally {
-          conn.markBusy(sessionId, -1);
-        }
-      },
-      cancel: () => conn.cancel(sessionId),
-      close: async () => {
-        try {
-          await conn.closeSession(sessionId);
-        } finally {
-          releaseHold();
-        }
-      },
-    };
+    const { onUpdate, onActivity, onDialog } = input.callbacks ?? {};
+    const forward = withoutNotices(harness, startupNotice, onUpdate);
+    conn.registerUpdateHandler(sessionId, (notification) => {
+      forward(notification);
+      onActivity?.();
+    });
+    conn.registerDialogHandler(sessionId, onDialog);
 
     log.info(
       {
@@ -1032,7 +1175,208 @@ export class AgentDispatch {
       },
       "ACP session opened",
     );
-    return session;
+    return this.sessionOn(
+      conn,
+      input.sandboxId,
+      sessionId,
+      harness,
+      releaseHold,
+    );
+  }
+
+  /** The handle of a session open on `conn`. */
+  private sessionOn(
+    conn: SandboxAcpConnection,
+    sandboxId: string,
+    sessionId: string,
+    harness: HarnessTraits,
+    releaseHold: () => void,
+  ): AgentSession {
+    return {
+      sessionId,
+      sandboxId,
+      get live() {
+        return !conn.isClosed;
+      },
+      stillLive: () => conn.verifyRun(),
+      prompt: async (text, onSending) => {
+        // Re-resolve the owning connection each prompt. If it dropped (acp
+        // restart / idle-close race) and was replaced, the agent-side session
+        // no longer exists on the new connection (we don't session/load), so
+        // fail fast with an actionable error instead of prompting into a dead
+        // or mismatched socket.
+        const active = await this.connectionFor(sandboxId);
+        if (active !== conn || conn.isClosed) {
+          throw new Error(
+            `ACP session ${sessionId} is no longer live (connection was replaced); reopen the session`,
+          );
+        }
+        conn.markBusy(sessionId, 1);
+        conn.onSending(sessionId, onSending);
+        try {
+          return await conn.acp.request(methods.agent.session.prompt, {
+            sessionId,
+            prompt: [{ type: "text", text }],
+          });
+        } finally {
+          conn.markBusy(sessionId, -1);
+        }
+      },
+      steer: async (text) => {
+        if (!harness.steeringMethod || conn.isClosed) return false;
+        const { outcome } = await withTimeout(
+          conn.acp.request<{ outcome?: string }>(harness.steeringMethod, {
+            sessionId,
+            prompt: [{ type: "text", text }],
+            _meta: { steering: { idleBehavior: "promptRequired" } },
+          }),
+          ACP_HANDSHAKE_TIMEOUT_MS,
+          "steering",
+        );
+        return outcome === "injected";
+      },
+      cancel: () => conn.cancel(sessionId),
+      close: async () => {
+        try {
+          await conn.closeSession(sessionId);
+        } finally {
+          releaseHold();
+        }
+      },
+    };
+  }
+
+  /**
+   * Pick up the turns a previous connection to this sandbox left running, all
+   * at once: the agent replays its output only when a connection opens.
+   * Results are in input order; `gone` says why a turn can't be running any
+   * more. Throws when that can't be told now (try again later).
+   */
+  async recoverTurns(
+    sandboxId: string,
+    turns: RecoverTurnInput[],
+  ): Promise<(RecoveredTurn | { gone: string })[]> {
+    const run = await this.acpRun(sandboxId);
+    if (run === undefined) {
+      throw new Error(`The agent of sandbox ${sandboxId} can't be reached`);
+    }
+    const isGone = (turn: RecoverTurnInput) =>
+      run === null || (turn.run !== undefined && !sameRun(turn.run, run));
+    const gone = {
+      gone: `The sandbox's agent process (acp) ${run ? "restarted" : "stopped"}, which ended this turn`,
+    };
+    if (turns.every(isGone)) return turns.map(() => gone);
+
+    const watches = new Map<RecoverTurnInput, TurnWatch>();
+    for (const turn of turns) {
+      if (isGone(turn)) continue;
+      const { runState } = findHarness(turn.harnessId) ?? {};
+      watches.set(turn, new TurnWatch(runState, turn.onTurnStart));
+    }
+    const handlers = new Map<
+      string,
+      (notification: SessionNotification) => void
+    >();
+    const recovery: Recovery = {
+      adopted: new Map(
+        [...watches].map(([turn, watch]) => [
+          turn.requestId,
+          (response) => watch.onResponse(response),
+        ]),
+      ),
+      prepare: (conn) => {
+        for (const [turn, watch] of watches) {
+          const { onUpdate, onActivity, onDialog } = turn.callbacks;
+          const forward = withoutNotices(
+            findHarness(turn.harnessId) ?? {},
+            undefined,
+            onUpdate,
+          );
+          const handler = (notification: SessionNotification) => {
+            watch.onUpdate(notification);
+            forward(notification);
+            if (watch.isLive) onActivity?.();
+          };
+          handlers.set(turn.sessionId, handler);
+          conn.registerUpdateHandler(turn.sessionId, handler);
+          conn.registerDialogHandler(turn.sessionId, onDialog);
+        }
+      },
+    };
+    // One dialled without the replay (a console read) is no use here.
+    while (this.connections.has(sandboxId)) await this.closeAll(sandboxId);
+    const conn = await this.connectionFor(sandboxId, recovery);
+    try {
+      if (run && conn.run && !sameRun(conn.run, run)) {
+        throw new Error("The acp process restarted during the attach");
+      }
+      return await Promise.all(
+        turns.map(async (turn) => {
+          const watch = watches.get(turn);
+          if (!watch) return gone;
+          try {
+            await conn.resumeSession(turn.sessionId, turn.cwd);
+          } catch (err) {
+            if (!(err instanceof RequestError)) throw err;
+            return { gone: `The agent lost this session: ${err.message}` };
+          }
+          return this.followTurn(conn, sandboxId, turn, watch, () => {
+            const handler = handlers.get(turn.sessionId);
+            if (handler) conn.registerUpdateHandler(turn.sessionId, handler);
+          });
+        }),
+      );
+    } catch (err) {
+      conn.close();
+      throw err;
+    }
+  }
+
+  private followTurn(
+    conn: SandboxAcpConnection,
+    sandboxId: string,
+    turn: RecoverTurnInput,
+    watch: TurnWatch,
+    restoreHandler: () => void,
+  ): RecoveredTurn {
+    const { sessionId, cwd } = turn;
+    conn.acquire();
+    let holdReleased = false;
+    const releaseHold = () => {
+      if (holdReleased) return;
+      holdReleased = true;
+      conn.release();
+    };
+    const ended = watch.goLive();
+    if (!ended) {
+      conn.markBusy(sessionId, 1);
+      void conn.whenClosed.then(() => watch.onLost());
+      void watch.end.then(() => {
+        if (!conn.isClosed) conn.markBusy(sessionId, -1);
+      });
+    }
+    log.info({ sandboxId, sessionId, ended }, "ACP turn picked up again");
+    return {
+      session: this.sessionOn(
+        conn,
+        sandboxId,
+        sessionId,
+        findHarness(turn.harnessId) ?? {},
+        releaseHold,
+      ),
+      ended,
+      running: watch.isRunning,
+      end: watch.end,
+      reload: async (onUpdate) => {
+        if (!conn.canLoadSession) return;
+        conn.registerUpdateHandler(sessionId, onUpdate);
+        try {
+          await conn.loadSession(sessionId, cwd);
+        } finally {
+          restoreHandler();
+        }
+      },
+    };
   }
 
   async closeAll(sandboxId?: string): Promise<void> {
@@ -1052,9 +1396,9 @@ export class AgentDispatch {
  * itself (its startup banner, once; status notices), which a reader of the
  * agent's answer (a task reply) must not get. */
 function withoutNotices(
-  harness: HarnessNotices,
+  harness: HarnessTraits,
   startupNotice: string | undefined,
-  onUpdate: (notification: SessionNotification) => void,
+  onUpdate: ((notification: SessionNotification) => void) | undefined,
 ): (notification: SessionNotification) => void {
   let banner = startupNotice;
   return (notification) => {
@@ -1070,7 +1414,7 @@ function withoutNotices(
       }
       if (harness.isNotice?.(update._meta)) return;
     }
-    onUpdate(notification);
+    onUpdate?.(notification);
   };
 }
 

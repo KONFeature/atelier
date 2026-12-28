@@ -21,7 +21,7 @@ import {
   type IdleRule,
 } from "../control/index.ts";
 import type { JobService, RuntimeService } from "../runtime/index.ts";
-import type { AgentDispatch } from "../sessions/index.ts";
+import type { AgentDispatch, ProjectTasks } from "../sessions/index.ts";
 import { NotFoundError } from "../shared/errors.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
 
@@ -44,6 +44,8 @@ export interface IdleReaperDeps {
   >;
   jobs: Pick<JobService, "track" | "hasActiveFor">;
   dispatch: Pick<AgentDispatch, "workFor">;
+  /** Knows of turns no connection follows yet: those a restart interrupted. */
+  tasks: Pick<ProjectTasks, "isBusy">;
   policy: Pick<IdlePolicyService, "rule" | "parseKeepAwake">;
   /** The warm sandboxes (booted for a prebuild's warm pool, unclaimed):
    * idle by design, never paused. Read once per tick. */
@@ -191,6 +193,7 @@ export class IdleReaper {
     const status = this.deps.runtime.getStatus(id);
     if (!status) return undefined;
     const record = this.deps.runtime.activityRecord(id);
+    const work = this.deps.dispatch.workFor(id);
     return evaluateIdle(rule, {
       status,
       now: this.now(),
@@ -201,7 +204,8 @@ export class IdleReaper {
         this.deps.runtime.getLabels(id)?.annotations[
           SANDBOX_KEEP_AWAKE_ANNOTATION
         ],
-      work: this.deps.dispatch.workFor(id),
+      work:
+        work.turns === 0 && this.deps.tasks.isBusy(id) ? { turns: 1 } : work,
       jobActive: this.deps.jobs.hasActiveFor(id),
       opPending: this.deps.runtime.hasPendingOp(id),
     });

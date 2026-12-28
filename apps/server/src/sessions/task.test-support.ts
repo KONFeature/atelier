@@ -3,62 +3,30 @@
  * no sandbox). The fake hands back a controllable session handle and lets a
  * test stream `session/update` notifications into the service. The real ACP
  * wiring (incl. auto-approved permission requests) is covered by
- * `acp/agent-dispatch.test.ts`.
+ * `acp/agent-dispatch.test.ts`. Each fake starts on an empty in-memory
+ * database, with the store production uses.
  */
-import type { SessionNotification } from "@agentclientprotocol/sdk";
-import type { OpenAgentSessionInput } from "./acp/agent-dispatch.ts";
+import type {
+  CreateElicitationResponse,
+  SessionNotification,
+} from "@agentclientprotocol/sdk";
+import { useTestDatabase } from "../runtime/test-database.ts";
+import type {
+  AgentSessionCallbacks,
+  OpenAgentSessionInput,
+  RecoverTurnInput,
+  SentPrompt,
+} from "./acp/agent-dispatch.ts";
+import type { TurnEnd } from "./acp/turn-watch.ts";
 import type { AgentTaskServiceDeps } from "./task.service.ts";
-import type { StoredTask, TaskListFilter, TaskStore } from "./task.store.ts";
+import { DrizzleTaskStore } from "./task.store.ts";
 
 export const OWNER = "user-1";
 export const SANDBOX = "sbx-1";
 export const SESSION = "sess-1";
 
-/** An in-memory {@link TaskStore}: the service's persistence without a DB. */
-export class MemoryTaskStore implements TaskStore {
-  readonly rows = new Map<string, StoredTask>();
-
-  upsert(task: StoredTask): void {
-    this.rows.set(task.id, structuredClone(task));
-  }
-
-  get(id: string): StoredTask | undefined {
-    const row = this.rows.get(id);
-    return row && structuredClone(row);
-  }
-
-  list(filter: TaskListFilter): StoredTask[] {
-    return [...this.rows.values()]
-      .filter(
-        (t) =>
-          (!filter.ownerId || t.ownerId === filter.ownerId) &&
-          (!filter.sandboxIds || filter.sandboxIds.includes(t.sandboxId)) &&
-          (!filter.status || t.status === filter.status),
-      )
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-      .slice(0, filter.limit)
-      .map((t) => structuredClone(t));
-  }
-
-  delete(id: string): void {
-    this.rows.delete(id);
-  }
-
-  failInterrupted(message: string): void {
-    for (const row of this.rows.values()) {
-      if (row.status === "running") {
-        row.status = "failed";
-        row.lastError = message;
-      }
-    }
-  }
-
-  deleteUpdatedBefore(beforeIso: string): void {
-    for (const [id, row] of this.rows) {
-      if (row.updatedAt < beforeIso) this.rows.delete(id);
-    }
-  }
-}
+/** The acp run every prompt of the fake is sent to. */
+export const RUN = { pid: 7, startedAt: "2026-12-29T10:00:00.000Z" };
 
 interface PendingPrompt {
   text: string;
@@ -74,6 +42,8 @@ export function makeFake(
 ) {
   const prompts: PendingPrompt[] = [];
   const opened: OpenAgentSessionInput[] = [];
+  const recovered: RecoverTurnInput[] = [];
+  const steered: string[] = [];
   /** `connection` counts drops: a handle is live while it matches.
    * `unseenRestart`: the acp process restarted and only `stillLive` (which
    * asks the agent) finds out. */
@@ -88,9 +58,28 @@ export function makeFake(
     /** What the end-of-turn git summary command prints. */
     gitOutput: "",
     execs: [] as { command: string; cwd?: string }[],
+    /** Sandboxes `ensureRunning` was asked for. */
+    woken: [] as string[],
+    mayRun: true,
+    projectMayRun: true,
+    steerable: true,
+    /** The agent says that the recovered turn runs. */
+    saysRunning: false,
+    /** What `recoverTurns` finds; an Error is thrown. */
+    recovery: "running" as
+      | "running"
+      | Error
+      | { gone: string }
+      | { ended: TurnEnd; history: SessionNotification["update"][] },
   };
-  const store = new MemoryTaskStore();
-  let onUpdate: ((n: SessionNotification) => void) | undefined;
+  useTestDatabase();
+  const store = new DrizzleTaskStore();
+  let callbacks: AgentSessionCallbacks | undefined;
+  let endRecovered: ((end: TurnEnd) => void) | undefined;
+  const emit = (sessionId: string, update: SessionNotification["update"]) => {
+    callbacks?.onUpdate?.({ sessionId, update });
+    callbacks?.onActivity?.();
+  };
 
   const handleFor = (sessionId: string, connection = state.connection) => ({
     sessionId,
@@ -106,14 +95,19 @@ export function makeFake(
       }
       return connection === state.connection;
     },
-    prompt: (text: string) =>
+    prompt: (text: string, onSending?: (sent: SentPrompt) => void) =>
       new Promise<{ stopReason: string }>((resolve, reject) => {
         prompts.push({
           text,
           resolve: (stopReason) => resolve({ stopReason }),
           reject,
         });
+        onSending?.({ requestId: `c1:${text}`, run: RUN });
       }),
+    steer: async (text: string) => {
+      if (state.steerable) steered.push(text);
+      return state.steerable;
+    },
     cancel: async () => {
       state.cancelled++;
       // A cooperative agent ends the in-flight turn as `cancelled`.
@@ -143,13 +137,45 @@ export function makeFake(
     dispatch: {
       openSession: async (input: OpenAgentSessionInput) => {
         opened.push(input);
-        onUpdate = input.callbacks?.onUpdate;
+        callbacks = input.callbacks;
         if (input.resumeSessionId) return handleFor(input.resumeSessionId);
         const id = state.nextSession++;
         return handleFor(id === 1 ? SESSION : `${SESSION}-${id}`);
       },
+      recoverTurns: async (_sandboxId: string, turns: RecoverTurnInput[]) => {
+        const { recovery } = state;
+        if (recovery instanceof Error) throw recovery;
+        return turns.map((turn) => {
+          recovered.push(turn);
+          if (recovery !== "running" && "gone" in recovery) return recovery;
+          callbacks = turn.callbacks;
+          const { sessionId } = turn;
+          const ended = recovery === "running" ? undefined : recovery;
+          return {
+            session: handleFor(sessionId),
+            ended: ended !== undefined,
+            running: state.saysRunning,
+            end: ended
+              ? Promise.resolve(ended.ended)
+              : new Promise<TurnEnd>((resolve) => {
+                  endRecovered = resolve;
+                }),
+            reload: async (onUpdate: (n: SessionNotification) => void) => {
+              for (const update of ended?.history ?? []) {
+                onUpdate({ sessionId, update });
+              }
+            },
+          };
+        });
+      },
       todosFor: async () => [],
     } as unknown as AgentTaskServiceDeps["dispatch"],
+    mayRun: () => state.mayRun,
+    projectMayRun: () => state.projectMayRun,
+    ensureRunning: async (id) => {
+      state.woken.push(id);
+      if (state.status === "paused") state.status = "running";
+    },
   };
 
   return {
@@ -157,33 +183,63 @@ export function makeFake(
     store,
     opened,
     prompts,
+    recovered,
+    steered,
     state,
+    /** The recovered turn ends (or its connection drops, `lost`). */
+    endRecovered: (end: TurnEnd) => endRecovered?.(end),
+    update: (update: SessionNotification["update"]) => emit(SESSION, update),
+    /** The agent opens a dialog with one field; resolves with the answer it
+     * gets. */
+    dialog(
+      id: string,
+      property: Record<string, unknown> = {
+        type: "string",
+        oneOf: [
+          { const: "a", title: "Option A" },
+          { const: "b", title: "Option B" },
+        ],
+      },
+      signal: AbortSignal = new AbortController().signal,
+    ): Promise<CreateElicitationResponse> | undefined {
+      return callbacks?.onDialog?.({
+        id,
+        signal,
+        connected: true,
+        request: {
+          mode: "form",
+          sessionId: SESSION,
+          message: "Which one?",
+          requestedSchema: {
+            type: "object",
+            properties: { value: property },
+            required: ["value"],
+          },
+        } as never,
+      });
+    },
     /** Stream an agent text chunk into the service. */
     say(text: string, messageId?: string, sessionId = SESSION) {
-      onUpdate?.({
-        sessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text },
-          ...(messageId && { messageId }),
-        },
-      } as SessionNotification);
+      emit(sessionId, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text },
+        ...(messageId && { messageId }),
+      });
     },
     toolCall(id: string, title: string, status?: string) {
-      onUpdate?.({
-        sessionId: SESSION,
-        update: { sessionUpdate: "tool_call", toolCallId: id, title, status },
-      } as SessionNotification);
+      emit(SESSION, {
+        sessionUpdate: "tool_call",
+        toolCallId: id,
+        title,
+        status,
+      } as SessionNotification["update"]);
     },
     toolCallDone(id: string) {
-      onUpdate?.({
-        sessionId: SESSION,
-        update: {
-          sessionUpdate: "tool_call_update",
-          toolCallId: id,
-          status: "completed",
-        },
-      } as SessionNotification);
+      emit(SESSION, {
+        sessionUpdate: "tool_call_update",
+        toolCallId: id,
+        status: "completed",
+      });
     },
     /** Finish the oldest in-flight turn. */
     finish(stopReason = "end_turn") {

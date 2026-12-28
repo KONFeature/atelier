@@ -12,7 +12,11 @@ export const GIT_RESULT_COMMAND = [
   'echo "head=$(git rev-parse HEAD 2>/dev/null)"',
   `echo "ahead=$(git rev-list --count '@{upstream}..HEAD' 2>/dev/null)"`,
   'echo "diff=$(git diff --shortstat HEAD 2>/dev/null)"',
+  'echo "new=$(git ls-files --others --exclude-standard 2>/dev/null | wc -l)"',
 ].join("\n");
+
+/** What the sandbox reports has no limit of its own. */
+const MAX_VALUE_CHARS = 1_000;
 
 /** Parse {@link GIT_RESULT_COMMAND}'s output; `undefined` outside a repo. */
 export function parseGitResult(
@@ -22,12 +26,24 @@ export function parseGitResult(
   const values = new Map<string, string>();
   for (const line of stdout.split("\n")) {
     const at = line.indexOf("=");
-    if (at > 0) values.set(line.slice(0, at), line.slice(at + 1).trim());
+    if (at > 0) {
+      const value = line
+        .slice(at + 1)
+        .trim()
+        .slice(0, MAX_VALUE_CHARS);
+      values.set(line.slice(0, at), value);
+    }
   }
   const branch = values.get("branch");
   const headSha = values.get("head");
   const ahead = Number.parseInt(values.get("ahead") ?? "", 10);
-  const diffStat = values.get("diff");
+  const added = Number.parseInt(values.get("new") ?? "", 10);
+  const diffStat = [
+    values.get("diff"),
+    added > 0 && `${added} new ${added === 1 ? "file" : "files"}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
   if (!branch && !headSha) return undefined;
   return {
     ...(branch && { branch }),

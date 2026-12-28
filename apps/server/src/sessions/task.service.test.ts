@@ -259,6 +259,23 @@ describe("get with waitMs", () => {
 });
 
 describe("sendPrompt", () => {
+  test("two at once start one turn", async () => {
+    const fake = makeFake();
+    const service = makeService(fake);
+    const { taskId } = await service.dispatchTask(OWNER, {
+      sandboxId: SANDBOX,
+      prompt: "one",
+    });
+    fake.finish();
+    await tick();
+    const sent = await Promise.allSettled([
+      service.sendPrompt(OWNER, taskId, "two"),
+      service.sendPrompt(OWNER, taskId, "three"),
+    ]);
+    expect(sent.map((s) => s.status)).toEqual(["fulfilled", "rejected"]);
+    expect(fake.prompts.map((p) => p.text)).toEqual(["two"]);
+  });
+
   test("is rejected while a turn is in flight", async () => {
     const fake = makeFake();
     const service = makeService(fake);
@@ -750,20 +767,6 @@ describe("persisted tasks", () => {
     expect(fake.opened.at(-1)?.resumeSessionId).toBe(SESSION);
     expect(next.turn.index).toBe(1);
     expect(fake.store.get(taskId)?.turnCount).toBe(2);
-  });
-
-  test("a turn left running by a previous process is failed", async () => {
-    const fake = makeFake();
-    const before = makeService(fake);
-    const { taskId } = await before.dispatchTask(OWNER, {
-      sandboxId: SANDBOX,
-      prompt: "x",
-    });
-
-    const after = makeService(fake);
-    const view = await after.get(OWNER, taskId);
-    expect(view.status).toBe("failed");
-    expect(view.turn.error).toContain("restarted");
   });
 
   test("closing a task deletes its record", async () => {
