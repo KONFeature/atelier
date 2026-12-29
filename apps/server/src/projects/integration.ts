@@ -34,9 +34,9 @@ const TEST_FILES = [
   .join(" ");
 
 /**
- * Runs before our git commands: no hooks, and none of the programs a git
- * config can name. A custom merge driver becomes `false`, which reports a
- * conflict; an empty one would silently keep one side.
+ * Runs before our git commands: no hooks, no replaced commits, and none of the
+ * programs a git config can name. A custom merge driver becomes `false`, which
+ * reports a conflict; an empty one would silently keep one side.
  */
 const SAFE_GIT = `set -e
 unset $(git rev-parse --local-env-vars)
@@ -51,10 +51,12 @@ while IFS= read -r -d '' key; do
 done < <(git config --name-only -z --get-regexp '^(hook\\..*|merge\\..*\\.driver|filter\\..*\\.(clean|smudge|process))$')
 cfg core.hooksPath /dev/null
 cfg core.fsmonitor false
+cfg core.sparseCheckout false
 cfg gc.auto 0
 cfg maintenance.auto false
 cfg submodule.recurse false
 export GIT_CONFIG_COUNT=$n GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 LC_ALL=C
+export GIT_NO_REPLACE_OBJECTS=1
 export GIT_AUTHOR_NAME=Atelier GIT_AUTHOR_EMAIL=atelier@localhost
 export GIT_COMMITTER_NAME=Atelier GIT_COMMITTER_EMAIL=atelier@localhost
 `;
@@ -93,20 +95,39 @@ export type BuilderState =
   /** The agent left its branch, or is in the middle of a rebase. */
   | { outcome: "wrong_branch" };
 
+/** What work has to beat to be merged in a mission's round. */
+export interface Gate {
+  command: string;
+  better: "lower" | "higher";
+  best: number;
+  /** Where the project branch has to be: `best` was measured there. */
+  head: string;
+}
+
+export interface Measured {
+  /** Absent when the command failed or printed no number. */
+  value?: number;
+  output: string;
+}
+
 export type IntegrationResult =
   | {
       outcome: "merged";
       head: string;
+      /** With a gate: what the measure printed. */
+      value?: number;
       /** Test files of other builders that this merge changed. */
       foreignTests: { file: string; builder: number }[];
     }
   | { outcome: "conflict"; files: string[] }
-  | ({ outcome: "check_failed" } & CheckFailure);
+  | ({ outcome: "check_failed" } & CheckFailure)
+  | ({ outcome: "not_better" } & Measured);
 
 class StepError extends Error {
   constructor(
     readonly step: string,
     detail: string,
+    readonly timedOut = false,
   ) {
     super(tail(detail) || "no output");
   }
@@ -134,6 +155,24 @@ function fileName(name: string): string {
 
 function fileList(names: string[]): string[] {
   return names.filter(Boolean).slice(0, MAX_FILES).map(fileName);
+}
+
+/** The last line, when it is one finite number and nothing else. */
+export function readNumber(output: string): number | undefined {
+  const line = output.trim().split("\n").at(-1)?.trim() ?? "";
+  // A longer one may have lost its start.
+  if (line.length > 100) return undefined;
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(line)) return undefined;
+  const value = Number(line);
+  return Number.isFinite(value) ? value : undefined;
+}
+
+export function isBetter(
+  better: Gate["better"],
+  value: number,
+  than: number,
+): boolean {
+  return better === "lower" ? value < than : value > than;
 }
 
 function oid(value: string | undefined, step: string): string {
@@ -221,41 +260,36 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
       await this.git(
         repo,
         step,
-        `git update-ref ${quote(projectRef(repo))} ${head}`,
+        `git update-ref --no-deref ${quote(projectRef(repo))} ${head}`,
       );
       return { outcome: "ready" as const, head };
     });
   }
 
-  /** The builder's branch and worktree, with `setup` run in it. A prepared
-   * worktree is left alone; an unfinished one is made again, which loses
-   * nothing because no agent starts before this answers `prepared`. */
-  prepareBuilder(repo: ProjectRepo, builder: number, setup?: string) {
+  /** The builder's branch and worktree, made from the commit `from` or else
+   * the project branch, with `setup` run in it. What is already there goes: no
+   * agent starts before this answers `prepared`, so another session put it
+   * there, or a crash. */
+  prepareBuilder(
+    repo: ProjectRepo,
+    builder: number,
+    setup?: string,
+    from = projectRef(repo),
+  ) {
     const ref = quote(builderRef(repo, builder));
     const worktree = this.worktree(repo, builder);
     const dir = quote(worktree);
     const branch = builderRef(repo, builder).slice("refs/heads/".length);
     return attempt(async () => {
-      const { stdout } = await this.git(
+      await this.git(
         repo,
         "create worktree",
-        `if [ -f ${dir}/.git ] && [ -f "$(git -C ${dir} rev-parse --absolute-git-dir)/atelier-prepared" ]; then
-  echo prepared
-  exit
-fi
-git show-ref --verify --quiet ${ref} || git update-ref ${ref} ${quote(projectRef(repo))} ""
-rm -rf -- ${dir}
+        // Not through a branch that points at another one.
+        `rm -rf -- ${dir}
+git update-ref --no-deref ${ref} ${quote(from)}
 git worktree add -f -f -- ${dir} ${quote(branch)}`,
       );
-      if (stdout.trim() !== "prepared") {
-        if (setup) await this.setup(repo, worktree, setup);
-        await this.git(
-          repo,
-          "finish worktree",
-          `touch "$(git rev-parse --absolute-git-dir)/atelier-prepared"`,
-          worktree,
-        );
-      }
+      if (setup) await this.setup(repo, worktree, setup);
       return { outcome: "prepared" as const, branch, worktree };
     });
   }
@@ -307,18 +341,87 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
         `git rev-parse --verify ${quote(projectRef(repo))}`,
       );
       const head = oid(stdout.trim(), step);
-      const failures = await this.check(repo, head, checks, false);
+      const { failures } = await this.check(repo, head, checks, false);
       return { outcome: "checked" as const, head, failures };
+    });
+  }
+
+  /** The number a mission starts from: the project branch as it is. */
+  measureProjectBranch(
+    repo: ProjectRepo,
+    command: string,
+    setup?: string,
+  ): Promise<
+    ({ outcome: "measured"; head: string } & Measured) | EnvironmentFailure
+  > {
+    return attempt(async () => {
+      const step = "read project branch";
+      const { stdout } = await this.git(
+        repo,
+        step,
+        `git rev-parse --verify ${quote(projectRef(repo))}`,
+      );
+      const head = oid(stdout.trim(), step);
+      const checks = { ...(setup && { setup }), commands: [] };
+      const { measured } = await this.check(repo, head, checks, true, command);
+      return { outcome: "measured", head, output: "", ...measured };
+    });
+  }
+
+  /** Puts the project branch back where `gate` measured it, if anyone moved
+   * it since. A merge of `builder` that passed the gate just before a crash
+   * stays, unless the builder went on: all of its work is then merged anew. */
+  restore(repo: ProjectRepo, gate: Gate, builder?: number) {
+    const project = quote(projectRef(repo));
+    return attempt(async () => {
+      const step = "restore project branch";
+      const known = oid(gate.head, step);
+      const { stdout } = await this.git(
+        repo,
+        step,
+        `main=$(git rev-parse --verify ${project})
+[ "$main" != ${known} ] || exit 0
+printf '%s\\n' "$main"
+${
+  builder === undefined
+    ? ""
+    : `merge=$(${lastMerge(repo, builder)})
+if [ "$merge" = "$main" ] && [ "$(git rev-parse "$merge^1")" = ${known} ] &&
+  git merge-base --is-ancestor ${quote(builderRef(repo, builder))} "$main"; then
+  ${measureOf('"$merge"')}
+fi`
+}`,
+      );
+      const [moved, value] = stdout.split("\n");
+      const passed = readNumber(value ?? "");
+      const isKept =
+        passed !== undefined && isBetter(gate.better, passed, gate.best);
+      const main = moved && !isKept ? oid(moved, step) : undefined;
+      if (main) {
+        await this.git(
+          repo,
+          step,
+          `[ "$(git symbolic-ref -q HEAD || true)" != ${project} ] || git update-ref --no-deref HEAD ${main} ${main}
+git update-ref --no-deref -m 'Back to the measured work' ${project} ${known} ${main}`,
+        );
+      }
+      return {
+        outcome: "restored" as const,
+        /** Where it was, when that had to be taken off it. */
+        moved: main,
+      };
     });
   }
 
   /** Merges the builder's commits, checks the result, then moves the project
    * branch. Work that is already in answers `merged` again, with the merge
-   * that brought it. */
+   * that brought it. With a `gate`, the branch only moves for a better
+   * number. */
   integrate(
     repo: ProjectRepo,
     builder: number,
     checks: ProjectChecks,
+    gate?: Gate,
   ): Promise<IntegrationResult | EnvironmentFailure> {
     const project = quote(projectRef(repo));
     return attempt(async () => {
@@ -337,16 +440,19 @@ if git merge-base --is-ancestor "$head" "$main"; then
     head=$(git rev-parse --verify "$merge^2")
   fi
 fi
-printf '%s\\n' "$main" "$head" "$before"`,
+printf '%s\\n' "$main" "$head" "$before"
+${measureOf('"$main"')}`,
       );
-      const [mainLine, headLine, before] = heads.stdout.split("\n");
+      const [mainLine, headLine, before, was] = heads.stdout.split("\n");
       const main = oid(mainLine, "read branches");
       const head = oid(headLine, "read branches");
       if (before) {
         const from = oid(before, "read branches");
+        const value = gate && readNumber(was ?? "");
         return {
           outcome: "merged",
           head: main,
+          ...(value !== undefined && { value }),
           foreignTests: await this.foreignTests(
             repo,
             builder,
@@ -355,6 +461,14 @@ printf '%s\\n' "$main" "$head" "$before"`,
             head,
           ),
         };
+      }
+
+      // Moved since `restore`: what came with it isn't this builder's.
+      if (gate && main !== gate.head) {
+        throw new StepError(
+          "read branches",
+          "the project branch has commits that nobody measured",
+        );
       }
 
       const merge = await this.git(
@@ -369,12 +483,15 @@ printf '%s\\n' "$main" "$head" "$before"`,
       if (merge.exitCode === 1) {
         return { outcome: "conflict", files: fileList(files) };
       }
-      const commit = await this.git(
-        repo,
-        "commit merge",
-        `git commit-tree ${tree} -p ${main} -p ${head} -m ${quote(mergeSubject(repo, builder))}`,
-      );
-      const merged = oid(commit.stdout.trim(), "commit merge");
+      const commitMerge = async (value?: number) => {
+        const commit = await this.git(
+          repo,
+          "commit merge",
+          `git commit-tree ${tree} -p ${main} -p ${head} -m ${quote(mergeSubject(repo, builder))}${value === undefined ? "" : ` -m '${MEASURE}: ${value}'`}`,
+        );
+        return oid(commit.stdout.trim(), "commit merge");
+      };
+      let merged = await commitMerge();
       const foreignTests = await this.foreignTests(
         repo,
         builder,
@@ -383,17 +500,37 @@ printf '%s\\n' "$main" "$head" "$before"`,
         head,
       );
 
-      const [failure] = await this.check(repo, merged, checks, true);
+      const {
+        failures: [failure],
+        measured,
+      } = await this.check(repo, merged, checks, true, gate?.command);
+      const value = measured?.value;
+      // A round is lost for what its work broke, not for an outage.
+      if (gate && (failure || value === undefined)) {
+        await this.assertWorks(repo, main, checks, gate, failure?.command);
+      }
       if (failure) return { outcome: "check_failed", ...failure };
+      if (gate) {
+        if (value === undefined || !isBetter(gate.better, value, gate.best)) {
+          return { outcome: "not_better", output: "", ...measured };
+        }
+        // The number moves with the branch, so a crash can't part them.
+        merged = await commitMerge(value);
+      }
       await this.git(
         repo,
         "move project branch",
         // A session may have checked it out: its files stay where they are.
         // The old value, or HEAD would leave a commit made meanwhile.
         `[ "$(git symbolic-ref -q HEAD || true)" != ${project} ] || git update-ref --no-deref HEAD ${main} ${main}
-git update-ref -m ${quote(mergeSubject(repo, builder))} ${project} ${merged} ${main}`,
+git update-ref --no-deref -m ${quote(mergeSubject(repo, builder))} ${project} ${merged} ${main}`,
       );
-      return { outcome: "merged", head: merged, foreignTests };
+      return {
+        outcome: "merged",
+        head: merged,
+        ...(value !== undefined && { value }),
+        foreignTests,
+      };
     });
   }
 
@@ -417,6 +554,23 @@ git rev-parse --verify HEAD`,
         this.worktree(repo, builder),
       );
       return { outcome: "updated" as const, head: oid(stdout.trim(), step) };
+    });
+  }
+
+  /** Removes the worktrees of these builders, uncommitted work included.
+   * Branches stay. */
+  removeWorktrees(repo: ProjectRepo, builders: number[]) {
+    const dirs = builders.map((n) => quote(this.worktree(repo, n))).join(" ");
+    return attempt(async () => {
+      await this.git(
+        repo,
+        "remove worktrees",
+        `for dir in ${dirs}; do
+  rm -rf -- "$dir"
+  git worktree remove -f -f -- "$dir" 2>/dev/null || true
+done`,
+      );
+      return { outcome: "removed" as const };
     });
   }
 
@@ -447,13 +601,44 @@ git worktree prune`,
     return `${this.projectDir(repo)}/${name}`;
   }
 
-  /** Setup and checks on `commit`, in a new worktree removed afterwards. */
+  /** Throws when this check, or else the measure of `gate`, fails on `commit`,
+   * the project branch, as well. */
+  private async assertWorks(
+    repo: ProjectRepo,
+    commit: string,
+    checks: ProjectChecks,
+    gate: Gate,
+    check?: string,
+  ): Promise<void> {
+    // A check may need what the ones before it made.
+    const upTo = check === undefined ? 0 : checks.commands.indexOf(check) + 1;
+    const { failures, measured } = await this.check(
+      repo,
+      commit,
+      { ...checks, commands: checks.commands.slice(0, upTo) },
+      true,
+      check === undefined ? gate.command : undefined,
+      true,
+    );
+    const [failure] = failures;
+    if (!failure && (!measured || measured.value !== undefined)) return;
+    throw new StepError(
+      check === undefined ? `measure: ${gate.command}` : `check: ${check}`,
+      `${(failure ?? measured)?.output}\nIt fails on the project branch too, without this work`,
+    );
+  }
+
+  /** Setup and checks on `commit`, in a new worktree removed afterwards; then
+   * `measure`, when nothing failed. */
   private async check(
     repo: ProjectRepo,
     commit: string,
     checks: ProjectChecks,
     stopAtFirst: boolean,
-  ): Promise<CheckFailure[]> {
+    measure?: string,
+    /** In a round, which goes on alone: work that hangs is no better. */
+    hangingFails = measure !== undefined,
+  ): Promise<{ failures: CheckFailure[]; measured?: Measured }> {
     const worktree = this.worktree(repo, "merge");
     const dir = quote(worktree);
     try {
@@ -464,23 +649,36 @@ git worktree prune`,
 git worktree add -f -f --detach -- ${dir} ${commit}`,
       );
       if (checks.setup) await this.setup(repo, worktree, checks.setup);
-      const failures: CheckFailure[] = [];
-      for (const command of checks.commands) {
-        const { exitCode, output } = await this.command(
-          repo,
-          `check: ${command}`,
-          worktree,
-          command,
+      const run = async (step: string, command: string) => {
+        const result = await this.command(repo, step, worktree, command).catch(
+          (err: unknown) => {
+            if (hangingFails && err instanceof StepError && err.timedOut)
+              return { exitCode: 124, output: err.message };
+            throw err;
+          },
         );
-        if (exitCode === 0) continue;
+        const { exitCode, output } = result;
+        if (exitCode === 0) return result;
         // 137: killed, in practice by the kernel for lack of memory.
         if (exitCode === 137 || /No space left on device|ENOSPC/.test(output)) {
-          throw new StepError(`check: ${command}`, output || "killed");
+          throw new StepError(step, output || "killed");
         }
+        return result;
+      };
+      const failures: CheckFailure[] = [];
+      for (const command of checks.commands) {
+        const { exitCode, output } = await run(`check: ${command}`, command);
+        if (exitCode === 0) continue;
         failures.push({ command, exitCode, output });
         if (stopAtFirst) break;
       }
-      return failures;
+      if (measure === undefined || failures.length > 0) return { failures };
+      const { exitCode, output } = await run(`measure: ${measure}`, measure);
+      const value = exitCode === 0 ? readNumber(output) : undefined;
+      return {
+        failures,
+        measured: { ...(value !== undefined && { value }), output },
+      };
     } finally {
       // Best effort: the next run starts by removing what is left.
       await this.git(
@@ -605,6 +803,7 @@ exit "$code"`,
       throw new StepError(
         step,
         `${result.stdout}\ntimed out after ${timeoutMs / 1000} s`,
+        true,
       );
     }
     return result;
@@ -638,6 +837,13 @@ function builderRef(repo: ProjectRepo, builder: number): string {
 /** Also how a merge is found again in the history of the project branch. */
 function mergeSubject(repo: ProjectRepo, builder: number | ""): string {
   return `Merge atelier/${projectId(repo)}/${builder}`;
+}
+
+const MEASURE = "Measure";
+
+/** The command that prints the number a merge was kept for, or nothing. */
+function measureOf(commit: string): string {
+  return `git log -1 --no-show-signature --no-color --format='%(trailers:key=${MEASURE},valueonly)' ${commit} --`;
 }
 
 /** The command that prints the last merge of a builder, or nothing. */

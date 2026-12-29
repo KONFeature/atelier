@@ -17,7 +17,8 @@ export const PROJECT_LIMITS = {
   sessions: 50,
   /** Shortest time between two runs of a mission. */
   missionMinMinutes: 15,
-  missionMaxAttempts: 100,
+  /** Below `sessions`: each round of a measured mission has a build session. */
+  missionMaxAttempts: 40,
 } as const;
 
 // ── shared pieces ────────────────────────────────────────────────────────────
@@ -321,6 +322,10 @@ export type ProjectEventKind =
   | "session_ended"
   | "integration"
   | "attempt"
+  /** A mission's round starts. */
+  | "trigger"
+  /** It is over. */
+  | "attempt_result"
   | "pull_request"
   | "budget"
   | "lifecycle";
@@ -336,6 +341,22 @@ export interface ProjectEventView {
   at: string;
 }
 
+/** One round of a mission. */
+export interface MissionRoundView {
+  /** 0 is the measure taken before the first round. */
+  number: number;
+  /** An agent's words. */
+  title?: string;
+  /** What the measure printed. */
+  value?: number;
+  /** Absent while it runs. `done`: finished, in a mission without a measure. */
+  outcome?: "baseline" | "kept" | "dropped" | "done";
+  /** Why it was dropped, in fixed words. */
+  reason?: string;
+  startedAt: string;
+  endedAt?: string;
+}
+
 export interface ProjectDetail extends ProjectSummary {
   prompt: string;
   brief: string;
@@ -344,6 +365,8 @@ export interface ProjectDetail extends ProjectSummary {
   approvedAt?: string;
   mission?: ProjectMission;
   nextRunAt?: string;
+  /** Of the mission, oldest first. */
+  rounds?: MissionRoundView[];
   branch?: string;
   sessions: ProjectSessionView[];
   items: InboxItemView[];

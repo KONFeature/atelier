@@ -17,7 +17,12 @@ import type {
 import { ConflictError, NotFoundError } from "../shared/errors.ts";
 import { setDatabase } from "../shared/lib/db.ts";
 import { createProjectsContainer, type ProjectsDeps } from "./container.ts";
-import type { BuilderState, Integration } from "./integration.ts";
+import {
+  type BuilderState,
+  type Gate,
+  type Integration,
+  isBetter,
+} from "./integration.ts";
 import type { ProjectSandboxes, ProjectSandboxState } from "./sandboxes.ts";
 import { isBusy } from "./status.ts";
 
@@ -239,6 +244,12 @@ class FakeIntegration implements Integration {
     | (() => Promise<Outcome<"integrate">>)
   )[] = [];
   failing: string[] = [];
+  /** What the measure prints, one at a time; then no number. */
+  readonly measures: (
+    | number
+    | undefined
+    | (() => Promise<number | undefined>)
+  )[] = [];
   prepare?: () => Promise<Outcome<"prepareBuilder">>;
   checkout: Outcome<"adoptCheckout"> = { outcome: "ready", head: "c0" };
   start: Outcome<"checkoutHead"> = { outcome: "ready", head: "start" };
@@ -259,8 +270,11 @@ class FakeIntegration implements Integration {
     { projectId }: { projectId: string },
     n: number,
     setup?: string,
+    from?: string,
   ) {
-    this.calls.push(`prepare ${n}${setup ? ` ${setup}` : ""}`);
+    this.calls.push(
+      `prepare ${n}${setup ? ` ${setup}` : ""}${from ? ` from ${from}` : ""}`,
+    );
     if (this.prepare) return this.prepare();
     return {
       outcome: "prepared" as const,
@@ -286,18 +300,60 @@ class FakeIntegration implements Integration {
     };
   }
 
+  private async measure() {
+    const next = this.measures.shift();
+    const value = typeof next === "function" ? await next() : next;
+    return { ...(value !== undefined && { value }), output: "no idea" };
+  }
+
+  async measureProjectBranch(
+    _repo: unknown,
+    command: string,
+  ): Promise<Outcome<"measureProjectBranch">> {
+    this.calls.push(`measure c${this.head}: ${command}`);
+    const measured = await this.measure();
+    return { outcome: "measured", head: `c${this.head}`, ...measured };
+  }
+
+  async restore(_repo: unknown, { head }: Gate) {
+    this.calls.push(`restore ${head}`);
+    const at = `c${this.head}`;
+    const moved = head === at ? undefined : at;
+    this.head = Number(head.slice(1));
+    return { outcome: "restored" as const, moved };
+  }
+
+  async removeWorktrees(_repo: unknown, builders: number[]) {
+    this.calls.push(`remove ${builders.join(", ")}`);
+    return { outcome: "removed" as const };
+  }
+
   async integrate(
     _repo: unknown,
     n: number,
     checks: { commands: string[] },
+    gate?: Gate,
   ): Promise<Outcome<"integrate">> {
     this.calls.push(`merge ${n}: ${checks.commands.join(", ")}`);
     const next = this.merges.shift();
     const result = typeof next === "function" ? await next() : next;
     if (result && result.outcome !== "merged") return result;
+    const measured = gate && (await this.measure());
+    const value = measured?.value;
+    if (
+      gate &&
+      (value === undefined || !isBetter(gate.better, value, gate.best))
+    ) {
+      return { outcome: "not_better", output: "", ...measured };
+    }
     this.head++;
     return (
-      result ?? { outcome: "merged", head: `c${this.head}`, foreignTests: [] }
+      result ?? {
+        outcome: "merged",
+        head: `c${this.head}`,
+        ...(value !== undefined && { value }),
+        foreignTests: [],
+      }
     );
   }
 

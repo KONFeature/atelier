@@ -21,6 +21,7 @@ import type { Hints } from "./hints.ts";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import { isBrief } from "./items.ts";
 import { checkAnswer, titleOf } from "./launch.ts";
+import { assertOpen } from "./missions.ts";
 import {
   type Project,
   type ProjectStore,
@@ -350,8 +351,10 @@ export class InboxService {
     }
     const task = item.taskId ? tasks.snapshot(item.taskId) : undefined;
     if (!task) throw new ConflictError("There is no session to answer");
-    if (project) assertCanWork(project, tasks, inOrg);
-    else if (!inOrg(item.orgId, task.ownerId)) {
+    if (project) {
+      assertCanWork(project, tasks, inOrg);
+      assertOpen(project, task.taskId, this.deps);
+    } else if (!inOrg(item.orgId, task.ownerId)) {
       throw new ConflictError(
         "The session's owner is no longer in the organization",
       );

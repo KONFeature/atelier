@@ -159,6 +159,11 @@ async function building(count: number, input: { budgetUsd?: number } = {}) {
 const asked = () =>
   server.inbox.open().filter((i) => !i.dedupeKey.startsWith("stalled:"));
 
+/** The runs for something that happened: most scripts end without finish, so
+ * the coordinator gets one more. */
+const woken = () =>
+  contexts.filter((c) => c.events.at(-1)?.data.wrapUp !== true);
+
 const stalled = () =>
   server.inbox.open().find((i) => i.dedupeKey.startsWith("stalled:"));
 
@@ -272,7 +277,7 @@ test("the whole path: explore, brief, two builders, a conflict, review, pull req
   });
   const reviewer = h.tasks.started.at(-1);
   expect(reviewer).toMatchObject({ role: "review", cwd: "/worktrees/3" });
-  expect(reviewer?.prompt).toContain(`git diff c0 atelier/${id}/main`);
+  expect(reviewer?.prompt).toContain(`--text c0 refs/heads/atelier/${id}/main`);
   expect(reviewer?.prompt).not.toContain("LGTM");
   expect(detail(id).phase).toBe("review");
   await endTurn(reviewer?.taskId ?? "", "No findings.");
@@ -401,7 +406,7 @@ describe("launch", () => {
       await a.startSession({ role: "build", title: "B", prompt: "x" });
     });
     expect(detail(id).sessions[1]).toMatchObject({ state: "opening" });
-    const runs = contexts.length;
+    const runs = woken().length;
     for (let i = 0; i < 2; i++) {
       h.clock.now += 5 * 60_000;
       await server.supervisor.tick();
@@ -411,7 +416,7 @@ describe("launch", () => {
       state: "failed",
       error: "setup: no bun",
     });
-    expect(contexts).toHaveLength(runs + 1);
+    expect(woken()).toHaveLength(runs + 1);
   });
 
   test("a deleted session fails the project: what it spent is unknown", async () => {
@@ -450,7 +455,7 @@ describe("promote", () => {
       sessions: [{ taskId, role: "explore" }],
     });
     expect(asked()).toEqual([]);
-    expect(contexts).toHaveLength(1);
+    expect(woken()).toHaveLength(1);
   });
 
   test.each(["start", undefined])(
@@ -472,8 +477,8 @@ describe("promote", () => {
         a.startSession({ role: "review", title: "R" }).then(),
       );
       const prompt = h.tasks.started.at(-1)?.prompt ?? "";
-      expect(prompt).toContain(`git diff ${start ?? "c0"} `);
-      expect(prompt.includes("git log c0")).toBe(!start);
+      expect(prompt).toContain(` --text ${start ?? "c0"} `);
+      expect(prompt.includes(" log --format=medium c0")).toBe(!start);
     },
   );
 
@@ -683,7 +688,7 @@ describe("refusals", () => {
     expect(asked()).toEqual([]);
     expect(h.integration.calls.at(-1)).toBe("check c7: bun test");
     // Its result woke the coordinator again.
-    expect(contexts.at(-1)?.events.at(-1)?.data).toMatchObject({
+    expect(woken().at(-1)?.events.at(-1)?.data).toMatchObject({
       failing: ["bun test"],
     });
     expect(message).toContain("fails: bun test");
@@ -699,8 +704,11 @@ describe("nobody is left waiting", () => {
     await run(id, (a) =>
       a.messageSession({ sessionId: explorer, text: "more" }).then(),
     );
+    const runs = contexts.length;
     await later(16);
     expect(stalled()?.body).toContain("can't be delivered");
+    // The coordinator can't help it.
+    expect(contexts).toHaveLength(runs);
     return { id, explorer };
   }
 
@@ -828,7 +836,7 @@ describe("answers to the coordinator", () => {
       comments: [{ quote: "One", text: "Shorter" }],
     };
     await answer(revise, undefined, "ann");
-    expect(contexts.at(-1)?.events.at(-1)).toMatchObject({
+    expect(woken().at(-1)?.events.at(-1)).toMatchObject({
       kind: "decision",
       actor: { kind: "user", userId: "ann" },
       data: { answer: revise },
@@ -847,7 +855,7 @@ describe("answers to the coordinator", () => {
       "Unknown",
     );
     await answer({ kind: "approve", optionId: "1" });
-    expect(contexts.at(-1)?.events.at(-1)?.data.choice).toBe("Stripe");
+    expect(woken().at(-1)?.events.at(-1)?.data.choice).toBe("Stripe");
     expect(contexts.at(-1)?.approved).toBe(false);
   });
 
@@ -945,6 +953,29 @@ describe("merges", () => {
     expect(asked()[0]?.body).toContain("**Work left out:** B1");
   });
 
+  test("a builder with nothing to write leaves no work out", async () => {
+    const { id, builders } = await building(1);
+    h.integration.builders.set(1, { outcome: "no_commits", head: "c0" });
+    await endTurn(builders[0]);
+    await endTurn(builders[0]);
+    expect(detail(id).sessions[1]?.givenUp).toBe(true);
+    await run(id, (a) => a.finish({ summary: "Nothing to do." }).then());
+    expect(asked()).toMatchObject([{ body: "Nothing to do." }]);
+  });
+
+  test("a builder whose work went away is left out", async () => {
+    const { id, builders } = await building(1);
+    h.integration.builders.set(1, { outcome: "dirty", files: ["a.ts"] });
+    await endTurn(builders[0]);
+    h.integration.builders.set(1, { outcome: "no_commits", head: "c0" });
+    await endTurn(builders[0]);
+    expect(detail(id).sessions[1]?.givenUp).toBe(true);
+    await run(id, (a) => a.finish({ summary: "Nothing to do." }).then());
+    expect(asked()).toMatchObject([
+      { body: expect.stringContaining("Work left out") },
+    ]);
+  });
+
   test("a merged session that has nothing new stays merged", async () => {
     const { id, builders } = await building(1);
     await endTurn(builders[0]);
@@ -976,7 +1007,10 @@ describe("merges", () => {
       await settled();
     }
     expect(server.inbox.open()).toMatchObject([
-      { kind: "failure", body: expect.stringContaining("disk full") },
+      {
+        kind: "failure",
+        body: expect.stringContaining("    setup: disk full"),
+      },
     ]);
     h.clock.now += 60 * 60_000;
     await server.supervisor.tick();
@@ -1004,7 +1038,7 @@ describe("merges", () => {
     await answer({ kind: "approve" });
     await endTurn(h.tasks.started.at(-1)?.taskId ?? "");
     expect(h.integration.calls).toContain("merge 1: bun test");
-    expect(contexts.at(-1)?.events.at(-1)?.data.text).toContain(
+    expect(woken().at(-1)?.events.at(-1)?.data.text).toContain(
       "already failed before: bun lint",
     );
     await run(id, (a) => a.finish({ summary: "ok" }).then());
@@ -1075,7 +1109,8 @@ describe("runs", () => {
       const fresh = context.events.filter((e) => e.seq > context.cursor);
       expect(fresh.map((e) => e.kind)).toContain("session_ended");
     });
-    expect(detail(id).costUsd).toBeCloseTo(0.2);
+    // With the one more it got to finish.
+    expect(detail(id).costUsd).toBeCloseTo(0.3);
   });
 
   test("a session asked for just before a stop never starts", async () => {
@@ -1108,11 +1143,11 @@ describe("runs", () => {
     expect(detail(id).status).toBe("running");
     server = h.boot();
     await settled();
-    expect(contexts).toHaveLength(2);
+    expect(woken()).toHaveLength(2);
     expect(contexts[1]).toEqual(contexts[0] as CoordinatorContext);
     await server.supervisor.tick();
     await settled();
-    expect(contexts).toHaveLength(2);
+    expect(woken()).toHaveLength(2);
   });
 
   test("an error is tried again later, the third one asks the person", async () => {
@@ -1136,7 +1171,7 @@ describe("runs", () => {
     const again = { kind: "message" as const, text: "try again" };
     server.inbox.answer(item, { revision: 1, answer: again }, "owner");
     await settled();
-    expect(contexts).toHaveLength(4);
+    expect(woken()).toHaveLength(4);
   });
 
   test("40 runs without a person, and it asks", async () => {
@@ -1152,12 +1187,12 @@ describe("runs", () => {
     }
     await set(explorer, { state: "running", turnCount: 2 });
     await endTurn(explorer);
-    expect(contexts).toHaveLength(1);
+    expect(woken()).toHaveLength(1);
     expect(server.inbox.open()).toMatchObject([
       { kind: "failure", dedupeKey: `runs:${id}` },
     ]);
     await run(id, async () => {});
-    expect(contexts).toHaveLength(2);
+    expect(woken()).toHaveLength(2);
     expect(asked()).toEqual([]);
   });
 
@@ -1244,21 +1279,61 @@ describe("runs", () => {
 describe("nothing is happening", () => {
   test("a run that does nothing leaves one item, with what it said", async () => {
     const { id, explorer } = await plan();
-    script.push(async () => ({ said: "All is clear.\nTell me more." }));
+    const quiet: Turn = async () => ({ said: "All is clear.\nTell me more." });
+    script.push(quiet, quiet);
     await endTurn(explorer);
     const item = stalled();
     expect(item?.body).toContain("> All is clear.\n> Tell me more.");
     expect(detail(id).status).toBe("waiting");
+    server = h.boot();
     await later(60, 3);
     expect(server.inbox.open()).toHaveLength(1);
     // Dismissed, the project stops; a message starts it again.
     await dismiss("stalled:");
     await later(60, 3);
+    expect(contexts).toHaveLength(2);
     expect(server.inbox.open()).toEqual([]);
     expect(detail(id).status).toBe("stopped");
     await run(id, (a) => a.askHuman({ question: "Which?" }).then());
     expect(detail(id).status).toBe("waiting");
     expect(stalled()).toBeUndefined();
+  });
+
+  test("a run that ends without finish gets one more, once per word", async () => {
+    const { id, explorer, builders } = await building(1);
+    script.push((a) =>
+      a.messageSession({ sessionId: explorer, text: "Push it" }).then(),
+    );
+    await endTurn(builders[0]);
+    const summary: Turn = async () => ({ said: "All is merged and pushed." });
+    script.push(summary, (a) => a.finish({ summary: "Billing works." }).then());
+    const runs = contexts.length;
+    await endTurn(explorer);
+    expect(contexts).toHaveLength(runs + 2);
+    expect(contexts.at(-1)?.events.at(-1)?.data.text).toContain("call finish");
+    expect(server.inbox.open()).toMatchObject([
+      { kind: "result", body: "Billing works." },
+    ]);
+    // After another word it gets another, and the old result hides nothing.
+    await run(id, async () => {});
+    expect(contexts).toHaveLength(runs + 4);
+    expect(stalled()?.kind).toBe("failure");
+    expect(asked()).toMatchObject([{ body: "Billing works." }]);
+  });
+
+  test("errors in that run are tried again, then told", async () => {
+    const { id, explorer } = await plan();
+    const fail: Turn = async () => ({ outcome: "error", error: "529" });
+    script.push(async () => {}, fail, fail, fail);
+    await endTurn(explorer);
+    expect(server.inbox.open()).toEqual([]);
+    await later(5, 5);
+    expect(contexts).toHaveLength(4);
+    expect(server.inbox.open()).toMatchObject([{ dedupeKey: `errors:${id}` }]);
+    await dismiss("errors:");
+    await later(5, 2);
+    expect(contexts).toHaveLength(4);
+    expect(detail(id).status).toBe("stopped");
   });
 
   test("a person who asked reads the answer in the history", async () => {
@@ -1289,10 +1364,10 @@ describe("nothing is happening", () => {
       a.updateBrief({ brief: "One", proposedChecks: CHECKS }).then(),
     );
     await endTurn(explorer);
-    const runs = contexts.length;
+    const runs = woken().length;
     await dismiss("review:");
-    expect(contexts).toHaveLength(runs + 1);
-    expect(contexts.at(-1)?.events.at(-1)?.data.dismissed).toBe(true);
+    expect(woken()).toHaveLength(runs + 1);
+    expect(woken().at(-1)?.events.at(-1)?.data.dismissed).toBe(true);
     expect(detail(id).approvedAt).toBeUndefined();
   });
 
@@ -1534,6 +1609,8 @@ describe("what the person said", () => {
     const { id } = await answered();
     const [item, ...others] = server.inbox.open();
     expect(others).toEqual([]);
+    // An answer needs no other run.
+    expect(contexts.at(-1)?.events.at(-1)?.data.text).toBe("go on");
     expect(item).toMatchObject({
       kind: "result",
       title: "The coordinator answered: Add billing",

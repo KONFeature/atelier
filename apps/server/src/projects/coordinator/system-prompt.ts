@@ -16,7 +16,7 @@ How a project goes:
 5. When every build is merged, start one review session. Have real findings fixed, then merged, before going on.
 6. Then have an idle session, such as the explorer, push the project branch (atelier/<project>/main) and open the pull request. It changes no file.
    Tell it to push the branch without checking it out.
-7. Once it reports the pull request, call finish with a short summary. It names every bug a review found that was not fixed, even one outside the brief.
+7. Once it reports the pull request, call finish with a short summary. It names every bug a review found that was not fixed, even one outside the brief. A closing text is not a result: only finish gives the person one.
 
 A session knows nothing but its prompt: not the request, the brief or the other sessions. Write every prompt so it stands on its own: what to do, where to look, what not to touch, how to check it, and to commit its work when done. Explorers must not change files and should report what they found.
 
@@ -25,6 +25,10 @@ Ask the person only for what cannot be undone or is theirs to choose. Decide the
 What the person tells you after approving a brief is already decided: pass it on to the sessions, and do not send the brief back for it. Send a new brief only when their words change what the project is for, or leave open something that is theirs to choose.
 
 A stopped or cancelled session keeps its branch and its files: message it to go on rather than start another one for the same work.
+
+When the state has a <mission>, the approved brief is worked on in rounds. Code starts each one with a trigger event and ends it once nothing runs; you can't start or change them.
+- With a number to beat, a round is one build session trying one idea to improve it, unlike those listed for past rounds, after one explorer at most. The title of the build session names the idea: it is all that later rounds see of it. Code measures the work, then keeps it or drops it. Start no review and open no pull request in a round. When the mission is over, you are run once more: have the kept work reviewed and the pull request opened, then call finish. Nothing is built any more unless the person asks for it: name what the review found in your summary. Once they write or answer after the end, build and merge what they ask for as in any project, in new sessions.
+- Without a number, each round does the brief again from the start, up to its own finish, which ends the round. Sessions of earlier rounds are closed: start new ones.
 
 Never claim something no session reported. If a report is missing, vague or contradicts another, say so or check.
 

@@ -4,6 +4,7 @@ import {
   PROJECT_LIMITS,
   type ProjectDetail,
   type ProjectMessageRequest,
+  type ProjectMission,
   type ProjectPhase,
   type ProjectSessionView,
   type ProjectSummary,
@@ -26,6 +27,15 @@ import type { InboxStore } from "./inbox.store.ts";
 import { branchName, type Integration } from "./integration.ts";
 import { briefItem, isBrief, openReview } from "./items.ts";
 import { decodeAttachments, sessionPrompt, titleOf } from "./launch.ts";
+import {
+  assertMission,
+  assertOpen,
+  measureKey,
+  missionKey,
+  readMission,
+  roundKey,
+  storeMission,
+} from "./missions.ts";
 import {
   type Project,
   type ProjectStore,
@@ -107,6 +117,7 @@ export class ProjectService {
   detail(project: Project): ProjectDetail {
     const { projects, inbox, userName } = this.deps;
     const sessions = this.sessions(project.id);
+    const { rounds } = readMission(project.id, projects);
     return {
       ...this.summarize(project, sessions),
       prompt: project.prompt,
@@ -114,6 +125,12 @@ export class ProjectService {
       plan: project.plan,
       ...(project.checks && { checks: checksOf(project) }),
       ...(project.approvedAt && { approvedAt: project.approvedAt }),
+      ...(project.mission && {
+        mission: JSON.parse(project.mission) as ProjectMission,
+      }),
+      ...(project.nextRunAt &&
+        project.lifecycle === "active" && { nextRunAt: project.nextRunAt }),
+      ...((project.mission || rounds.length > 0) && { rounds }),
       ...(project.branch && { branch: project.branch }),
       sessions:
         project.mode === "coordinated"
@@ -185,7 +202,9 @@ export class ProjectService {
     project: Project,
     sessions: TaskSnapshot[],
   ): ProjectSummary {
-    const openItems = this.deps.inbox.open({ projectId: project.id }).length;
+    const items = this.deps.inbox.open({ projectId: project.id });
+    const openItems = items.length;
+    const scheduled = project.nextRunAt !== null;
     const coordinated = project.mode === "coordinated";
     const { supervisor } = this.deps;
     const over = isOverBudget(project, sessions);
@@ -202,8 +221,12 @@ export class ProjectService {
                   (s) => !(s.pending && (over || awaitsApproval(project, s))),
                 )
               : [],
-            openItems,
+            // The result of a round holds back no other.
+            scheduled
+              ? items.filter((i) => i.kind !== "result").length
+              : openItems,
             supervisor.coordinated.isWorking(project.id),
+            scheduled,
           )
         : projectStatus(project, sessions, openItems),
       ...(project.phase && { phase: project.phase as ProjectPhase }),
@@ -309,10 +332,15 @@ export class ProjectService {
     if (!coordinated && (checks !== undefined || mission !== undefined)) {
       throw new ConflictError("Checks and missions need a coordinated project");
     }
-    if (mission !== undefined) {
-      throw new ConflictError("Missions aren't available on this server");
+    if (mission) {
+      if (!this.canCoordinate) {
+        throw new ConflictError("This server has no coordinator model");
+      }
+      assertMission(project, mission);
     }
-    const review = transaction(() => {
+    const changesMission =
+      mission !== undefined && (mission !== null || project.mission !== null);
+    const { review, closed } = transaction(() => {
       projects.update(project.id, {
         ...(title !== undefined && { title }),
         ...(budgetUsd !== undefined && { budgetUsd }),
@@ -325,7 +353,17 @@ export class ProjectService {
           data: { budgetUsd },
         });
       }
-      if (checks === undefined) return undefined;
+      if (changesMission) storeMission(projects, project.id, mission, userId);
+      const closed = changesMission
+        ? inbox.closeOpen(
+            { projectId: project.id },
+            ({ dedupeKey }) =>
+              dedupeKey === measureKey(project.id) ||
+              dedupeKey === roundKey(project.id) ||
+              (mission !== null && dedupeKey === missionKey(project.id)),
+          )
+        : [];
+      if (checks === undefined) return { closed };
       projects.addEvent(project.id, {
         kind: "decision",
         actor: { kind: "user", userId },
@@ -333,11 +371,15 @@ export class ProjectService {
       });
       // Else approving the brief would bring the coordinator's checks back.
       const open = openReview(inboxStore, project.id);
-      if (!open || !isBrief(open)) return undefined;
+      if (!open || !isBrief(open)) return { closed };
       const roster = readRoster(project, this.deps);
       const item = briefItem(project, open.id, checks, roster);
-      return inboxStore.put(item) === "unchanged" ? undefined : item;
+      return {
+        closed,
+        review: inboxStore.put(item) === "unchanged" ? undefined : item,
+      };
     });
+    for (const item of closed) inbox.changed(item);
     if (review) inbox.changed(review);
     hints.emit("projects", project);
     if (coordinated) void supervisor.wake(project.id);
@@ -425,6 +467,7 @@ export class ProjectService {
       throw new NotFoundError("Session", taskId);
     }
     assertCanWork(project, tasks, inOrg);
+    if (taskId) assertOpen(project, taskId, this.deps);
     if (!target) {
       throw new ConflictError(
         project.lifecycle === "stopped"

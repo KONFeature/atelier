@@ -3,7 +3,13 @@
  * loop knows no project, org or owner id: `CoordinatorActions` are bound to
  * one project and enforce every rule themselves.
  */
-import type { ProjectChecks, ProjectPhase, TaskRole } from "@atelier/spec";
+import type {
+  MissionRoundView,
+  ProjectChecks,
+  ProjectMission,
+  ProjectPhase,
+  TaskRole,
+} from "@atelier/spec";
 import type { TaskState } from "../../sessions/index.ts";
 import type { ProjectEvent } from "../project.store.ts";
 
@@ -32,6 +38,16 @@ export interface CoordinatorContext {
   /** A person approved `brief` and `checks`. */
   approved: boolean;
   checks?: ProjectChecks;
+  /** Until the coordinator wrapped it up. */
+  mission?: Pick<ProjectMission, "measure" | "maxAttempts"> & {
+    /** Under way. */
+    round?: number;
+    /** The number to beat. */
+    best?: number;
+    over: boolean;
+    /** Oldest first, all of them. */
+    rounds: MissionRoundView[];
+  };
   /** Oldest first. Those after `cursor` are new since the last run. */
   events: ProjectEvent[];
   cursor: number;

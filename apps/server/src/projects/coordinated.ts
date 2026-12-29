@@ -12,7 +12,13 @@ import {
   type Integration,
   type ProjectRepo,
 } from "./integration.ts";
-import { projectItem, resultKey } from "./items.ts";
+import { lastWords, projectItem, resultKey } from "./items.ts";
+import {
+  type MissionState,
+  Missions,
+  goesOn as missionGoesOn,
+  readMission,
+} from "./missions.ts";
 import {
   type Project,
   type ProjectEvent,
@@ -47,6 +53,7 @@ type Shared = Pick<
 export class CoordinatedProjects {
   private readonly workshop: Workshop;
   private readonly wakes: Wakes;
+  private readonly missions: Missions;
   private readonly now: () => number;
   private readonly startedAt: number;
 
@@ -68,6 +75,12 @@ export class CoordinatedProjects {
       ...beside,
       merging: (id) => this.workshop.merging(id),
       actions: (id, since, signal) => createActions(beside, id, since, signal),
+    });
+    this.missions = new Missions({
+      ...beside,
+      measure: (project, state) => this.workshop.measure(project, state),
+      removeWorktrees: (project, builders) =>
+        this.workshop.removeWorktrees(project, builders),
     });
   }
 
@@ -159,8 +172,18 @@ export class CoordinatedProjects {
     // Stop, a deletion or an answer may have come during the cancels.
     const current = projects.get(id);
     if (!current) return;
-    const mayWork =
-      current.lifecycle === "active" && !over && inOrg(current.orgId, ownerId);
+    const isMember = inOrg(current.orgId, ownerId);
+    // Nobody would hear that its rounds have stopped.
+    if (
+      current.lifecycle === "active" &&
+      !isMember &&
+      missionGoesOn(readMission(id, projects))
+    ) {
+      const error = "The project's owner is no longer in the organization.";
+      this.shared.fail(current, first.task ?? unstarted(first), error);
+      return;
+    }
+    const mayWork = current.lifecycle === "active" && !over && isMember;
     if (mayWork) {
       this.workshop.kick(current);
       this.wakes.kick(current);
@@ -245,13 +268,14 @@ export class CoordinatedProjects {
   }
 
   /** Whatever left the project with nothing to do and nobody asked, the person
-   * hears of it. */
+   * hears of it, once the coordinator had another run to go on. */
   private followStall(
     project: Project,
     tasks: TaskSnapshot[],
     { mayWork, over }: { mayWork: boolean; over: boolean },
   ): void {
-    const { projects, inbox, inboxStore, sandboxes, deliveries } = this.deps;
+    const { projects, inbox, inboxStore, sandboxes, deliveries, coordinator } =
+      this.deps;
     const { id, ownerId, sandboxId } = project;
     const dedupeKey = stalledKey(id);
     const last = projects.events(id, 1)[0];
@@ -275,28 +299,47 @@ export class CoordinatedProjects {
         (mayArrive ||
           this.workshop.hasWork(project) ||
           this.wakes.willRun(project)));
-    const open = inboxStore.open({ projectId: id });
+    const mission = readMission(id, projects);
+    const inMission = missionGoesOn(mission);
+    // The result of an earlier round says nothing of this one.
+    const open = inboxStore
+      .open({ projectId: id })
+      .filter((i) => !(inMission && i.dedupeKey === resultKey(id)));
     // A restart or a failed retry looks like work for a moment, and an item
     // closed for it could not come back.
     if (
       undelivered &&
       !tasks.some((t) => t.state === "running" || t.state === "blocked") &&
       (mayWork || over) &&
-      open.some((item) => item.id === `itm_${id}_stalled_${last?.seq}`)
+      open.some((item) => item.id.startsWith(`itm_${id}_stalled_${last?.seq}`))
     ) {
       return;
     }
+    const waits =
+      over ||
+      project.approvedAt === null ||
+      open.some((i) => i.kind !== "result" && i.dedupeKey !== dedupeKey);
+    // Rounds that can't do anything would only be used up.
+    const canRun = coordinator !== undefined && !failed;
+    const quiet = mayWork && canRun && !goesOn && !waits && unread.length === 0;
+    if ((mayWork || over) && this.missions.follow(project, { quiet, waits })) {
+      this.close(project, (item) => item.dedupeKey === dedupeKey);
+      return;
+    }
+    const { seq, removed } = this.lastRequest(id);
+    const since = Math.max(seq, mission.overAt ?? 0);
     if (
       !last ||
       !(mayWork || over) ||
       goesOn ||
-      open.some((item) => item.dedupeKey !== dedupeKey) ||
-      this.hasFinished(id)
+      open.some((i) => i.kind !== "result" && i.dedupeKey !== dedupeKey) ||
+      // An earlier round's finish says nothing of the next ones.
+      (!inMission && this.hasFinished(id, since, mission))
     ) {
       this.close(project, (item) => item.dedupeKey === dedupeKey);
       return;
     }
-    if (open.length > 0) return;
+    if (open.some((item) => item.dedupeKey === dedupeKey)) return;
     const run = projects.eventsOf(id, { kinds: ["attempt"] }).at(-1);
     const said = run?.data.said;
     const why = over
@@ -307,9 +350,15 @@ export class CoordinatedProjects {
           ? `"${undelivered.title}" was stopped before it read a message. Write to it to have it go on.`
           : undelivered
             ? `A message to "${undelivered.title}" can't be delivered.`
-            : undefined;
+            : inMission && !coordinator
+              ? "This server has no coordinator model, so no round can run."
+              : undefined;
     const answered =
       !why && run?.data.replied && run.seq > projects.lastPersonSeq(id, SPOKEN);
+    // Any result still open is older than `since`. An answer adds nothing to it.
+    if (answered && open.length > 0) return;
+    const goOn = canRun && !why && !answered && !removed;
+    if (goOn && this.askToGoOn(project, since)) return;
     const item = projectItem(
       project,
       answered
@@ -321,7 +370,9 @@ export class CoordinatedProjects {
             body: `${said}\n\nNothing is running now.`,
           }
         : {
-            id: `itm_${id}_stalled_${last.seq}`,
+            // What keeps rounds from running can go and come back without an
+            // event, and a closed item doesn't open again.
+            id: `itm_${id}_stalled_${last.seq}${canRun ? "" : `_${this.now()}`}`,
             kind: "failure",
             dedupeKey,
             title: `Nothing is happening: ${project.title}`,
@@ -329,11 +380,7 @@ export class CoordinatedProjects {
               "No session is working and the coordinator isn't waiting for anything.",
               ...(why ? [why] : []),
               "Answer to say what to do next, or dismiss this to stop the project.",
-              ...(typeof said === "string"
-                ? [
-                    `The coordinator's last words:\n\n> ${said.replaceAll("\n", "\n> ")}`,
-                  ]
-                : []),
+              ...lastWords(run),
             ].join("\n\n"),
           },
     );
@@ -342,12 +389,49 @@ export class CoordinatedProjects {
     }
   }
 
+  /** One more run for the coordinator, once per `since`: false when it had it. */
+  private askToGoOn(project: Project, since: number): boolean {
+    const { id } = project;
+    const isNew = this.deps.projects.addEvent(id, {
+      kind: "lifecycle",
+      actor: SUPERVISOR,
+      data: {
+        wrapUp: true,
+        text: "Nothing is running and nothing waits for the person: call finish if the work is done, start what is missing, or ask the person",
+      },
+      key: `wrap-up:${id}:${since}`,
+    });
+    if (isNew) void this.shared.wake(id);
+    return isNew;
+  }
+
+  /** The person's last word. New checks, or a mission they removed, ask for
+   * nothing. */
+  private lastRequest(projectId: string): { seq: number; removed: boolean } {
+    const words = this.deps.projects
+      .eventsOf(projectId, { kinds: SPOKEN })
+      .filter(
+        (e) =>
+          e.actor.kind === "user" &&
+          (e.kind !== "decision" || e.data.checks === undefined),
+      );
+    const removed = words.at(-1)?.data.mission === null;
+    const last = words
+      .filter((e) => !removed || e.data.mission === undefined)
+      .at(-1);
+    return { seq: last?.seq ?? 0, removed };
+  }
+
   /** The person got a result, and nothing was said or started since. */
-  private hasFinished(projectId: string): boolean {
-    const { projects } = this.deps;
-    const spoke = projects.lastPersonSeq(projectId, SPOKEN);
-    const last = projects
-      .eventsOf(projectId, { kinds: ["message"], after: spoke })
+  private hasFinished(
+    projectId: string,
+    since: number,
+    { mission, overAt }: MissionState,
+  ): boolean {
+    // Without a measure, its end has an item of its own.
+    if (overAt === since && !mission?.measure) return true;
+    const last = this.deps.projects
+      .eventsOf(projectId, { kinds: ["message"], after: since })
       .at(-1);
     return last?.data.finished === true;
   }

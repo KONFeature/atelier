@@ -11,6 +11,8 @@ export const LIMITS = {
   text: 8_000,
   event: 10_000,
   lastReply: 2_000,
+  /** One line per round. */
+  mission: 12_000,
   /** Everything before the last block. */
   history: 200_000,
   firstEvents: 10,
@@ -25,7 +27,7 @@ const OMIT_STEP = 20;
 
 /** Every tag written here and in tools.ts. */
 const TAGS =
-  "agent_text|brief|checks|event|omitted|plan|refused|request|session|session_report|state|waiting_on_the_person";
+  "agent_text|brief|checks|event|mission|omitted|plan|refused|request|session|session_report|state|waiting_on_the_person";
 
 /** A `<` that isn't plainly "less than". A word with an odd letter may look
  * like one of the tags. */
@@ -187,6 +189,46 @@ function fitEvents(events: ProjectEvent[], room: number): string[] {
   ];
 }
 
+function missionBlock({
+  round,
+  maxAttempts,
+  measure,
+  best,
+  over,
+  rounds,
+}: NonNullable<CoordinatorContext["mission"]>): string {
+  const now =
+    round !== undefined
+      ? `round ${round} of ${maxAttempts} is under way`
+      : over
+        ? "the mission is over: wrap it up"
+        : "between two rounds: the next one starts by itself";
+  return wrap(
+    "mission",
+    [
+      now,
+      ...(measure
+        ? [
+            `number to beat: ${best ?? "unknown"}, ${measure.better} is better${measure.target === undefined ? "" : `, target ${measure.target}`}`,
+            `measured by: ${measure.command}`,
+          ]
+        : []),
+      ...rounds.map(({ number, title, value, outcome, reason }) =>
+        [
+          `round ${number}: ${outcome ?? "under way"}`,
+          ...(value === undefined ? [] : [`measured ${value}`]),
+          ...(reason ? [reason] : []),
+          // On one line and quoted, so that it can't pass for another round.
+          ...(title
+            ? [JSON.stringify(clip(title.replace(/\s+/g, " "), 120))]
+            : []),
+        ].join(", "),
+      ),
+    ].join("\n"),
+    LIMITS.mission,
+  );
+}
+
 function stateBlock(c: CoordinatorContext): string {
   const money = (usd: number | null, none: string) =>
     usd === null ? none : `$${usd.toFixed(2)}`;
@@ -206,6 +248,7 @@ function stateBlock(c: CoordinatorContext): string {
     `brief and checks approved: ${c.approved ? "yes" : "no"}`,
     `spent: ${money(c.spentUsd, "unknown")}, budget: ${money(c.budgetUsd, "none")}`,
     `events with seq above ${c.cursor} are new since your last run`,
+    c.mission ? missionBlock(c.mission) : "",
     wrap("plan", c.plan),
     wrap("checks", c.checks ? JSON.stringify(c.checks) : ""),
     hidden > 0 ? `${hidden} older sessions are not shown.` : "",

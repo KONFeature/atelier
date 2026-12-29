@@ -15,6 +15,12 @@ import type { InboxService } from "./inbox.service.ts";
 import type { InboxStore } from "./inbox.store.ts";
 import { brokenChecksId, projectItem } from "./items.ts";
 import {
+  lastStart,
+  missionContext,
+  readMission,
+  startsWork,
+} from "./missions.ts";
+import {
   type Project,
   type ProjectEvent,
   type ProjectStore,
@@ -25,8 +31,10 @@ import { spent } from "./status.ts";
 
 const log = createChildLogger("coordinator-wakes");
 
-/** Runs in a row without a word from a person. */
+/** Runs in a row without a word from a person or a new round. */
 const MAX_RUNS = 40;
+/** The same, in a round with one build session. */
+const MAX_ROUND_RUNS = 10;
 const MAX_ERRORS = 3;
 const RETRY_MS = 30_000;
 const CONTEXT_EVENTS = 400;
@@ -51,8 +59,12 @@ export interface WakesDeps {
 }
 
 /** Whether the coordinator has to hear of it. */
-function wakes({ kind, actor, taskId, data }: ProjectEvent): boolean {
+function wakes(event: ProjectEvent): boolean {
+  const { kind, actor, taskId, data } = event;
   if (actor.kind === "coordinator") return false;
+  if (startsWork(event)) return true;
+  // Code follows both: a mission that was set, and what became of its rounds.
+  if (data.mission !== undefined || data.round !== undefined) return false;
   // The merge of a build wakes it, with more to say.
   if (kind === "session_ended") return !data.mergeFollows;
   if (kind === "integration") {
@@ -97,9 +109,17 @@ export class Wakes {
   /** It is due and will run, now or after a pause. */
   willRun(project: Project): boolean {
     if (!this.deps.coordinator || !this.isDue(project)) return false;
-    const person = this.deps.projects.lastPersonSeq(project.id);
+    const person = lastStart(this.deps.projects, project.id);
     const attempts = this.attemptsSince(project.id, person);
-    return attempts.length < MAX_RUNS && errorsAtEnd(attempts) < MAX_ERRORS;
+    return (
+      attempts.length < this.maxRuns(project.id) &&
+      errorsAtEnd(attempts) < MAX_ERRORS
+    );
+  }
+
+  private maxRuns(projectId: string): number {
+    const { round } = readMission(projectId, this.deps.projects);
+    return round?.mission.measure ? MAX_ROUND_RUNS : MAX_RUNS;
   }
 
   abort(projectId: string): void {
@@ -115,13 +135,13 @@ export class Wakes {
     const { projects, coordinator } = this.deps;
     const { id } = project;
     if (!coordinator || this.runs.has(id) || !this.isDue(project)) return;
-    const person = projects.lastPersonSeq(id);
+    const person = lastStart(projects, id);
     const paused = this.paused.get(id);
     if (paused?.person === person && paused.until > this.deps.now()) return;
     const attempts = this.attemptsSince(id, person);
     if (errorsAtEnd(attempts) >= MAX_ERRORS) return;
-    if (attempts.length >= MAX_RUNS) {
-      this.askToGoOn(project, person);
+    if (attempts.length >= this.maxRuns(id)) {
+      this.askToGoOn(project, person, attempts.length);
       return;
     }
     const abort = new AbortController();
@@ -216,7 +236,7 @@ export class Wakes {
         },
       });
       if (!failed) return undefined;
-      const person = projects.lastPersonSeq(id);
+      const person = lastStart(projects, id);
       const errors = errorsAtEnd(this.attemptsSince(id, person));
       this.pause(id, person, errors);
       if (errors < MAX_ERRORS) return undefined;
@@ -238,9 +258,10 @@ export class Wakes {
     project: Project,
     events: ProjectEvent[],
   ): CoordinatorContext {
-    const { tasks, inboxStore, merging } = this.deps;
+    const { tasks, projects, inboxStore, merging } = this.deps;
     const { id } = project;
     const { sessions } = readRoster(project, this.deps);
+    const mission = missionContext(readMission(id, projects));
     return {
       prompt: project.prompt,
       brief: project.brief,
@@ -248,6 +269,7 @@ export class Wakes {
       phase: (project.phase ?? "explore") as CoordinatorContext["phase"],
       approved: project.approvedAt !== null,
       ...(project.checks && { checks: checksOf(project) }),
+      ...(mission && { mission }),
       events,
       cursor: project.coordinatorCursor,
       sessions: sessions.map((s) => {
@@ -276,13 +298,13 @@ export class Wakes {
     };
   }
 
-  private askToGoOn(project: Project, person: number): void {
+  private askToGoOn(project: Project, person: number, runs: number): void {
     const item = projectItem(project, {
       id: `itm_${project.id}_runs_${person}`,
       kind: "failure",
       dedupeKey: `runs:${project.id}`,
       title: `Still going: ${project.title}`,
-      body: `The coordinator ran ${MAX_RUNS} times without a word from you, so it stopped. Answer to let it go on, or tell it what to change.`,
+      body: `The coordinator ran ${runs} times without a word from you, so it stopped. Answer to let it go on, or tell it what to change.`,
     });
     if (transaction(() => this.deps.inboxStore.put(item)) === "created") {
       this.deps.inbox.announce(item);
@@ -292,7 +314,7 @@ export class Wakes {
   /** It runs again, so nothing is left to say about why it had stopped. */
   private closeOwnItems(projectId: string): void {
     const { inbox, projects } = this.deps;
-    const checks = brokenChecksId(projectId, projects.lastPersonSeq(projectId));
+    const checks = brokenChecksId(projectId, lastStart(projects, projectId));
     const closed = transaction(() =>
       inbox.closeOpen(
         { projectId },

@@ -28,6 +28,16 @@ import {
 } from "./items.ts";
 import { sessionPrompt } from "./launch.ts";
 import {
+  closedBecause,
+  gateOf,
+  isPast,
+  lastStart,
+  type MissionState,
+  readMission,
+  startGate,
+  storeBaseline,
+} from "./missions.ts";
+import {
   type Project,
   type ProjectStore,
   transaction,
@@ -38,6 +48,7 @@ import {
   conflictMessage,
   explorePrompt,
   reviewPrompt,
+  takenOffMessage,
   uncommittedMessage,
 } from "./prompts.ts";
 import {
@@ -149,6 +160,67 @@ export class Workshop {
     if (job) this.run(project.id, project.id, job.work, job.merging);
   }
 
+  /** Take the number a mission starts from. The caller checked that nothing
+   * else is at work. */
+  measure(project: Project, state: MissionState): void {
+    const { id } = project;
+    const command = state.mission?.measure?.command;
+    const key = `measure:${id}`;
+    if (!command || this.jobs.has(id) || !this.isDue(key)) return;
+    this.run(id, id, async () => {
+      const result = await this.inSandbox(project, (repo) =>
+        this.deps.integration.measureProjectBranch(
+          repo,
+          command,
+          checksOf(project).setup,
+        ),
+      );
+      const broken = result.outcome === "environment";
+      if (broken && !this.failed(key)) return;
+      this.failures.delete(key);
+      // Work asked for meanwhile is merged first, then this is taken again: a
+      // number to beat closes the builders that came before it.
+      if (this.isAtWork(id)) return;
+      storeBaseline(
+        this.deps,
+        id,
+        state,
+        broken
+          ? { broken, output: `${result.step}: ${result.detail}` }
+          : result,
+      );
+    });
+  }
+
+  /** A session works, or has something to read or to merge. */
+  private isAtWork(projectId: string): boolean {
+    const { projects, tasks, deliveries } = this.deps;
+    const project = projects.get(projectId);
+    return (
+      project !== undefined &&
+      (this.hasWork(project) ||
+        tasks
+          .snapshots({ projectId })
+          .some(
+            (t) =>
+              isBusy(t) ||
+              t.queuedMessages > 0 ||
+              deliveries.isPending(t.taskId),
+          ))
+    );
+  }
+
+  /** What this can't remove goes when the next session starts. */
+  removeWorktrees(project: Project, builders: number[]): void {
+    const { id } = project;
+    if (this.jobs.has(id)) return;
+    this.run(id, id, async () => {
+      await this.inSandbox(project, (repo) =>
+        this.deps.integration.removeWorktrees(repo, builders),
+      );
+    });
+  }
+
   /** Whether something is left to do, now or once a retry is due. */
   hasWork(project: Project): boolean {
     const roster = readRoster(project, this.deps);
@@ -173,7 +245,7 @@ export class Workshop {
         : undefined;
     const checks = checksOf(project);
     if (roster.checkRequested) return check(checks, "requested");
-    const builder = this.mergeable(roster, isDue);
+    const builder = this.mergeable(project, roster, isDue);
     if (builder) {
       return checks.commands.length === 0 || baselineOf(roster, checks)
         ? {
@@ -253,8 +325,15 @@ export class Workshop {
     const key = startOf(session);
     const outcome = await this.inSandbox(project, async (repo) => {
       const { setup } = checksOf(project);
+      const ready = builder && (await this.prepareRound(project, repo));
+      if (ready && ready.outcome === "environment") return ready;
       const prepared = builder
-        ? await integration.prepareBuilder(repo, builder, setup)
+        ? await integration.prepareBuilder(
+            repo,
+            builder,
+            setup,
+            ready ? ready.from : undefined,
+          )
         : undefined;
       if (prepared?.outcome === "environment") return prepared;
       await exclusive(id, async () => {
@@ -310,6 +389,36 @@ export class Workshop {
     });
   }
 
+  /** Before a worktree is made: those of past rounds go, and the project
+   * branch holds measured work only. `from` is that work, wherever an agent
+   * moves the branch next. */
+  private async prepareRound(project: Project, repo: ProjectRepo) {
+    const { projects, integration } = this.deps;
+    const state = readMission(project.id, projects);
+    if (!state.setAt) return undefined;
+    const past = readRoster(project, this.deps)
+      .sessions.filter((s) => isPast(state, s))
+      .flatMap((s) => s.builder ?? []);
+    if (past.length > 0) await integration.removeWorktrees(repo, past);
+    const gate = startGate(state);
+    if (!gate) return undefined;
+    const restored = await integration.restore(repo, gate);
+    if (restored.outcome === "environment") return restored;
+    // In the wrap-up it may be pushed already, and `finish` would not see it.
+    if (restored.moved && !state.round) {
+      projects.addEvent(project.id, {
+        kind: "integration",
+        actor: SUPERVISOR,
+        data: {
+          state: "restored",
+          head: gate.head,
+          text: takenOffMessage(project.id, restored.moved),
+        },
+      });
+    }
+    return { ...restored, from: gate.head };
+  }
+
   // ── checks on the project branch ─────────────────────────────────────────
 
   private async check(
@@ -353,7 +462,7 @@ export class Workshop {
       });
       if (error && reason === "requested") {
         const item = projectItem(current, {
-          id: brokenChecksId(id, projects.lastPersonSeq(id)),
+          id: brokenChecksId(id, lastStart(projects, id)),
           kind: "failure",
           dedupeKey: `checks:${id}`,
           title: `The checks can't run: ${current.title}`,
@@ -381,10 +490,14 @@ export class Workshop {
   // ── merges ───────────────────────────────────────────────────────────────
 
   private mergeable(
+    project: Project,
     { sessions }: Roster,
     isDue: (key: string) => boolean,
   ): ProjectSession | undefined {
-    const builders = sessions.filter((s) => s.role === "build" && s.task);
+    const mission = readMission(project.id, this.deps.projects);
+    const builders = sessions.filter(
+      (s) => s.role === "build" && s.task && !closedBecause(mission, s),
+    );
     if (builders.some(isFixing)) return undefined;
     const ready = builders.filter(
       (s) => isDue(`merge:${s.taskId}`) && this.isReady(s),
@@ -414,12 +527,20 @@ export class Workshop {
     roster: Roster,
     session: ProjectSession,
   ): Promise<void> {
-    const { integration } = this.deps;
+    const { integration, projects } = this.deps;
     const { task, builder } = session;
     if (!task || !builder) return;
+    const mission = readMission(project.id, projects);
+    const gate = gateOf(mission);
+    /** The round decides alone, so nobody has to hear of it. */
+    const decided = gate && { round: mission.round?.number };
     const checks = checksOf(project);
     const skipped = baselineOf(roster, checks)?.failing ?? [];
     const result = await this.inSandbox(project, async (repo) => {
+      if (gate) {
+        const restored = await integration.restore(repo, gate, builder);
+        if (restored.outcome === "environment") return restored;
+      }
       const state = await integration.builderState(repo, builder);
       // A merge that landed just before a crash has no record yet.
       const unrecorded =
@@ -427,15 +548,20 @@ export class Workshop {
         state.merge !== undefined &&
         !session.integrations.some((r) => r.head === state.merge);
       if (state.outcome !== "ready" && !unrecorded) return state;
-      const merged = await integration.integrate(repo, builder, {
-        ...checks,
-        commands: checks.commands.filter((c) => !skipped.includes(c)),
-      });
+      const merged = await integration.integrate(
+        repo,
+        builder,
+        {
+          ...checks,
+          commands: checks.commands.filter((c) => !skipped.includes(c)),
+        },
+        gate,
+      );
       if (merged.outcome === "merged") {
         // So that their next turn starts from this work.
         for (const s of readRoster(project, this.deps).sessions) {
           if (s.role !== "build" || !s.builder || !s.task) continue;
-          if (isBusy(s.task)) continue;
+          if (isBusy(s.task) || closedBecause(mission, s)) continue;
           await integration.fastForward(repo, s.builder);
         }
       }
@@ -467,9 +593,27 @@ export class Workshop {
           turn,
           head: result.head,
           checks,
+          ...decided,
+          ...(result.value !== undefined && { value: result.value }),
           ...(skipped.length > 0 && { skipped }),
           ...(foreignTests.length > 0 && { foreignTests }),
           text: `Merged "${session.title}"${verdict}`,
+        });
+      }
+      case "not_better": {
+        const { value } = result;
+        const reason =
+          value === undefined
+            ? "The measure printed no number"
+            : "It is not better";
+        return this.record(project.id, session, {
+          state: "dropped",
+          turn,
+          givenUp: true,
+          ...decided,
+          ...(value === undefined ? { output: result.output } : { value }),
+          reason,
+          text: `"${session.title}" is not merged. ${reason}${value === undefined ? "" : `: ${value}, against ${gate?.best}`}`,
         });
       }
       case "conflict":
@@ -491,14 +635,18 @@ export class Workshop {
           {
             state: result.outcome,
             turn,
-            ...(givenUp && { givenUp }),
+            ...(givenUp && { givenUp, ...decided }),
             ...details,
             text,
           },
           givenUp
-            ? {
-                problem: conflict ? text : `${text}\n\n${result.output}`,
-              }
+            ? gate
+              ? {}
+              : {
+                  problem: conflict
+                    ? text
+                    : `${text}\n\n${commandList([result.output])}`,
+                }
             : {
                 message: conflict
                   ? conflictMessage(project.id, result.files)
@@ -507,13 +655,19 @@ export class Workshop {
         );
       }
       case "environment": {
-        const text = `Could not merge "${session.title}". ${result.step}: ${result.detail}`;
+        const what = `Could not merge "${session.title}".`;
+        const error = `${result.step}: ${result.detail}`;
         const givenUp = this.failed(key);
         return this.record(
           project.id,
           session,
-          { state: "environment", turn, ...(givenUp && { givenUp }), text },
-          givenUp ? { problem: text } : {},
+          {
+            state: "environment",
+            turn,
+            ...(givenUp && { givenUp, ...decided }),
+            text: `${what} ${error}`,
+          },
+          givenUp ? { problem: `${what}\n\n${commandList([error])}` } : {},
         );
       }
       default: {
@@ -524,6 +678,7 @@ export class Workshop {
           return this.record(project.id, session, {
             state: "merged",
             turn,
+            ...decided,
             unchanged: true,
             text: `Nothing new to merge from "${session.title}"`,
           });
@@ -541,7 +696,8 @@ export class Workshop {
           {
             state: "uncommitted",
             turn,
-            ...(givenUp && { givenUp }),
+            ...(result.outcome === "no_commits" && { empty: true }),
+            ...(givenUp && { givenUp, ...decided }),
             text: `"${session.title}" can't be merged: ${why}`,
           },
           givenUp ? {} : { message: uncommittedMessage(branch, why) },

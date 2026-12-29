@@ -60,6 +60,8 @@ export function projectStatus(
   openItems: number,
   /** The coordinator runs, or code merges or checks. */
   working = false,
+  /** A mission's next round has a time. */
+  scheduled = false,
 ): ProjectStatus {
   if (project.lifecycle !== "active") return project.lifecycle;
   if (sessions.length === 0) return "starting";
@@ -68,5 +70,7 @@ export function projectStatus(
   }
   return openItems > 0 || sessions.some((s) => s.state === "blocked")
     ? "waiting"
-    : "idle";
+    : scheduled
+      ? "scheduled"
+      : "idle";
 }

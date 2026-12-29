@@ -2,7 +2,8 @@
  * What the coordinator's model can do, bound to one project and one run. The
  * model reads what agents write, so take every input for hostile: each rule is
  * checked here, against what is stored now, and a refusal says why. Nothing
- * here approves, or touches the checks in force, the budget or the owner.
+ * here approves, or touches the checks in force, the budget, the mission or
+ * the owner.
  */
 import {
   PROJECT_LIMITS,
@@ -36,10 +37,20 @@ import {
 } from "./items.ts";
 import { titleOf } from "./launch.ts";
 import {
+  lastStart,
+  type MissionState,
+  readMission,
+  refuseFinish,
+  refuseMessage,
+  refuseSession,
+  startGate,
+} from "./missions.ts";
+import {
   type Project,
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
+import { takenOffMessage } from "./prompts.ts";
 import {
   brokenOnBase,
   checksOf,
@@ -122,7 +133,11 @@ export function createActions(
   let ended = false;
 
   /** The project as it is now, if this run may still act on it. */
-  function current(): { project: Project; roster: Roster } {
+  function current(): {
+    project: Project;
+    roster: Roster;
+    mission: MissionState;
+  } {
     if (ended || signal.aborted) throw new ConflictError("The run has ended");
     const project = projects.get(projectId);
     if (project?.lifecycle !== "active" || project.mode !== "coordinated") {
@@ -133,7 +148,15 @@ export function createActions(
         "The project's owner is no longer in the organization",
       );
     }
-    return { project, roster: readRoster(project, deps) };
+    return {
+      project,
+      roster: readRoster(project, deps),
+      mission: readMission(projectId, projects),
+    };
+  }
+
+  function allow(refused: string | undefined): void {
+    if (refused) throw new ConflictError(refused);
   }
 
   function sessionOf({ sessions }: Roster, id: string): ProjectSession {
@@ -163,11 +186,12 @@ export function createActions(
     }
   }
 
-  /** The person's result no longer holds once work goes on. */
-  const closeResult = () =>
+  /** The person's result no longer holds once work goes on. That of a
+   * mission's last round does, until the next one has its own. */
+  const closeResult = ({ round }: MissionState) =>
     inbox.closeOpen(
       { projectId },
-      (item) => item.dedupeKey === resultKey(projectId),
+      (item) => !round && item.dedupeKey === resultKey(projectId),
     );
 
   function done(project: Project, closed: InboxItem[] = []): void {
@@ -184,7 +208,7 @@ export function createActions(
 
   return {
     async startSession({ role, title, prompt }): Promise<ActionResult> {
-      const { project, roster } = current();
+      const { project, roster, mission } = current();
       if (!["explore", "build", "review"].includes(role)) {
         throw new ValidationError("The role is explore, build or review");
       }
@@ -199,6 +223,7 @@ export function createActions(
           `A ${role} session needs a brief approved by a person: use update_brief`,
         );
       }
+      allow(refuseSession(mission, roster, role));
       const name = titleOf(required("title", title), "Session");
       const builder =
         role === "explore"
@@ -220,7 +245,7 @@ export function createActions(
           key: requestKey(taskId),
         });
         if (role !== "explore") projects.update(projectId, { phase: role });
-        return closeResult();
+        return closeResult(mission);
       });
       done(project, closed);
       return {
@@ -232,8 +257,9 @@ export function createActions(
     },
 
     async messageSession({ sessionId, text }): Promise<ActionResult> {
-      const { project, roster } = current();
+      const { project, roster, mission } = current();
       const session = sessionOf(roster, sessionId);
+      allow(refuseMessage(mission, session));
       // It can only wake a reviewer for a person's message, in our words.
       const reviewer = session.role === "review";
       const message = reviewer
@@ -274,7 +300,7 @@ export function createActions(
           data: { text: message },
           key: id,
         });
-        return closeResult();
+        return closeResult(mission);
       });
       void deliveries.send({
         id,
@@ -485,7 +511,8 @@ export function createActions(
     async finish({ summary }): Promise<ActionResult> {
       const said = required("summary", summary);
       const assertReady = () => {
-        const { project, roster } = current();
+        const { project, roster, mission } = current();
+        allow(refuseFinish(mission));
         if (openReview(inboxStore, projectId)) {
           throw new ConflictError("A question still waits for a person");
         }
@@ -505,28 +532,42 @@ export function createActions(
             `The work of session ${loose.taskId} isn't merged: wait for the merge, message it, or stop it to leave its work out`,
           );
         }
-        return { project, roster };
+        return { project, roster, mission };
       };
-      const { project: before } = assertReady();
+      const { project: before, mission: measured } = assertReady();
       const { sandboxId } = before;
       if (!sandboxId) throw new ConflictError("There is no sandbox");
       await deps.sandboxes.prepare(sandboxId, []);
       const repoDir = await deps.sandboxes.cwd(sandboxId, before);
+      const repo = { sandboxId, projectId, repoDir };
+      const gate = startGate(measured);
+      const restored = gate && (await integration.restore(repo, gate));
+      if (restored?.outcome === "environment") {
+        throw new ConflictError(
+          `The project branch can't be read: ${restored.detail}`,
+        );
+      }
       // The branch exists: this only reads where it is.
-      const branch = await integration.createProjectBranch(
-        { sandboxId, projectId, repoDir },
-        "HEAD",
-      );
+      const branch = await integration.createProjectBranch(repo, "HEAD");
       if (branch.outcome === "environment") {
         throw new ConflictError(
           `The project branch can't be read: ${branch.detail}`,
         );
       }
-      const { project, roster } = assertReady();
+      // It may have moved again since: the next call takes that off too.
+      const unmeasured =
+        restored?.moved ??
+        (gate && branch.head !== gate.head ? branch.head : undefined);
+      if (unmeasured) {
+        throw new ConflictError(
+          `${takenOffMessage(projectId, unmeasured)} Then call finish again`,
+        );
+      }
+      const { project, roster, mission } = assertReady();
       const checks = checksOf(project);
       if (!hasPassed(roster, checks, branch.head)) {
         // A word from a person is worth another try.
-        const person = projects.lastPersonSeq(projectId);
+        const person = lastStart(projects, projectId);
         const failed = roster.checkRuns.find(
           (run) =>
             run.reason === "requested" &&
@@ -558,13 +599,21 @@ export function createActions(
       }
       const skipped = brokenOnBase(roster, checks);
       // What the coordinator dropped, it replaced or explains itself.
-      const leftOut = roster.sessions.filter((s) => {
+      const { round } = mission;
+      const own = roster.sessions.filter((s) => !round || s.seq > round.seq);
+      const leftOut = own.filter((s) => {
         const last = s.integrations.at(-1);
-        return last?.givenUp && last.state !== "dropped";
+        // A measured round says itself what it dropped.
+        return (
+          last?.givenUp &&
+          last.state !== "dropped" &&
+          last.round === undefined &&
+          !s.integrations.every((i) => i.empty)
+        );
       });
       const foreignTests = [
         ...new Set(
-          roster.sessions.flatMap((s) =>
+          own.flatMap((s) =>
             s.integrations.flatMap((i) => i.foreignTests ?? []),
           ),
         ),
@@ -573,8 +622,11 @@ export function createActions(
         id:
           inboxStore
             .open({ projectId })
-            .find((i) => i.dedupeKey === resultKey(projectId))?.id ??
-          `itm_${safeNanoid()}`,
+            .find(
+              (i) =>
+                i.dedupeKey === resultKey(projectId) &&
+                (!round || i.createdAt >= round.view.startedAt),
+            )?.id ?? `itm_${safeNanoid()}`,
         kind: "result",
         dedupeKey: resultKey(projectId),
         title: project.title,

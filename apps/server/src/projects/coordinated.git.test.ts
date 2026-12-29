@@ -65,6 +65,102 @@ function commit(cwd: string, files: Record<string, string>) {
   git("commit -qm work", cwd);
 }
 
+test("a mission keeps the number of a merge a crash cut short, and only measured work", async () => {
+  const script: ((a: CoordinatorActions) => Promise<unknown>)[] = [];
+  /** The server dies once the project branch moved. */
+  let dies = false;
+  const h = createHarness({
+    integration: new ProjectIntegration(async (_id, { command, cwd }) => {
+      const result = sh(command, cwd);
+      if (dies && command.includes("update-ref -m 'Merge")) {
+        await new Promise(() => {});
+      }
+      return result;
+    }, home),
+    coordinator: async (_context, actions) => {
+      await script.shift()?.(actions);
+      return { outcome: "stopped", costUsd: null };
+    },
+  });
+  h.sandboxes.cwd = async () => repoDir;
+  let server = h.boot();
+  const wait = () => server.supervisor.settled();
+  const build = (title: string) => (a: CoordinatorActions) =>
+    a.startSession({ role: "build", title, prompt: title });
+  const lastBuild = () => {
+    const task = h.tasks.started.at(-1);
+    if (task?.role !== "build") throw new Error("no builder");
+    return task;
+  };
+
+  commit(repoDir, { "size.txt": "100\n" });
+  const { id } = server.projects.launch(
+    { prompt: "Shrink it", start: "plan", repoUrl: "https://github.com/a/b" },
+    { ownerId: "owner", orgId: "org" },
+  );
+  await wait();
+  const main = `atelier/${id}/main`;
+  script.push((a) => a.updateBrief({ brief: "Shrink" }));
+  h.tasks.set(h.tasks.started[0]?.taskId ?? "", { state: "idle" });
+  await wait();
+  const [brief] = server.inbox.open();
+  if (!brief) throw new Error("no brief");
+  const { revision } = brief;
+  server.inbox.answer(brief, { revision, answer: { kind: "approve" } }, "ann");
+  await wait();
+
+  const project = () => {
+    const found = server.projects.get(id);
+    if (!found) throw new Error("no project");
+    return found;
+  };
+  script.push(build("One"));
+  server.projects.update(
+    project(),
+    {
+      mission: {
+        trigger: { kind: "after-run", delayMinutes: 15 },
+        measure: { command: "cat size.txt", better: "lower" },
+        maxAttempts: 5,
+      },
+    },
+    "ann",
+  );
+  await wait();
+  const one = lastBuild();
+  commit(one.cwd, { "size.txt": "50\n" });
+  dies = true;
+  h.tasks.set(one.taskId, { state: "idle" });
+  while (git(`show ${main}:size.txt`) !== "50") await Bun.sleep(5);
+  const kept = git(`rev-parse ${main}`);
+  dies = false;
+  server = h.boot();
+  await wait();
+  expect(server.projects.detail(project()).rounds).toMatchObject([
+    { number: 0, value: 100 },
+    { number: 1, title: "One", outcome: "kept", value: 50 },
+  ]);
+  expect(git(`rev-parse ${main}`)).toBe(kept);
+  expect(existsSync(one.cwd)).toBe(false);
+
+  // A session moved the branch by itself: the next round doesn't start there.
+  git(`update-ref refs/heads/${main} ${git("rev-parse HEAD")}`);
+  script.push(build("Two"));
+  h.clock.now += 16 * 60_000;
+  await server.supervisor.tick();
+  await wait();
+  const two = lastBuild();
+  expect(git("rev-parse HEAD", two.cwd)).toBe(kept);
+  commit(two.cwd, { "size.txt": "70\n" });
+  h.tasks.set(two.taskId, { state: "idle" });
+  await wait();
+  expect(git(`rev-parse ${main}`)).toBe(kept);
+  expect(server.projects.detail(project()).rounds?.at(-1)).toMatchObject({
+    outcome: "dropped",
+    value: 70,
+  });
+}, 60_000);
+
 test("two builders, a failed check and a conflict fixed, one branch", async () => {
   const script: ((a: CoordinatorActions) => Promise<unknown>)[] = [];
   const failures: unknown[] = [];

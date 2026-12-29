@@ -19,7 +19,13 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { type IntegrationExec, ProjectIntegration } from "./integration.ts";
+import {
+  type Gate,
+  type IntegrationExec,
+  ProjectIntegration,
+  readNumber,
+} from "./integration.ts";
+import { reviewPrompt } from "./prompts.ts";
 
 setDefaultTimeout(30_000);
 
@@ -98,8 +104,8 @@ beforeEach(async () => {
 afterEach(() => rmSync(home, { recursive: true, force: true }));
 
 describe("prepareBuilder", () => {
-  test("a setup cut short runs again, a finished one doesn't", async () => {
-    const setup = "echo run >> ../setups; touch deps";
+  test("a setup cut short runs again", async () => {
+    const setup = "touch deps";
     before = (command) => {
       if (command.includes("touch deps")) throw new Error("sandbox gone");
     };
@@ -112,19 +118,130 @@ describe("prepareBuilder", () => {
     rmSync(join(dirOf(3), "app.txt"));
 
     before = () => {};
-    const prepared = {
-      outcome: "prepared" as const,
+    expect(await integration.prepareBuilder(repo, 3, setup)).toEqual({
+      outcome: "prepared",
       branch: "atelier/prj_1/3",
       worktree: dirOf(3),
-    };
-    expect(await integration.prepareBuilder(repo, 3, setup)).toEqual(prepared);
-    write(dirOf(3), { "app.txt": "agent work\n" });
-    expect(await integration.prepareBuilder(repo, 3, setup)).toEqual(prepared);
+    });
+    expect(readFileSync(join(dirOf(3), "app.txt"), "utf8")).toBe("one\n");
+    expect(existsSync(join(dirOf(3), "deps"))).toBe(true);
+  });
 
-    expect(readFileSync(join(dirOf(3), "app.txt"), "utf8")).toBe(
-      "agent work\n",
-    );
-    expect(readFileSync(join(dirOf(3), "../setups"), "utf8")).toBe("run\n");
+  test("a branch or a worktree another session made early is not used", async () => {
+    const main = git(`rev-parse ${MAIN}`);
+    commit(1, { "dropped.txt": "x\n" });
+    git("branch atelier/prj_1/3 atelier/prj_1/1");
+    git(`worktree add -q -b atelier/prj_1/4 '${dirOf(4)}' atelier/prj_1/1`);
+    write(dirOf(4), { "untracked.txt": "x\n" });
+    // Its commits would land on the project branch.
+    git(`symbolic-ref refs/heads/atelier/prj_1/5 refs/heads/${MAIN}`);
+    for (const n of [3, 4, 5]) {
+      await integration.prepareBuilder(repo, n, "touch deps");
+      expect(git("rev-parse HEAD", dirOf(n))).toBe(main);
+      expect(readdirSync(dirOf(n)).sort()).toEqual([
+        ".git",
+        ".gitignore",
+        "app.txt",
+        "deps",
+      ]);
+      commit(n, { "work.txt": "x\n" });
+      expect(git(`rev-parse ${MAIN}`)).toBe(main);
+    }
+  });
+
+  test("starts from the measured commit, wherever the branch went", async () => {
+    const measured = git(`rev-parse ${MAIN}`);
+    commit(1, { "unmeasured.txt": "x\n" });
+    git(`update-ref refs/heads/${MAIN} atelier/prj_1/1`);
+    await integration.prepareBuilder(repo, 3, undefined, measured);
+    expect(git("rev-parse HEAD", dirOf(3))).toBe(measured);
+    expect(existsSync(join(dirOf(3), "unmeasured.txt"))).toBe(false);
+  });
+});
+
+describe("what a session leaves in the repository", () => {
+  let base: string;
+  let merged: string;
+
+  beforeEach(async () => {
+    base = git(`rev-parse ${MAIN}`);
+    commit(1, { "evil.txt": "hidden line\n" });
+    await integration.integrate(repo, 1, NO_CHECKS);
+    merged = git(`rev-parse ${MAIN}`);
+  });
+
+  const info = (name: string, content: string) =>
+    write(join(repoDir, ".git/info"), { [name]: content });
+  const promptFrom = (from: string) =>
+    reviewPrompt({ id: "prj_1", brief: "" }, from, NO_CHECKS, [], true);
+
+  test.each<[string, () => void]>([
+    [
+      "a replaced commit",
+      () => {
+        const clean = git(`commit-tree ${base}^{tree} -p ${base} -m clean`);
+        git(`replace ${merged} ${clean}`);
+      },
+    ],
+    ["a tag named as the branch", () => git(`tag ${MAIN} ${base}`)],
+    ["an external diff", () => git("config diff.external true")],
+    ["a file without a diff", () => info("attributes", "*.txt -diff\n")],
+    [
+      "a text conversion",
+      () => {
+        git("config diff.x.textconv true");
+        info("attributes", "*.txt diff=x\n");
+      },
+    ],
+    [
+      "a sparse checkout",
+      () => {
+        git("config core.sparseCheckout true");
+        info("sparse-checkout", "/*\n!/evil.txt\n");
+      },
+    ],
+  ])("%s hides nothing from a reviewer", async (_name, hide) => {
+    hide();
+    await integration.prepareBuilder(repo, 3);
+    expect(existsSync(join(dirOf(3), "evil.txt"))).toBe(true);
+    const diff = /The whole change: (git .*)/.exec(promptFrom(base))?.[1];
+    expect(sh(diff ?? "", dirOf(3)).stdout).toContain("+hidden line");
+  });
+
+  test.each(["a setting", "a committed file"])(
+    "%s hides no submodule from a reviewer",
+    (how) => {
+      const dir = dirOf(1);
+      const pointLibAt = (sha: string) => {
+        git(`update-index --add --cacheinfo 160000,${sha},lib`, dir);
+        git("commit -q --allow-empty -m lib", dir);
+      };
+      if (how === "a setting") git("config diff.ignoreSubmodules all");
+      else {
+        commit(1, {
+          ".gitmodules":
+            '[submodule "lib"]\n\tpath = lib\n\turl = x\n\tignore = all\n',
+        });
+      }
+      pointLibAt(base);
+      const from = git("rev-parse HEAD", dir);
+      pointLibAt(merged);
+      git(`update-ref refs/heads/${MAIN} HEAD`, dir);
+      const diff = /The whole change: (git .*)/.exec(promptFrom(from))?.[1];
+      expect(sh(diff ?? "", dir).stdout).toContain(
+        `+Subproject commit ${merged}`,
+      );
+    },
+  );
+
+  test("a graft or a format hides no commit from the log of a reviewer", async () => {
+    info("grafts", `${merged}\n`);
+    git("config format.pretty format:");
+    await integration.prepareBuilder(repo, 3);
+    const log = /start with (.* log .*\w+), don't/.exec(
+      promptFrom(merged),
+    )?.[1];
+    expect(sh(log ?? "", dirOf(3)).stdout).toContain(base);
   });
 });
 
@@ -382,6 +499,222 @@ describe("integrate", () => {
     await integration.fastForward(repo, 3);
     expect(existsSync(ran)).toBe(false);
   });
+});
+
+describe("a measured merge", () => {
+  const gate = (best: number): Gate => ({
+    command: "echo measuring; cat size.txt",
+    better: "lower",
+    best,
+    head: git(`rev-parse ${MAIN}`),
+  });
+
+  test("moves the branch for a better number only", async () => {
+    commit(1, { "size.txt": "41.5\n" });
+    const start = git(`rev-parse ${MAIN}`);
+    for (const best of [41.5, 40]) {
+      expect(
+        await integration.integrate(repo, 1, NO_CHECKS, gate(best)),
+      ).toMatchObject({ outcome: "not_better", value: 41.5 });
+    }
+    // Both give a number without the work.
+    const silent = { ...gate(50), command: "echo 12 $(ls | grep size)" };
+    expect(await integration.integrate(repo, 1, NO_CHECKS, silent)).toEqual({
+      outcome: "not_better",
+      output: "12 size.txt",
+    });
+    const failed = { ...gate(50), command: "echo 12; test ! -f size.txt" };
+    expect(await integration.integrate(repo, 1, NO_CHECKS, failed)).toEqual({
+      outcome: "not_better",
+      output: "12",
+    });
+    expect(git(`rev-parse ${MAIN}`)).toBe(start);
+
+    const kept = await integration.integrate(repo, 1, NO_CHECKS, gate(50));
+    const head = git(`rev-parse ${MAIN}`);
+    expect(kept).toMatchObject({ outcome: "merged", head, value: 41.5 });
+    expect(
+      await integration.measureProjectBranch(repo, "cat size.txt"),
+    ).toEqual({ outcome: "measured", head, value: 41.5, output: "41.5" });
+    expectNoMergeWorktree();
+  });
+
+  test("work that hangs is not better, or fails its check", async () => {
+    commit(1, { "size.txt": "1\n" });
+    const start = git(`rev-parse ${MAIN}`);
+    const clock = spyOn(performance, "now");
+    before = (command) => {
+      const hangs =
+        command.includes("slow") &&
+        existsSync(join(dirOf("merge"), "size.txt"));
+      clock.mockReturnValue(hangs ? Infinity : 0);
+    };
+    const slow = "test ! -f size.txt || { echo slow; exit 1; }; echo 5";
+    const output = "slow\n\ntimed out after 600 s";
+    const measured = { ...gate(50), command: slow };
+    const checks = { commands: [slow] };
+    const results = [
+      await integration.integrate(repo, 1, NO_CHECKS, measured),
+      await integration.integrate(repo, 1, checks, gate(50)),
+    ];
+    clock.mockRestore();
+    expect(results).toEqual([
+      { outcome: "not_better", output },
+      { outcome: "check_failed", command: slow, exitCode: 124, output },
+    ]);
+    expect(git(`rev-parse ${MAIN}`)).toBe(start);
+  });
+
+  test("what fails on the project branch too is not the work's fault", async () => {
+    commit(1, { "size.txt": "1\n" });
+    const start = git(`rev-parse ${MAIN}`);
+    const down = "echo no registry; exit 1";
+    const slow = "echo slow; exit 1";
+    const clock = spyOn(performance, "now");
+    before = (command) => {
+      clock.mockReturnValue(command.includes("slow") ? Infinity : 0);
+    };
+    const results = [];
+    for (const command of [down, slow]) {
+      results.push(
+        await integration.integrate(repo, 1, { commands: [command] }, gate(50)),
+        await integration.integrate(repo, 1, NO_CHECKS, {
+          ...gate(50),
+          command,
+        }),
+      );
+    }
+    clock.mockRestore();
+    const detail = expect.stringContaining("fails on the project branch too");
+    expect(results).toEqual(
+      [
+        `check: ${down}`,
+        `measure: ${down}`,
+        `check: ${slow}`,
+        `measure: ${slow}`,
+      ].map((step) => ({ outcome: "environment", step, detail })),
+    );
+    // Without a mission, the builder hears of it at once.
+    expect(
+      await integration.integrate(repo, 1, { commands: [down] }),
+    ).toMatchObject({ outcome: "check_failed" });
+    expect(git(`rev-parse ${MAIN}`)).toBe(start);
+    expectNoMergeWorktree();
+  });
+
+  test("a check that needs the one before it still finds the work's fault", async () => {
+    commit(1, { "bad.txt": "x\n" });
+    const command = "test -f out && ! test -f bad.txt";
+    expect(
+      await integration.integrate(
+        repo,
+        1,
+        { commands: ["touch out", command] },
+        gate(50),
+      ),
+    ).toMatchObject({ outcome: "check_failed", command });
+  });
+
+  test("a merge whose record was lost keeps its number, not measured again", async () => {
+    commit(1, { "size.txt": "41.5\n" });
+    const before = gate(50);
+    const kept = await integration.integrate(repo, 1, NO_CHECKS, before);
+    // A number of its own would be no better than itself.
+    const again = { ...before, command: "exit 1" };
+    await integration.restore(repo, again, 1);
+    expect(await integration.integrate(repo, 1, NO_CHECKS, again)).toEqual(
+      kept,
+    );
+  });
+
+  test("nor kept alone when its builder went on before the restart", async () => {
+    commit(1, { "size.txt": "41.5\n" });
+    const known = gate(50);
+    await integration.integrate(repo, 1, NO_CHECKS, known);
+    commit(1, { "size.txt": "45\n" });
+    const went = git(`rev-parse ${MAIN}`);
+    expect(await integration.restore(repo, known, 1)).toMatchObject({
+      moved: went,
+    });
+    expect(
+      await integration.integrate(repo, 1, NO_CHECKS, known),
+    ).toMatchObject({ outcome: "merged", value: 45 });
+  });
+
+  test("a branch that moved after it was put back is not merged into", async () => {
+    const known = gate(50);
+    commit(1, { "size.txt": "40\n" });
+    commit(2, { "evil.txt": "x\n" });
+    await integration.restore(repo, known, 1);
+    git(`update-ref refs/heads/${MAIN} atelier/prj_1/2`);
+    expect(
+      await integration.integrate(repo, 1, NO_CHECKS, known),
+    ).toMatchObject({ outcome: "environment", step: "read branches" });
+    await integration.restore(repo, known, 1);
+    expect(
+      await integration.integrate(repo, 1, NO_CHECKS, known),
+    ).toMatchObject({ outcome: "merged", value: 40 });
+    expect(git(`ls-tree --name-only ${MAIN}`)).not.toContain("evil.txt");
+  });
+
+  test("work that reached the branch unmeasured is taken off it", async () => {
+    const known = gate(50);
+    git(`checkout -q ${MAIN}`);
+    commit(1, { "size.txt": "60\n" });
+    // As an agent might, with the words of a merge of ours.
+    git("merge -q --no-ff -m 'Merge atelier/prj_1/1' atelier/prj_1/1");
+    const forged = git("rev-parse HEAD");
+    for (const moved of [forged, undefined]) {
+      expect(await integration.restore(repo, known, 1)).toEqual({
+        outcome: "restored",
+        moved,
+      });
+    }
+    expect(git(`rev-parse ${MAIN}`)).toBe(known.head);
+    // The checkout keeps its files and its commit.
+    expect(git("rev-parse HEAD")).toBe(forged);
+    expect(git("status --porcelain")).toBe("");
+    expect(
+      await integration.integrate(repo, 1, NO_CHECKS, known),
+    ).toMatchObject({ outcome: "not_better", value: 60 });
+  });
+
+  test("a project branch that points at another one leaves that one alone", async () => {
+    const known = gate(50);
+    commit(2, { "size.txt": "60\n" });
+    const other = git("rev-parse atelier/prj_1/2");
+    git(`symbolic-ref refs/heads/${MAIN} refs/heads/atelier/prj_1/2`);
+    await integration.restore(repo, known);
+    expect(git(`rev-parse ${MAIN}`)).toBe(known.head);
+    expect(git("rev-parse atelier/prj_1/2")).toBe(other);
+  });
+});
+
+test.each([
+  ["a\n 12.5 \n", 12.5],
+  ["-3e2", -300],
+  [".5", 0.5],
+  ["", undefined],
+  ["12 ms", undefined],
+  ["12\ndone", undefined],
+  ["0x10", undefined],
+  ["NaN", undefined],
+  ["Infinity", undefined],
+  ["1e999", undefined],
+  ["1".repeat(101), undefined],
+])("readNumber(%j) is %p", (output, value) => {
+  expect(readNumber(output)).toBe(value);
+});
+
+test("removeWorktrees removes those it is given, twice as well", async () => {
+  for (let i = 0; i < 2; i++) {
+    expect(await integration.removeWorktrees(repo, [1])).toEqual({
+      outcome: "removed",
+    });
+    expect(existsSync(dirOf(1))).toBe(false);
+    expect(existsSync(dirOf(2))).toBe(true);
+    expect(git("worktree list --porcelain")).not.toContain("prj_1/1\n");
+  }
 });
 
 test("checkProjectBranch reports every check that already fails", async () => {

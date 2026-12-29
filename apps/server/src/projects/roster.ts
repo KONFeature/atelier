@@ -43,19 +43,26 @@ export interface IntegrationRecord extends Record<string, unknown> {
     | "check_failed"
     | "uncommitted"
     | "environment"
-    /** The coordinator stopped it. */
+    /** The coordinator stopped it, or a mission's round left it out. */
     | "dropped";
   turn: number;
   /** Nothing more happens by itself. */
   givenUp?: true;
   /** Merged before, and nothing new since. */
   unchanged?: true;
+  /** `uncommitted`: it changed nothing at all. */
+  empty?: true;
   /** `merged`: the project branch after it, the checks it had to pass, and
    * those left out because they failed before. */
   head?: string;
   checks?: ProjectChecks;
   skipped?: string[];
   foreignTests?: string[];
+  /** In a mission's measured round: its number, what the measure printed, and
+   * why the work is left out, in fixed words. */
+  round?: number;
+  value?: number;
+  reason?: string;
   text: string;
 }
 
@@ -74,6 +81,8 @@ export interface CheckRun extends Record<string, unknown> {
 
 export interface ProjectSession {
   taskId: string;
+  /** Of the event that asked for it. */
+  seq: number;
   title: string;
   role: TaskRole;
   builder?: number;
@@ -121,6 +130,7 @@ export function readRoster(
     const task = tasks.snapshot(taskId);
     const session: ProjectSession = {
       taskId,
+      seq: event.seq,
       title: task?.title ?? data.title,
       role: data.role,
       ...(data.builder && {

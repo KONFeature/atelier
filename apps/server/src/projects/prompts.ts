@@ -67,13 +67,17 @@ export function reviewPrompt(
             `asked for:\n\n${clipStart(list(words), WORDS_CHARS)}`,
         ]
       : []),
-    `The whole change: git diff ${base} ${branch}`,
+    // Any session can write the git config, attributes, replaced commits and
+    // tags of this repository, and hide a change with them.
+    `The whole change: git --no-replace-objects diff --no-ext-diff --no-textconv --ignore-submodules=none --text ${base} refs/heads/${branch}`,
     ...(more
       ? [
           "The project began with a session whose own commits, if it made " +
             `any, end at ${base} and are not in that diff. They belong to the ` +
-            `change too: find where they start with git log ${base}, don't ` +
-            "trust origin/* in this repository for it, and review them as well.",
+            "change too: find where they start with " +
+            `GIT_GRAFT_FILE=/dev/null git --no-replace-objects log --format=medium ${base}, ` +
+            "don't trust origin/* in this repository for it (and .git/shallow " +
+            "can cut it short), and review them as well.",
         ]
       : []),
     ...(checks.commands.length > 0
@@ -85,6 +89,15 @@ export function reviewPrompt(
       "first, in 6,000 characters at most. Don't fix anything: your changes " +
       "are thrown away.",
   ].join("\n\n");
+}
+
+/** For the coordinator: `head` was the project branch, and isn't any more. */
+export function takenOffMessage(projectId: string, head: string): string {
+  return (
+    `The project branch had commits that nobody measured, up to ${head}, and they were taken off it. ` +
+    `If they were pushed, have an idle session push ${branchName(projectId, "main")} again as it is now, with --force-with-lease. ` +
+    `Name ${head} in your summary: a person may have added it, and can get it back with that.`
+  );
 }
 
 const TAKE_IN = (projectId: string) =>

@@ -1,7 +1,7 @@
 /** The inbox items of a coordinated project itself, not of one session. */
 import type { ProjectChecks } from "@atelier/spec";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
-import type { Project } from "./project.store.ts";
+import type { Project, ProjectEvent } from "./project.store.ts";
 import { baselineOf, type Roster } from "./roster.ts";
 
 /** Answering it goes to the coordinator. */
@@ -40,6 +40,14 @@ export function brokenChecksId(projectId: string, person: number): string {
 /** A brief to approve carries the checks it puts in force; a question doesn't. */
 export function isBrief(item: Pick<InboxItem, "details">): boolean {
   return item.details.proposedChecks !== undefined;
+}
+
+/** How the coordinator closed a run, for the end of an item. */
+export function lastWords(run?: ProjectEvent): string[] {
+  const said = run?.data.said;
+  return typeof said === "string"
+    ? [`The coordinator's last words:\n\n> ${said.replaceAll("\n", "\n> ")}`]
+    : [];
 }
 
 export function commandList(commands: string[]): string {

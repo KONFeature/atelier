@@ -19,6 +19,7 @@ import type { InboxStore, NewItem } from "./inbox.store.ts";
 import { resultKey } from "./items.ts";
 import { KeyedRunner } from "./keyed-runner.ts";
 import { attachmentPath, sessionPrompt } from "./launch.ts";
+import { goesOn, readMission } from "./missions.ts";
 import {
   type Project,
   type ProjectStore,
@@ -477,7 +478,8 @@ export class Supervisor {
           key: `merged:${id}:${pull.url}`,
         }) &&
         !wentOn &&
-        projects.update(id, { lifecycle: "done" }, ["active"]);
+        (goesOn(readMission(id, projects)) ||
+          projects.update(id, { lifecycle: "done" }, ["active"]));
       if (!merged) return undefined;
       return inbox.closeOpen(
         { projectId: id },
