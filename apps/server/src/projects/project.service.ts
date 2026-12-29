@@ -117,7 +117,7 @@ export class ProjectService {
   detail(project: Project): ProjectDetail {
     const { projects, inbox, userName } = this.deps;
     const sessions = this.sessions(project.id);
-    const { rounds } = readMission(project.id, projects);
+    const { rounds, overAt } = readMission(project.id, projects);
     return {
       ...this.summarize(project, sessions),
       prompt: project.prompt,
@@ -131,6 +131,7 @@ export class ProjectService {
       ...(project.nextRunAt &&
         project.lifecycle === "active" && { nextRunAt: project.nextRunAt }),
       ...((project.mission || rounds.length > 0) && { rounds }),
+      ...(overAt !== undefined && { missionOver: true }),
       ...(project.branch && { branch: project.branch }),
       sessions:
         project.mode === "coordinated"

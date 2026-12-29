@@ -469,7 +469,11 @@ export function createActions(
       if (!text) throw new ValidationError("Write the brief first");
       const answered = projects
         .eventsOf(projectId, { kinds: ["approved", "decision"], after: since })
-        .some((e) => e.actor.kind === "user" && !e.taskId);
+        .some(
+          // A mission that is set answers nothing, and wakes nobody.
+          ({ actor, taskId, data }) =>
+            actor.kind === "user" && !taskId && data.mission === undefined,
+        );
       if (answered) {
         throw new ConflictError(
           "A person has just answered: end your run, you are run again with it",

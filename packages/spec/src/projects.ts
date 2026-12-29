@@ -367,6 +367,8 @@ export interface ProjectDetail extends ProjectSummary {
   nextRunAt?: string;
   /** Of the mission, oldest first. */
   rounds?: MissionRoundView[];
+  /** No other round starts, unless the mission is saved again. */
+  missionOver?: boolean;
   branch?: string;
   sessions: ProjectSessionView[];
   items: InboxItemView[];

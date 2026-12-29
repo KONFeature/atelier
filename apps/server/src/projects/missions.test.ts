@@ -1,7 +1,11 @@
 /** Missions from one round to the next, over the same fakes as
  * `coordinated.test.ts`. The coordinator follows a script. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { PROJECT_LIMITS, type ProjectMission } from "@atelier/spec";
+import {
+  type InboxAnswer,
+  PROJECT_LIMITS,
+  type ProjectMission,
+} from "@atelier/spec";
 import { nextCron } from "../shared/lib/cron.ts";
 import type { ProjectsContainer } from "./container.ts";
 import type {
@@ -68,29 +72,39 @@ beforeEach(async () => {
   });
   server = h.boot();
   // A brief a person approved, and nothing left to do.
-  id = server.projects.launch(
-    { prompt: "Speed it up", start: "plan", repoUrl: "https://github.com/a/b" },
-    OWNER,
-  ).id;
-  await settled();
-  explorer = h.tasks.started[0]?.taskId ?? "";
-  script.push((a) =>
-    a.updateBrief({ brief: "# Faster", proposedChecks: CHECKS }),
-  );
-  await endTurn(explorer);
-  const [brief] = server.inbox.open();
-  if (!brief) throw new Error("no brief");
-  server.inbox.answer(
-    brief,
-    { revision: brief.revision, answer: { kind: "approve" } },
-    "owner",
-  );
-  await settled();
+  await propose();
+  await decide({ kind: "approve" });
 });
 
 afterEach(() => expect(thrown).toEqual([]));
 
 const settled = () => server.supervisor.settled();
+
+/** A new project, whose first session explores. */
+async function launch() {
+  id = server.projects.launch(
+    { prompt: "Speed it up", start: "plan", repoUrl: "https://github.com/a/b" },
+    OWNER,
+  ).id;
+  await settled();
+  explorer = lastTask();
+}
+
+/** A new project, whose brief waits for approval. */
+async function propose() {
+  await launch();
+  script.push((a) =>
+    a.updateBrief({ brief: "# Faster", proposedChecks: CHECKS }),
+  );
+  await endTurn(explorer);
+}
+
+async function decide(answer: InboxAnswer) {
+  const item = items().find((i) => i.kind === "review");
+  if (!item) throw new Error("no brief");
+  server.inbox.answer(item, { revision: item.revision, answer }, "owner");
+  await settled();
+}
 
 function project() {
   const found = server.projects.get(id);
@@ -102,7 +116,9 @@ const detail = () => server.projects.detail(project());
 const rounds = () => detail().rounds?.map((r) => [r.number, r.outcome]);
 /** Sessions live in real time, so a clock moved ahead finds them silent. */
 const items = () =>
-  server.inbox.open().filter((i) => !i.dedupeKey.startsWith("silence:"));
+  server.inbox
+    .open({ projectId: id })
+    .filter((i) => !i.dedupeKey.startsWith("silence:"));
 const lastTask = () => h.tasks.started.at(-1)?.taskId ?? "";
 
 async function setMission(mission: ProjectMission | null) {
@@ -157,6 +173,218 @@ async function nextRound(title: string, value?: number) {
   h.integration.measures.push(value);
   await endTurn(lastTask());
 }
+
+describe("set while the brief waits", () => {
+  beforeEach(async () => {
+    await propose();
+    contexts = [];
+  });
+
+  test("nothing starts before the approval, then the baseline and round 1", async () => {
+    h.integration.measures.push(100);
+    await setMission(MEASURED);
+    server = h.boot();
+    await later(60);
+    expect(h.integration.calls.join()).not.toContain("measure");
+    expect(contexts).toEqual([]);
+    expect(items()).toMatchObject([{ kind: "review" }]);
+    expect(detail()).toMatchObject({ status: "waiting", rounds: [] });
+    expect(detail().nextRunAt).toBeUndefined();
+
+    // Checks changed meanwhile are approved with the brief.
+    const checks = { commands: ["bun lint"] };
+    server.projects.update(project(), { checks }, "owner");
+    await settled();
+    contexts = [];
+    script.push(build("Cache it"));
+    await decide({ kind: "approve" });
+    expect(h.integration.calls).toContain("measure c0: bun bench");
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]?.events.at(-1)?.kind).toBe("trigger");
+    expect(rounds()).toEqual([
+      [0, "baseline"],
+      [1, undefined],
+    ]);
+    h.integration.measures.push(90);
+    await endTurn(lastTask());
+    expect(h.integration.calls).toContain("merge 1: bun lint");
+  });
+
+  test("on a schedule, the approval waits for the next time", async () => {
+    await setMission(CHORE);
+    await later(90);
+    expect(detail().nextRunAt).toBeUndefined();
+    await decide({ kind: "approve", note: "Keep the log" });
+    expect(contexts).toEqual([]);
+    expect(items()).toEqual([]);
+    expect(detail().status).toBe("scheduled");
+    script.push(finish());
+    h.clock.now = Date.parse(detail().nextRunAt ?? "");
+    await later(0);
+    expect(rounds()).toEqual([[1, "done"]]);
+    // The first round hears of what the person said with it.
+    const approval = contexts[0]?.events.find((e) => e.kind === "approved");
+    expect(approval?.data.answer).toMatchObject({ note: "Keep the log" });
+    expect(approval?.seq).toBeGreaterThan(contexts[0]?.cursor ?? 0);
+  });
+
+  test("a brief sent back keeps it", async () => {
+    await setMission(MEASURED);
+    script.push(async (a) => {
+      await a.updateBrief({ brief: "# Even faster" });
+    });
+    await decide({
+      kind: "revise",
+      comments: [{ quote: "", text: "Say how much" }],
+    });
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]).toMatchObject({
+      approved: false,
+      mission: { over: false },
+    });
+    h.integration.measures.push(100);
+    script.push(build("Cache it"));
+    await decide({ kind: "approve" });
+    expect(rounds()).toHaveLength(2);
+  });
+
+  test("set during a run, it doesn't hold back the brief a person asked for", async () => {
+    script.push(async (a) => {
+      server.projects.update(project(), { mission: MEASURED }, "owner");
+      await a.updateBrief({ brief: "# Smaller" });
+    });
+    await say("Make it smaller instead");
+    expect(project().brief).toBe("# Smaller");
+    expect(items()).toMatchObject([{ kind: "review" }]);
+  });
+
+  test("changed or removed first, the approval follows that", async () => {
+    await setMission(MEASURED);
+    await setMission(CHORE);
+    expect(detail().mission).toEqual(CHORE);
+    await setMission(null);
+    script.push(build("All of it"));
+    await decide({ kind: "approve" });
+    expect(contexts.at(-1)?.events.at(-1)?.kind).toBe("approved");
+    expect(h.tasks.started.at(-1)?.title).toBe("All of it");
+    expect(rounds()).toBeUndefined();
+  });
+
+  test("removed before the first round, the approval wakes the coordinator", async () => {
+    await setMission(CHORE);
+    await decide({ kind: "approve" });
+    expect(contexts).toEqual([]);
+    script.push(build("All of it"));
+    await setMission(null);
+    expect(h.tasks.started.at(-1)?.title).toBe("All of it");
+  });
+});
+
+describe("the pull request at the end", () => {
+  test("a missed target ends in one all the same", async () => {
+    const measure = { ...MEASURE, target: 50 };
+    const builder = await firstRound({ maxAttempts: 1, measure });
+    h.integration.measures.push(80);
+    script.push((a) => a.startSession({ role: "review", title: "Review" }));
+    await endTurn(builder);
+    expect(contexts.at(-1)?.mission).toMatchObject({
+      over: true,
+      best: 80,
+      rounds: [{ number: 0, value: 100 }, { outcome: "kept" }],
+    });
+    script.push((a) =>
+      a.messageSession({ sessionId: explorer, text: "Open it: 100 to 80" }),
+    );
+    await endTurn(lastTask(), "No findings.");
+    pull = {
+      url: PULL,
+      number: 1,
+      state: "open",
+      checks: "passing",
+      mergedAt: null,
+    };
+    script.push(finish("100 to 80, target 50 not reached"));
+    await endTurn(explorer);
+    expect(items()).toMatchObject([
+      {
+        kind: "result",
+        body: "100 to 80, target 50 not reached",
+        details: { headSha: "c1", pullRequest: { number: 1 } },
+      },
+    ]);
+  });
+
+  test("with nothing kept, it finishes without a review", async () => {
+    const builder = await firstRound({ maxAttempts: 1 });
+    h.integration.measures.push(200);
+    // The first call asks for the checks on the branch.
+    script.push(finish("Nothing kept"), finish("Nothing kept"));
+    await endTurn(builder);
+    expect(items()).toMatchObject([{ kind: "result", body: "Nothing kept" }]);
+    expect(h.tasks.started.some((t) => t.role === "review")).toBe(false);
+  });
+
+  async function setBudget(budgetUsd: number) {
+    server.projects.update(project(), { budgetUsd }, "owner");
+    await settled();
+  }
+
+  test("80% of the budget ends the rounds, and the rest can be spent", async () => {
+    await setBudget(10);
+    const builder = await firstRound();
+    h.tasks.set(builder, { costUsd: 7 });
+    h.integration.measures.push(80);
+    await endTurn(builder);
+    expect(detail().status).toBe("scheduled");
+    script.push(build("Again"));
+    await later(31);
+    h.tasks.set(lastTask(), { costUsd: 1 });
+    h.integration.measures.push(70);
+    script.push((a) => a.startSession({ role: "review", title: "Review" }));
+    await endTurn(lastTask());
+    expect(contexts.at(-1)?.events.at(-1)?.data.text).toContain(
+      "80% of the budget is spent",
+    );
+    expect(rounds()).toHaveLength(3);
+    expect(detail()).toMatchObject({ status: "running", phase: "review" });
+    h.tasks.set(lastTask(), { costUsd: 1 });
+    script.push(finish("100 to 70"));
+    await endTurn(lastTask());
+    expect(items()).toMatchObject([{ kind: "result", body: "100 to 70" }]);
+    // More money alone starts nothing: the mission is saved again for that.
+    await setBudget(100);
+    expect(detail()).toMatchObject({ missionOver: true });
+    await setMission(MEASURED);
+    expect(detail().missionOver).toBeUndefined();
+    expect(detail().nextRunAt).toBeDefined();
+  });
+
+  test("past the whole budget the person is asked, then it wraps up", async () => {
+    await setBudget(10);
+    const builder = await firstRound();
+    h.integration.measures.push(80);
+    h.tasks.set(builder, { costUsd: 11 });
+    await endTurn(builder);
+    expect(items()).toMatchObject([{ dedupeKey: `budget:${id}` }]);
+    expect(contexts.at(-1)?.mission?.over).toBe(false);
+    await setBudget(12);
+    expect(contexts.at(-1)?.mission).toMatchObject({ over: true, best: 80 });
+  });
+
+  test("an unknown cost, or no measure, ends nothing", async () => {
+    await setBudget(10);
+    new ProjectStore().update(id, { coordinatorCostUsd: 0 });
+    await firstRound();
+    expect(detail().costUsd).toBeCloseTo(0.1);
+    expect(rounds()).toHaveLength(2);
+    await propose();
+    await setBudget(10);
+    h.tasks.set(explorer, { costUsd: 9 });
+    await decide({ kind: "approve" });
+    await setMission(CHORE);
+    expect(detail().status).toBe("scheduled");
+  });
+});
 
 describe("with a measure", () => {
   test("better work is kept, equal, worse and unmeasured work is dropped", async () => {
@@ -1137,7 +1365,7 @@ describe("without a measure", () => {
   });
 });
 
-test("a mission needs an approved brief and times far enough apart", async () => {
+test("a mission needs a brief and times far enough apart", async () => {
   const cron = (expression: string) => () =>
     server.projects.update(
       project(),
@@ -1148,8 +1376,11 @@ test("a mission needs an approved brief and times far enough apart", async () =>
   expect(cron("nope")).toThrow("invalid The schedule");
   expect(cron("0 0 30 2 *")).toThrow("never fires");
   expect(cron("*/15 * * * *")).not.toThrow();
+  await launch();
+  expect(cron("@daily")).toThrow("needs a brief");
+  const solo = server.projects.launch({ prompt: "x", start: "go" }, OWNER);
   await settled();
-  script.push((a) => a.updateBrief({ brief: "# Other" }));
-  await say();
-  expect(cron("@daily")).toThrow("approved brief");
+  expect(() =>
+    server.projects.update(solo, { mission: CHORE }, "owner"),
+  ).toThrow("coordinated project");
 });

@@ -31,11 +31,15 @@ import {
   type Roster,
   readRoster,
 } from "./roster.ts";
+import { spent } from "./status.ts";
 
 const SUPERVISOR = { kind: "supervisor" } as const;
 const MINUTE_MS = 60_000;
 /** Later than that, a time was missed: the server was down, or work went on. */
 const LATE_MS = 5 * MINUTE_MS;
+/** Of the budget, for the rounds of a measured mission: the rest pays for the
+ * review and the pull request. */
+const ROUNDS_SHARE = 0.8;
 
 interface Round {
   number: number;
@@ -182,8 +186,8 @@ export function assertMission(
   project: Project,
   { trigger }: ProjectMission,
 ): void {
-  if (!project.approvedAt) {
-    throw new ConflictError("A mission needs an approved brief");
+  if (!project.approvedAt && !project.brief) {
+    throw new ConflictError("A mission needs a brief: wait for the first one");
   }
   if (project.lifecycle === "failed") {
     throw new ConflictError(project.error ?? "This project failed");
@@ -199,7 +203,7 @@ export function assertMission(
 }
 
 /** For use in a transaction. The next step takes the baseline and plans the
- * first round. */
+ * first round, once the brief is approved. */
 export function storeMission(
   projects: ProjectStore,
   projectId: string,
@@ -379,6 +383,11 @@ export function goesOn({ round, mission, overAt }: MissionState): boolean {
   return round !== undefined || (mission !== undefined && overAt === undefined);
 }
 
+/** It waits for its next round. */
+export function isBetweenRounds(state: MissionState): boolean {
+  return state.round === undefined && goesOn(state);
+}
+
 /** Since when runs and errors of the coordinator count: a person's last word,
  * or the last time code set it to work. */
 export function lastStart(projects: ProjectStore, projectId: string): number {
@@ -442,6 +451,8 @@ function whyDropped(build?: ProjectSession): string {
 function whyOver(
   { mission, best, rounds }: MissionState,
   sessions: number,
+  budgetUsd: number | null,
+  costUsd: number | null,
 ): string | undefined {
   if (!mission) return undefined;
   const { measure, maxAttempts } = mission;
@@ -454,8 +465,14 @@ function whyOver(
   }
   if (roundsDone(rounds) >= maxAttempts) return "its last round is done";
   // One is left for the review of a measured mission.
-  return sessions >= PROJECT_LIMITS.sessions - (measure ? 1 : 0)
-    ? `the project has used its ${PROJECT_LIMITS.sessions} sessions`
+  if (sessions >= PROJECT_LIMITS.sessions - (measure ? 1 : 0)) {
+    return `the project has used its ${PROJECT_LIMITS.sessions} sessions`;
+  }
+  return measure &&
+    budgetUsd !== null &&
+    costUsd !== null &&
+    costUsd >= budgetUsd * ROUNDS_SHARE
+    ? `${ROUNDS_SHARE * 100}% of the budget is spent, and the rest is for the review and the pull request. For more rounds, a person raises the budget, then saves the mission again`
     : undefined;
 }
 
@@ -491,7 +508,7 @@ export class Missions {
       waits: boolean;
     },
   ): boolean {
-    const { projects, now } = this.deps;
+    const { projects, tasks, now } = this.deps;
     const state = readMission(project.id, projects);
     const { mission, round } = state;
     if (round) {
@@ -500,7 +517,8 @@ export class Missions {
     }
     if (!mission || state.overAt !== undefined) return false;
     const { sessions } = readRoster(project, this.deps);
-    const over = whyOver(state, sessions.length);
+    const costUsd = spent(project, tasks.snapshots({ projectId: project.id }));
+    const over = whyOver(state, sessions.length, project.budgetUsd, costUsd);
     if (over) {
       if (quiet) this.end(project, state, over);
       return quiet;
@@ -510,7 +528,9 @@ export class Missions {
       if (quiet) this.deps.measure(project, state);
       return quiet;
     }
-    if (project.nextRunAt === null) return this.plan(project, state) && quiet;
+    if (project.nextRunAt === null) {
+      return project.approvedAt !== null && this.plan(project, state) && quiet;
+    }
     const late = now() - Date.parse(project.nextRunAt);
     if (late < 0) return quiet;
     // The first round after a run has no time of its own to miss.

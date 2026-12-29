@@ -436,6 +436,55 @@ describe("buildContext", () => {
     expect(state).not.toContain("\u2028");
   });
 
+  test("the end of a mission says where it started, how far it got, and what was kept", () => {
+    const end = (
+      best: number,
+      better: "lower" | "higher",
+      target?: number,
+      integration = "merged",
+    ) =>
+      buildContext(
+        context({
+          sessions: [
+            {
+              sessionId: "tsk_1",
+              role: "build",
+              title: "Cache it",
+              state: "idle",
+              integration,
+              lastReply: "",
+            },
+          ],
+          mission: {
+            maxAttempts: 1,
+            measure: { command: "bench", better, target },
+            best,
+            over: true,
+            rounds: [
+              { number: 0, outcome: "baseline", value: 100, startedAt: "" },
+            ],
+          },
+        }),
+      ).state;
+    expect(end(80, "lower", 50)).toContain(
+      "number at the start: 100, best: 80, lower is better, target 50 not reached\nwork was kept: yes",
+    );
+    expect(end(50, "lower", 50)).toContain("target 50 reached");
+    expect(end(100, "higher", undefined, "dropped")).toContain(
+      "best: 100, higher is better\nwork was kept: no",
+    );
+    // Measured again, after work that an earlier mission kept.
+    expect(end(100, "higher")).toContain("work was kept: yes");
+  });
+
+  test("a mission waits for the approval of the brief", () => {
+    const mission = { maxAttempts: 1, over: false, rounds: [] };
+    const state = (approved: boolean) =>
+      buildContext(context({ mission, approved })).state;
+    expect(state(false)).toContain("before the brief is approved");
+    expect(state(true)).toContain("between two rounds");
+  });
+
   test("long reviews leave room for the newest session and what waits", () => {
     const session = { title: "", state: "idle" as const };
     const { state } = buildContext(

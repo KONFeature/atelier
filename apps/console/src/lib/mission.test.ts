@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  approvalWords,
   changeWords,
   missionDraft,
   readMission,
@@ -30,6 +31,22 @@ describe("triggerWords", () => {
       "30 minutes after the last round ends",
     );
   });
+});
+
+test("an approval says what it starts, and when", () => {
+  const cron = { kind: "cron" as const, expression: "0 * * * *" };
+  expect(approvalWords({ trigger: cron, maxAttempts: 1 })).toBe(
+    "This project is set to repeat, up to 1 round. Once you approve, the first round starts on its schedule (Every hour). Nothing is built before it.",
+  );
+  expect(
+    approvalWords({
+      trigger: { kind: "after-run", delayMinutes: 30 },
+      measure: { command: "wc -l", better: "lower" },
+      maxAttempts: 5,
+    }),
+  ).toContain(
+    "up to 5 rounds. Once you approve, the starting point is measured, then the first round starts right away.",
+  );
 });
 
 describe("rounds", () => {

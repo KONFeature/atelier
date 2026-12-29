@@ -3,6 +3,7 @@
  * block each and byte-identical from a run to the next so the provider can
  * cache them, then a last block with whatever changes.
  */
+import { isBetter } from "../integration.ts";
 import type { ProjectEvent } from "../project.store.ts";
 import type { CoordinatorContext } from "./contract.ts";
 
@@ -189,27 +190,48 @@ function fitEvents(events: ProjectEvent[], room: number): string[] {
   ];
 }
 
-function missionBlock({
-  round,
-  maxAttempts,
-  measure,
-  best,
-  over,
-  rounds,
-}: NonNullable<CoordinatorContext["mission"]>): string {
+type Mission = NonNullable<CoordinatorContext["mission"]>;
+
+function numbers(
+  { better, target }: NonNullable<Mission["measure"]>,
+  { best, over, rounds }: Mission,
+  sessions: CoordinatorContext["sessions"],
+): string[] {
+  const goal = target === undefined ? "" : `, target ${target}`;
+  if (!over) {
+    return [`number to beat: ${best ?? "unknown"}, ${better} is better${goal}`];
+  }
+  const start = rounds.find((r) => r.number === 0)?.value;
+  const missed =
+    target !== undefined &&
+    (best === undefined || isBetter(better, target, best));
+  return [
+    `number at the start: ${start ?? "unknown"}, best: ${best ?? "unknown"}, ${better} is better${goal && `${goal} ${missed ? "not reached" : "reached"}`}`,
+    // The numbers don't tell: a new measure starts on top of work kept before.
+    `work was kept: ${sessions.some((s) => s.integration === "merged") ? "yes" : "no"}`,
+  ];
+}
+
+function missionBlock(
+  mission: Mission,
+  { approved, sessions }: CoordinatorContext,
+): string {
+  const { round, maxAttempts, measure, over, rounds } = mission;
   const now =
     round !== undefined
       ? `round ${round} of ${maxAttempts} is under way`
       : over
         ? "the mission is over: wrap it up"
-        : "between two rounds: the next one starts by itself";
+        : approved
+          ? "between two rounds: the next one starts by itself"
+          : "no round starts before the brief is approved";
   return wrap(
     "mission",
     [
       now,
       ...(measure
         ? [
-            `number to beat: ${best ?? "unknown"}, ${measure.better} is better${measure.target === undefined ? "" : `, target ${measure.target}`}`,
+            ...numbers(measure, mission, sessions),
             `measured by: ${measure.command}`,
           ]
         : []),
@@ -248,7 +270,7 @@ function stateBlock(c: CoordinatorContext): string {
     `brief and checks approved: ${c.approved ? "yes" : "no"}`,
     `spent: ${money(c.spentUsd, "unknown")}, budget: ${money(c.budgetUsd, "none")}`,
     `events with seq above ${c.cursor} are new since your last run`,
-    c.mission ? missionBlock(c.mission) : "",
+    c.mission ? missionBlock(c.mission, c) : "",
     wrap("plan", c.plan),
     wrap("checks", c.checks ? JSON.stringify(c.checks) : ""),
     hidden > 0 ? `${hidden} older sessions are not shown.` : "",

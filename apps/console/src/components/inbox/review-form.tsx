@@ -1,11 +1,24 @@
 import type { InboxAnswer, InboxItemView } from "@atelier/spec";
+import { useQuery } from "@tanstack/react-query";
 import { MessageSquarePlus, X } from "lucide-react";
 import { type RefObject, useEffect, useState } from "react";
+import { projectDetailQuery } from "@/api/queries/projects";
 import { ChecksView } from "@/components/projects/checks";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { MAX_QUOTES, QUOTE_CHARS, quoteOf, reviseComments } from "@/lib/inbox";
 import type { InboxDraft } from "@/lib/inbox-drafts";
+import { approvalWords } from "@/lib/mission";
+
+/** Says that the approval of a brief starts the project's rounds. */
+function MissionNote({ projectId }: { projectId: string }) {
+  const { data: project } = useQuery(projectDetailQuery(projectId));
+  // Between two rounds, a new brief starts nothing by itself. Once the mission
+  // is over, it is worked on as in any project.
+  return project?.mission && !project.missionOver && !project.rounds?.length ? (
+    <p className="text-sm">{approvalWords(project.mission)}</p>
+  ) : null;
+}
 
 /** The text selected inside `container`, if the selection is all in it. */
 function useSelectionIn(container: RefObject<HTMLElement | null>) {
@@ -113,6 +126,10 @@ export function ReviewForm({
             <ChecksView checks={checks} />
           ) : null}
         </div>
+      ) : null}
+
+      {checks && item.projectId ? (
+        <MissionNote projectId={item.projectId} />
       ) : null}
 
       {comments.length > 0 ? (

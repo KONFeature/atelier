@@ -40,19 +40,27 @@ const OUTCOMES: Record<
   done: { label: "Done", variant: "success" },
 };
 
+const AFTER_APPROVAL = "Rounds start once the brief is approved.";
+
 function Budget({
   project: { budgetUsd, sessions },
+  measured,
 }: {
   project: Pick<ProjectDetail, "budgetUsd" | "sessions">;
+  measured: boolean;
 }) {
+  const share = measured
+    ? " No round starts once 80% is spent: the last fifth pays for the review and the pull request."
+    : "";
   return budgetUsd && reportCosts(sessions) ? (
     <p className="text-sm text-muted-foreground">
       Budget: ${budgetUsd}, counted from the costs that sessions report.
+      {share}
     </p>
   ) : (
     <p className="rounded-md bg-warning/15 px-3 py-2 text-sm text-warning">
       {budgetUsd
-        ? `Budget: $${budgetUsd}, but some sessions report no cost, so more than that can be spent.`
+        ? `Budget: $${budgetUsd}, but some sessions report no cost, so more than that can be spent.${share}`
         : "No budget: rounds run unattended and can spend without limit. You can set one under Budget."}
     </p>
   );
@@ -89,6 +97,7 @@ function MissionForm({
       <p className="text-sm text-muted-foreground">
         Work is merged only when the number improves; without a measure, each
         round does the brief again.
+        {project.approvedAt ? "" : ` ${AFTER_APPROVAL}`}
       </p>
       <div className="space-y-1">
         <Label htmlFor={`${id}when`}>When a round starts</Label>
@@ -192,7 +201,7 @@ function MissionForm({
           className={FIELD}
         />
       </div>
-      <Budget project={project} />
+      <Budget project={project} measured={draft.command.trim() !== ""} />
       {"problem" in read ? (
         <p className="text-sm text-warning">{read.problem}</p>
       ) : null}
@@ -372,7 +381,7 @@ function MissionView({
           No measure: each round does the brief again.
         </p>
       )}
-      <Budget project={project} />
+      <Budget project={project} measured={measure !== undefined} />
       <div className="flex gap-2">
         <Button variant="outline" size="touch" onClick={onEdit}>
           Edit
@@ -386,6 +395,11 @@ function MissionView({
           Remove
         </Button>
       </div>
+      {project.missionOver ? (
+        <p className="text-sm">
+          The mission is over. To start more rounds, edit it and save.
+        </p>
+      ) : null}
       {measure ? <Chart rounds={rounds} target={measure.target} /> : null}
       {latest.length > 0 ? (
         <ul
@@ -400,8 +414,10 @@ function MissionView({
             />
           ))}
         </ul>
-      ) : (
-        <p className="text-sm text-muted-foreground">No round yet.</p>
+      ) : project.missionOver ? null : (
+        <p className="text-sm text-muted-foreground">
+          {project.approvedAt ? "No round yet." : AFTER_APPROVAL}
+        </p>
       )}
       {latest.length > SHOWN ? (
         <Button
@@ -430,8 +446,7 @@ function MissionView({
 export function Repeat({ project }: { project: ProjectDetail }) {
   const [editing, setEditing] = useState(false);
   const { mission } = project;
-  // A mission stays in view while a new brief waits, so it can be removed.
-  const offered = project.approvedAt && project.status !== "failed";
+  const offered = project.brief && project.status !== "failed";
   if (!mission && !offered && !editing) return null;
   return (
     <section className="space-y-3" aria-labelledby="repeat-heading">
@@ -451,6 +466,7 @@ export function Repeat({ project }: { project: ProjectDetail }) {
           <p className="text-sm text-muted-foreground">
             Run this again on a schedule, and keep only the work that improves a
             number you choose.
+            {project.approvedAt ? "" : ` ${AFTER_APPROVAL}`}
           </p>
           <Button
             variant="outline"

@@ -22,6 +22,21 @@ export function triggerWords(trigger: ProjectMission["trigger"]): string {
   return preset?.label ?? `On the cron schedule ${trigger.expression}, in UTC`;
 }
 
+/** What approving the brief of a project with a mission sets off. */
+export function approvalWords({
+  trigger,
+  measure,
+  maxAttempts,
+}: ProjectMission): string {
+  const starts =
+    trigger.kind === "cron"
+      ? `on its schedule (${triggerWords(trigger)})`
+      : "right away";
+  return `This project is set to repeat, up to ${maxAttempts} ${maxAttempts === 1 ? "round" : "rounds"}. Once you approve, ${
+    measure ? "the starting point is measured, then " : ""
+  }the first round starts ${starts}. Nothing is built before it.`;
+}
+
 /** Whether every session that ended a turn says what it cost. */
 export function reportCosts(
   sessions: Pick<ProjectSessionView, "state" | "costUsd">[],

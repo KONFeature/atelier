@@ -15,6 +15,7 @@ import type { InboxService } from "./inbox.service.ts";
 import type { InboxStore } from "./inbox.store.ts";
 import { brokenChecksId, projectItem } from "./items.ts";
 import {
+  isBetweenRounds,
   lastStart,
   missionContext,
   readMission,
@@ -100,10 +101,17 @@ export class Wakes {
   }
 
   /** Something it has not seen waits for it. */
-  isDue(project: Project): boolean {
-    return this.deps.projects
-      .eventsOf(project.id, { after: project.coordinatorCursor })
-      .some(wakes);
+  isDue({ id, coordinatorCursor }: Project): boolean {
+    const { projects } = this.deps;
+    const due = projects
+      .eventsOf(id, { after: coordinatorCursor })
+      .filter(wakes);
+    // Code starts the rounds of an approved brief. It counts again without a
+    // mission, which a person may remove before the first one.
+    return (
+      due.some((e) => e.kind !== "approved") ||
+      (due.length > 0 && !isBetweenRounds(readMission(id, projects)))
+    );
   }
 
   /** It is due and will run, now or after a pause. */
