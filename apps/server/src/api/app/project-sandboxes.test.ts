@@ -17,12 +17,17 @@ const project = (patch: Partial<Project> = {}) =>
     ...patch,
   }) as Project;
 
-const prebuild = (ref: string, source: object, branch?: string) =>
+const prebuild = (
+  ref: string,
+  source: object,
+  branch?: string,
+  clonePath = "code/shop",
+) =>
   ({
     ref,
     spec: {
       source,
-      repos: [{ url: REPO, clonePath: "code/shop", ...(branch && { branch }) }],
+      repos: [{ url: REPO, clonePath, ...(branch && { branch }) }],
     },
   }) as unknown as PrebuildRecord;
 
@@ -142,6 +147,8 @@ describe("a project's sandbox", () => {
     const prebuilds = [prebuild("p", { image: "base" })];
     const booted = { sandbox: { repos: [{ url: REPO }] }, bootedFrom: "p" };
     expect(await cwd({ prebuilds, ...booted })).toBe("/home/dev/code/shop");
+    const full = prebuild("p", { image: "base" }, undefined, "/home/dev/web");
+    expect(await cwd({ prebuilds: [full], ...booted })).toBe("/home/dev/web");
     await expect(cwd({})).rejects.toThrow("Could not clone");
     await expect(
       cwd({ prebuilds, ...booted }, { baseBranch: "dev" }),

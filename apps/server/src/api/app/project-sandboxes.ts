@@ -1,4 +1,5 @@
 /** The sandboxes of projects: `SandboxOps` behind what projects/ asks for. */
+import { posix } from "node:path";
 import {
   findRepoBasePrebuild,
   findRepoBranchPrebuild,
@@ -160,7 +161,8 @@ export function createProjectSandboxes({
         .find((p) => p.ref === bootedFrom?.ref);
       const clonePath =
         prebuild && prebuildRepoFor(prebuild, repoUrl)?.clonePath;
-      return `${VM.HOME}/${clonePath ?? repoCloneName(repoUrl)}`;
+      // A prebuild may name its clone by a full path.
+      return posix.resolve(VM.HOME, clonePath ?? repoCloneName(repoUrl));
     },
 
     orgOf(sandboxId) {
