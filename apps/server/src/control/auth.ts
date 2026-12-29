@@ -70,7 +70,7 @@ export async function verifyJwt(token: string): Promise<AuthUser | null> {
       id: "12345",
       username: "mock-user",
       avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4",
-      email: "12345+mock-user@users.noreply.github.com",
+      email: "mock-user@localhost",
       kind: "human",
       scope: "full",
     };

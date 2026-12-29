@@ -253,6 +253,13 @@
       "when": 1798506059684,
       "tag": "0035_projects_inbox",
       "breakpoints": true
+    },
+    {
+      "idx": 36,
+      "version": "6",
+      "when": 1798548226419,
+      "tag": "0036_local_user_email",
+      "breakpoints": true
     }
   ]
 }

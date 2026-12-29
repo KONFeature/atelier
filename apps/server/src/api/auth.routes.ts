@@ -86,7 +86,8 @@ function returnUrlOf(
 const MOCK_USER = {
   githubId: "12345",
   username: "mock-user",
-  email: "12345+mock-user@users.noreply.github.com",
+  // Signs commits in local mode: never an address that GitHub gives to someone.
+  email: "mock-user@localhost",
   avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4",
   accessToken: "mock-github-token",
 };
@@ -284,7 +285,9 @@ export function createAuthRoutes(container: ServerContainer) {
             return redirect(`${dashboardUrl}?login_error=unauthorized`);
           }
 
-          const email = `${ghUser.id}+${ghUser.login}@users.noreply.github.com`;
+          const email = isAuthBypassed()
+            ? MOCK_USER.email
+            : `${ghUser.id}+${ghUser.login}@users.noreply.github.com`;
           userService.upsertFromLogin(
             String(ghUser.id),
             ghUser.login,
