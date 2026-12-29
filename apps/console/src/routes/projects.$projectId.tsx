@@ -27,13 +27,14 @@ import {
   CoordinatorMessage,
   Phase,
 } from "@/components/projects/coordinated";
+import { Repeat } from "@/components/projects/mission";
 import { Promote } from "@/components/projects/promote";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSandboxDomain } from "@/hooks/use-sandbox-domain";
-import { formatRelativeTime } from "@/lib/formatters";
+import { formatDateTime, formatRelativeTime } from "@/lib/formatters";
 import { costLabel } from "@/lib/inbox";
 import { useInboxDrafts, withUnsent } from "@/lib/inbox-drafts";
 import {
@@ -113,6 +114,7 @@ function Project({ project }: { project: ProjectDetail }) {
       {coordinated ? (
         <>
           <Phase project={project} />
+          <Repeat project={project} />
           {project.status === "failed" ? null : (
             <CoordinatorMessage project={project} otherOwner={otherOwner} />
           )}
@@ -159,6 +161,9 @@ function Header({ project }: { project: ProjectDetail }) {
     cost,
     project.budgetUsd ? `budget $${project.budgetUsd}` : undefined,
     `started ${formatRelativeTime(project.createdAt)}`,
+    project.status === "scheduled" && project.nextRunAt
+      ? `next round ${formatDateTime(project.nextRunAt)}`
+      : undefined,
   ].filter(Boolean);
 
   return (

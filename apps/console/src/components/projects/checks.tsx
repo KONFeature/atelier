@@ -34,13 +34,24 @@ function Command({ command }: { command: string }) {
 }
 
 export function ChecksView({ checks }: { checks: ProjectChecks }) {
-  const all = [
-    ...(checks.setup ? [{ label: "Setup", command: checks.setup }] : []),
-    ...checks.commands.map((command, index) => ({
-      label: `Check ${index + 1}`,
-      command,
-    })),
-  ];
+  return (
+    <CommandList
+      commands={[
+        ...(checks.setup ? [{ label: "Setup", command: checks.setup }] : []),
+        ...checks.commands.map((command, index) => ({
+          label: `Check ${index + 1}`,
+          command,
+        })),
+      ]}
+    />
+  );
+}
+
+export function CommandList({
+  commands: all,
+}: {
+  commands: { label: string; command: string }[];
+}) {
   const marked = all.some(({ command }) =>
     showHidden(command).some((segment) => segment.mark),
   );
@@ -65,7 +76,7 @@ export function ChecksView({ checks }: { checks: ProjectChecks }) {
   );
 }
 
-function CommandField({
+export function CommandField({
   label,
   value,
   onChange,

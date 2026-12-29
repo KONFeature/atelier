@@ -106,6 +106,8 @@ const EVENT_LABELS: Record<ProjectEventView["kind"], string> = {
   session_ended: "finished a turn",
   integration: "reported",
   attempt: "ran",
+  trigger: "started a round",
+  attempt_result: "ended a round",
   pull_request: "found a pull request",
   budget: "set the budget",
   lifecycle: "changed the project's state",
@@ -163,6 +165,7 @@ const INTEGRATION_LABELS: Record<string, string> = {
   uncommitted: "found nothing to merge",
   environment: "couldn't merge",
   dropped: "left work out",
+  restored: "took unmeasured commits off the branch",
   check_requested: "asked for the checks",
   checked: "ran the checks",
 };
@@ -176,6 +179,13 @@ const RUN_LABELS: Record<string, string> = {
 function eventLabel(event: ProjectEventView): string {
   const { kind, actor, taskId, data } = event;
   switch (kind) {
+    case "trigger":
+    case "attempt_result":
+      if (typeof data.number === "number") {
+        const verb = kind === "trigger" ? "started" : "ended";
+        return `${verb} round ${data.number}`;
+      }
+      break;
     case "message":
       if (data.finished) return "finished the project";
       if (data.role) return "asked for a new session";
@@ -237,6 +247,10 @@ export function describeEvent(
     event.kind === "message" && what === "wrote"
       ? sessions.find((s) => s.taskId === event.taskId)?.title
       : undefined;
-  const text = event.data.mode ? undefined : eventText(event);
+  const fixed =
+    event.data.mode ||
+    event.kind === "trigger" ||
+    event.kind === "attempt_result";
+  const text = fixed ? undefined : eventText(event);
   return { who, what: to ? `wrote to “${to}”` : what, text };
 }

@@ -4,6 +4,7 @@ import type {
   ProjectChecks,
   ProjectDetail,
   ProjectMessageRequest,
+  ProjectMission,
   ProjectSummary,
 } from "@atelier/spec";
 import {
@@ -125,6 +126,28 @@ export function useSetProjectChecks(id: string) {
       toast.success("Checks saved");
     },
     onError: (error) => toast.error(error.message),
+  });
+}
+
+/** `null` removes it. A refused save is shown in the form. */
+export function useSetProjectMission(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (mission: ProjectMission | null) => {
+      unwrap(
+        await api.api.projects({ id }).patch({ mission }),
+        "Failed to save the settings",
+      );
+    },
+    onSuccess: async (_, mission) => {
+      await queryClient.invalidateQueries({
+        queryKey: queryKeys.projects.all,
+      });
+      toast.success(mission ? "Saved" : "Removed");
+    },
+    onError: (error, mission) => {
+      if (!mission) toast.error(error.message);
+    },
   });
 }
 
