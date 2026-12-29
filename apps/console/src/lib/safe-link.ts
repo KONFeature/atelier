@@ -20,14 +20,3 @@ export function safeHref(
   const domain = sandboxDomain.toLowerCase();
   return host === domain || host.endsWith(`.${domain}`) ? undefined : url.href;
 }
-
-/** The host a link opens, unless its label already starts with it: a label
- * that only mentions it could still look like another site. */
-export function hiddenHost(href: string, label: string): string | undefined {
-  const { host } = new URL(href);
-  const shown = label
-    .trim()
-    .replace(/^https:\/\//i, "")
-    .split(/[/?#]/)[0];
-  return host && shown?.toLowerCase() !== host ? host : undefined;
-}

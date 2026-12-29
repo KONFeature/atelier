@@ -13,8 +13,9 @@ import {
   type LucideIcon,
   X,
 } from "lucide-react";
-import { type KeyboardEvent, useRef, useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { currentUserQuery } from "@/api/queries/auth";
+import { ApiError } from "@/api/queries/error";
 import {
   useAnswerItem,
   useClaimItem,
@@ -23,25 +24,25 @@ import {
 import { projectsListQuery } from "@/api/queries/projects";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { QuestionFields } from "@/components/inbox/question-form";
+import { ReviewForm } from "@/components/inbox/review-form";
 import { Markdown } from "@/components/markdown";
 import { MessageBox } from "@/components/message-box";
 import { BudgetForm } from "@/components/projects/budget-form";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { OverflowMenu } from "@/components/ui/overflow-menu";
-import { Textarea } from "@/components/ui/textarea";
 import { useSandboxDomain } from "@/hooks/use-sandbox-domain";
 import { formatRelativeTime } from "@/lib/formatters";
 import { answerValues, checksLabel, costLabel } from "@/lib/inbox";
 import {
   clearInboxDraft,
   hasUnsentText,
-  type InboxDraft,
   updateInboxDraft,
   useInboxDrafts,
 } from "@/lib/inbox-drafts";
 import { safeHref } from "@/lib/safe-link";
 import { cn } from "@/lib/utils";
+import { markHidden } from "@/lib/visible-text";
 
 const KINDS: Record<
   InboxKind,
@@ -55,6 +56,20 @@ const KINDS: Record<
 
 /** The bodies folded to a few lines until opened. */
 const LONG_BODY = 320;
+
+/** What closing an item unanswered does. Items with no session are the
+ * project's own. */
+function dismissEffect({ kind, projectId, taskId }: InboxItemView): string {
+  if (projectId && !taskId) {
+    if (kind === "review") {
+      return "The coordinator is told you closed it without answering.";
+    }
+    if (kind === "failure") {
+      return "If nothing else is running, the project stops.";
+    }
+  }
+  return "The agent hears nothing back.";
+}
 
 /** The item's project, and whose git credentials its work uses when not the
  * person's. Claiming moves the item, never the credentials. */
@@ -119,105 +134,6 @@ function Facts({
   );
 }
 
-/** Pick an option (or approve as is), or send the document back. */
-function ReviewForm({
-  item,
-  draft,
-  pending,
-  closed,
-  onChange,
-  onAnswer,
-}: {
-  item: InboxItemView;
-  draft: InboxDraft | undefined;
-  pending: boolean;
-  closed: boolean;
-  onChange: (patch: Pick<InboxDraft, "text" | "optionId">) => void;
-  onAnswer: (answer: InboxAnswer) => void;
-}) {
-  const options = item.details.options ?? [];
-  const commands = [
-    ...(item.details.proposedChecks?.setup
-      ? [item.details.proposedChecks.setup]
-      : []),
-    ...(item.details.proposedChecks?.commands ?? []),
-  ];
-  const { optionId, text = "" } = draft ?? {};
-  const locked = pending || closed;
-  const comment = text.trim();
-  // An option gone from a newer version is no choice.
-  const picked = options.some((o) => o.id === optionId) ? optionId : undefined;
-
-  return (
-    <div className="space-y-3">
-      {options.length > 0 ? (
-        <div className="flex flex-col gap-2">
-          {options.map((option) => (
-            <Button
-              key={option.id}
-              variant={picked === option.id ? "default" : "outline"}
-              aria-pressed={picked === option.id}
-              disabled={locked}
-              onClick={() => onChange({ optionId: option.id })}
-              className="h-auto min-h-11 justify-between whitespace-normal text-left pointer-fine:min-h-9"
-            >
-              {option.label}
-              {option.recommended ? (
-                <span className="shrink-0 text-xs opacity-70">Recommended</span>
-              ) : null}
-            </Button>
-          ))}
-        </div>
-      ) : null}
-      {commands.length > 0 ? (
-        <div className="space-y-1.5 rounded-md border border-warning/40 p-3 text-sm">
-          <p>Approving lets these commands run in the sandbox:</p>
-          <pre className="whitespace-pre-wrap break-all font-mono text-xs">
-            {commands.join("\n")}
-          </pre>
-        </div>
-      ) : null}
-      <Textarea
-        rows={2}
-        value={text}
-        readOnly={locked}
-        aria-label="Comment"
-        placeholder="Comment (needed to ask for changes)"
-        onChange={(e) => onChange({ text: e.target.value })}
-        className="font-sans text-[16px] pointer-fine:text-sm"
-      />
-      {closed ? null : (
-        <div className="flex flex-wrap justify-end gap-2">
-          <Button
-            variant="outline"
-            size="touch"
-            disabled={!comment || pending}
-            onClick={() =>
-              onAnswer({ kind: "revise", comments: [{ text: comment }] })
-            }
-          >
-            Ask for changes
-          </Button>
-          <Button
-            size="touch"
-            loading={pending}
-            disabled={options.length > 0 && !picked}
-            onClick={() =>
-              onAnswer({
-                kind: "approve",
-                ...(picked ? { optionId: picked } : {}),
-                ...(comment ? { note: comment } : {}),
-              })
-            }
-          >
-            {options.length > 0 ? "Go with this one" : "Approve"}
-          </Button>
-        </div>
-      )}
-    </div>
-  );
-}
-
 /**
  * One inbox item, handled in place: every kind shows what is needed to decide
  * and its actions. The content is frozen once the person starts on it, so
@@ -252,18 +168,23 @@ export function InboxItem({
   );
   const [writing, setWriting] = useState(!!draft?.text);
   const [dismissOpen, setDismissOpen] = useState(false);
+  const [refused, setRefused] = useState(false);
+  const doc = useRef<HTMLDivElement>(null);
 
   const item = frozen ?? latest;
   const values = draft?.values ?? {};
   const unsent = draft !== undefined && hasUnsentText(draft);
   const outdated = latest.revision > item.revision;
   const kind = KINDS[item.kind];
+  // A brief is approved as written: nothing in it may be invisible.
+  const shown = item.details.proposedChecks ? markHidden : String;
+  const body = shown(item.body);
   // A question's title is its first line, cut short: a one-line question
   // reads better whole.
   const heading =
-    item.kind === "question" && item.body && !item.body.includes("\n")
-      ? item.body
-      : item.title;
+    item.kind === "question" && body && !body.includes("\n")
+      ? body
+      : shown(item.title);
   const overBudget =
     item.kind === "failure" &&
     project?.budgetUsd !== undefined &&
@@ -271,6 +192,9 @@ export function InboxItem({
   const fields = item.kind === "question" ? (item.details.fields ?? []) : [];
   const readyValues = answerValues(fields, values);
   const review = item.kind === "review";
+  // Without checks to approve, a review is the coordinator asking something.
+  const label =
+    review && !item.details.proposedChecks ? "Question" : kind.label;
   const long = item.body.length > LONG_BODY || item.body.split("\n").length > 6;
   // A question is read in full: it asks for a decision.
   const folded = !expanded && (review || (long && item.kind !== "question"));
@@ -280,12 +204,27 @@ export function InboxItem({
   // A launch that failed has no session to talk to.
   const canRetry = project?.status !== "failed";
 
-  const answer = (value: InboxAnswer) =>
-    answerItem.mutate({
-      id: item.id,
-      revision: item.revision,
-      answer: value,
-    });
+  const answer = (value: InboxAnswer) => {
+    setRefused(false);
+    answerItem.mutate(
+      { id: item.id, revision: item.revision, answer: value },
+      {
+        onError: (error) =>
+          setRefused(error instanceof ApiError && error.status === 409),
+      },
+    );
+  };
+
+  const showLatest = () => {
+    setFrozen(latest);
+    // Options are numbered: the same id can now be another proposal.
+    if (draft) updateInboxDraft(latest, { optionId: undefined });
+  };
+
+  // Refused because it changed: the new version is what there is to answer.
+  useEffect(() => {
+    if (refused && outdated && !closed) showLatest();
+  });
 
   function open() {
     setExpanded(true);
@@ -303,7 +242,8 @@ export function InboxItem({
           ?.querySelector<HTMLElement>(
             "[data-actions] button, [data-actions] textarea",
           )
-          ?.focus(),
+          // Or it scrolls past the document to decide on.
+          ?.focus({ preventScroll: true }),
       );
     }
   }
@@ -354,7 +294,7 @@ export function InboxItem({
       ref={root}
       tabIndex={-1}
       data-inbox-id={item.id}
-      aria-label={`${kind.label}: ${item.title}`}
+      aria-label={`${label}: ${item.title}`}
       onKeyDown={onKeyDown}
       onFocus={(event) => {
         if (event.target !== root.current) {
@@ -370,7 +310,7 @@ export function InboxItem({
             {heading}
           </h3>
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {kind.label}
+            {label}
             {showProject &&
             item.projectTitle &&
             item.projectTitle !== item.title ? (
@@ -400,7 +340,7 @@ export function InboxItem({
         open={dismissOpen}
         onOpenChange={setDismissOpen}
         title="Dismiss without answering?"
-        description={`It leaves ${mine ? "your" : `${item.ownerName}'s`} inbox for good, and the agent hears nothing back.`}
+        description={`It leaves ${mine ? "your" : `${item.ownerName}'s`} inbox for good. ${dismissEffect(item)}`}
         confirmLabel="Dismiss"
         onConfirm={() => dismiss.mutateAsync(item.id)}
       />
@@ -419,24 +359,26 @@ export function InboxItem({
       ) : outdated ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-warning/15 px-3 py-2 text-sm text-warning">
           <span>This changed while you were reading.</span>
-          <Button
-            variant="outline"
-            size="touch"
-            onClick={() => {
-              setFrozen(latest);
-              if (draft) updateInboxDraft(latest, {});
-            }}
-          >
+          <Button variant="outline" size="touch" onClick={showLatest}>
             Show the new version
           </Button>
         </div>
+      ) : refused ? (
+        <p
+          role="alert"
+          className="rounded-md bg-warning/15 px-3 py-2 text-sm text-warning"
+        >
+          Your answer wasn't sent: this changed first. Read this version and
+          answer again. What you typed is still here.
+        </p>
       ) : null}
 
       <Facts item={item} sandboxDomain={sandboxDomain} />
 
-      {item.body && item.body.trim() !== heading.trim() ? (
+      {body && body.trim() !== heading.trim() ? (
         <div className="space-y-1">
           <div
+            ref={doc}
             inert={folded}
             className={cn(
               folded &&
@@ -444,7 +386,7 @@ export function InboxItem({
             )}
           >
             <Markdown
-              text={item.body}
+              text={body}
               sandboxDomain={sandboxDomain}
               className={cn(
                 "max-w-[75ch]",
@@ -492,10 +434,14 @@ export function InboxItem({
             />
           ) : review && expanded ? (
             <ReviewForm
+              key={item.id}
               item={item}
+              document={doc}
               draft={draft}
               pending={pending}
               closed={closed}
+              outdated={outdated}
+              refused={refused}
               onChange={(patch) => updateInboxDraft(item, patch)}
               onAnswer={answer}
             />

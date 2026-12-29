@@ -1,6 +1,7 @@
 import type {
   CreateProjectRequest,
   ProjectCapabilities,
+  ProjectChecks,
   ProjectDetail,
   ProjectMessageRequest,
   ProjectSummary,
@@ -105,6 +106,43 @@ export function useSetProjectBudget(id: string) {
       toast.success("Budget saved");
     },
     onError: (error) => toast.error(error.message),
+  });
+}
+
+export function useSetProjectChecks(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (checks: ProjectChecks) => {
+      unwrap(
+        await api.api.projects({ id }).patch({ checks }),
+        "Failed to save the checks",
+      );
+    },
+    onSuccess: () => {
+      // An open brief takes the new checks too.
+      queryClient.invalidateQueries({ queryKey: queryKeys.inbox.all });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.all });
+      toast.success("Checks saved");
+    },
+    onError: (error) => toast.error(error.message),
+  });
+}
+
+/** Its refusal is shown where it was asked. */
+export function usePromoteProject(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () => {
+      unwrap(
+        await api.api.projects({ id }).promote.post(),
+        "Failed to add a coordinator",
+      );
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.inbox.all });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.all });
+      toast.success("It has a coordinator now");
+    },
   });
 }
 

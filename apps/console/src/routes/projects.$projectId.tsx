@@ -9,6 +9,7 @@ import { Box, GitPullRequest, Radio, Square, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { currentUserQuery } from "@/api/queries/auth";
 import {
+  projectCapabilitiesQuery,
   projectDetailQuery,
   useDeleteProject,
   useSendProjectMessage,
@@ -20,10 +21,16 @@ import { InboxItem } from "@/components/inbox/inbox-item";
 import { Markdown } from "@/components/markdown";
 import { MessageBox } from "@/components/message-box";
 import { BudgetForm } from "@/components/projects/budget-form";
+import {
+  BriefAndChecks,
+  CoordinatedSessions,
+  CoordinatorMessage,
+  Phase,
+} from "@/components/projects/coordinated";
+import { Promote } from "@/components/projects/promote";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
-import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useSandboxDomain } from "@/hooks/use-sandbox-domain";
 import { formatRelativeTime } from "@/lib/formatters";
@@ -31,12 +38,15 @@ import { costLabel } from "@/lib/inbox";
 import { useInboxDrafts, withUnsent } from "@/lib/inbox-drafts";
 import {
   describeEvent,
+  isQuietRun,
   isWorking,
   PROJECT_STATUS,
   SESSION_STATE,
 } from "@/lib/projects";
+
 import { safeHref } from "@/lib/safe-link";
 import { harnessFromAnnotations } from "@/lib/sandbox-status";
+import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/projects/$projectId")({
   component: ProjectPage,
@@ -74,11 +84,22 @@ function Project({ project }: { project: ProjectDetail }) {
       (draft) => draft.item.projectId === project.id,
     ),
   );
+  const coordinated = project.mode === "coordinated";
+  const otherOwner =
+    user && user.id !== project.ownerId ? project.ownerName : undefined;
   return (
     <>
       <Header project={project} />
+      {coordinated && items.length === 0 ? (
+        <p className="rounded-lg border border-dashed px-4 py-3 text-sm text-muted-foreground">
+          Nothing needs you.
+        </p>
+      ) : null}
       {items.length > 0 ? (
         <section className="space-y-2" aria-label="Waiting for an answer">
+          {coordinated ? (
+            <h2 className="text-lg font-semibold">Needs you</h2>
+          ) : null}
           {items.map((item) => (
             <InboxItem
               key={item.id}
@@ -89,13 +110,21 @@ function Project({ project }: { project: ProjectDetail }) {
           ))}
         </section>
       ) : null}
-      <Sessions sessions={project.sessions} solo={project.mode === "solo"} />
-      <Message
-        project={project}
-        otherOwner={
-          user && user.id !== project.ownerId ? project.ownerName : undefined
-        }
-      />
+      {coordinated ? (
+        <>
+          <Phase project={project} />
+          {project.status === "failed" ? null : (
+            <CoordinatorMessage project={project} otherOwner={otherOwner} />
+          )}
+          <CoordinatedSessions project={project} otherOwner={otherOwner} />
+          <BriefAndChecks project={project} />
+        </>
+      ) : (
+        <>
+          <Sessions sessions={project.sessions} />
+          <Message project={project} otherOwner={otherOwner} />
+        </>
+      )}
       <CollapsibleSection title="Prompt" defaultOpen={false}>
         <p className="whitespace-pre-wrap text-sm [overflow-wrap:anywhere]">
           {project.prompt}
@@ -114,6 +143,7 @@ function Header({ project }: { project: ProjectDetail }) {
   const stop = useStopProject(project.id);
   const remove = useDeleteProject(project.id);
   const sandboxDomain = useSandboxDomain();
+  const { data: capabilities } = useQuery(projectCapabilitiesQuery());
   const [deleteOpen, setDeleteOpen] = useState(false);
   const status = PROJECT_STATUS[project.status];
   const prHref = project.prUrl && safeHref(project.prUrl, sandboxDomain);
@@ -176,6 +206,11 @@ function Header({ project }: { project: ProjectDetail }) {
             Stop
           </Button>
         ) : null}
+        {project.mode === "solo" &&
+        capabilities?.coordinated &&
+        project.status !== "failed" ? (
+          <Promote projectId={project.id} />
+        ) : null}
         <Button
           variant="ghost"
           size="touch"
@@ -235,17 +270,12 @@ function SandboxLinks({ sandboxId }: { sandboxId: string }) {
   );
 }
 
-function Sessions({
-  sessions,
-  solo,
-}: {
-  sessions: ProjectSessionView[];
-  solo: boolean;
-}) {
+/** A solo project's one session. */
+function Sessions({ sessions }: { sessions: ProjectSessionView[] }) {
   const sandboxDomain = useSandboxDomain();
   return (
     <section className="space-y-3">
-      <h2 className="text-lg font-semibold">{solo ? "Session" : "Sessions"}</h2>
+      <h2 className="text-lg font-semibold">Session</h2>
       {sessions.length === 0 ? (
         <p className="text-sm text-muted-foreground">
           The session starts once the sandbox is ready.
@@ -255,9 +285,7 @@ function Sessions({
           {sessions.map((session) => {
             const state = SESSION_STATE[session.state];
             const meta = [
-              solo ? undefined : session.role,
               session.branch,
-              session.integration?.replace("_", " "),
               costLabel(session.costUsd),
               `active ${formatRelativeTime(session.lastActivityAt)}`,
             ].filter(Boolean);
@@ -308,7 +336,6 @@ function Message({
   otherOwner: string | undefined;
 }) {
   const send = useSendProjectMessage(project.id);
-  const [taskId, setTaskId] = useState("");
   const [text, setText] = useState("");
   return (
     <section className="space-y-2" aria-label="Message">
@@ -324,50 +351,78 @@ function Message({
         onTextChange={setText}
         pending={send.isPending}
         onSend={(message) =>
-          send.mutate(
-            { text: message, ...(taskId ? { taskId } : {}) },
-            { onSuccess: () => setText("") },
-          )
+          send.mutate({ text: message }, { onSuccess: () => setText("") })
         }
-      >
-        {project.sessions.length > 1 ? (
-          <div className="mr-auto min-w-0">
-            <NativeSelect
-              aria-label="Send to"
-              value={taskId}
-              onChange={(e) => setTaskId(e.target.value)}
-              className="h-11 text-[16px] pointer-fine:h-9 pointer-fine:text-sm"
-            >
-              <option value="">To the coordinator</option>
-              {project.sessions.map((session) => (
-                <option key={session.taskId} value={session.taskId}>
-                  {session.title}
-                </option>
-              ))}
-            </NativeSelect>
-          </div>
-        ) : null}
-      </MessageBox>
+      />
     </section>
   );
 }
 
-function History({ project }: { project: ProjectDetail }) {
+/** Folded to a few lines, and says so. */
+function EventText({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  const long = text.length > 300 || text.split("\n").length > 6;
   return (
-    <CollapsibleSection title="History" count={project.events.length}>
+    <div className="border-l-2 pl-3">
+      <p
+        className={cn(
+          "whitespace-pre-wrap [overflow-wrap:anywhere]",
+          long && !open && "line-clamp-4",
+        )}
+      >
+        {text}
+      </p>
+      {long ? (
+        <Button
+          variant="link"
+          size="touch"
+          className="-ml-4 text-muted-foreground"
+          onClick={() => setOpen((shown) => !shown)}
+        >
+          {open ? "Show less" : "Show all"}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function History({ project }: { project: ProjectDetail }) {
+  const sandboxDomain = useSandboxDomain();
+  const [runs, setRuns] = useState(false);
+  const events = runs
+    ? project.events
+    : project.events.filter((event) => !isQuietRun(event));
+  return (
+    <CollapsibleSection title="History" count={events.length}>
+      {project.events.some(isQuietRun) ? (
+        <Button
+          variant="ghost"
+          size="touch"
+          className="-ml-2 mb-2 px-2 text-muted-foreground"
+          aria-pressed={runs}
+          onClick={() => setRuns((shown) => !shown)}
+        >
+          {runs ? "Hide coordinator runs" : "Show coordinator runs"}
+        </Button>
+      ) : null}
       <ol className="space-y-3">
-        {[...project.events].reverse().map((event) => {
-          const { who, what, text } = describeEvent(event);
+        {[...events].reverse().map((event) => {
+          const { who, what, text } = describeEvent(event, project.sessions);
           return (
             <li key={event.seq} className="space-y-1 text-sm">
               <p className="text-muted-foreground">
                 <span className="text-foreground">{who}</span> {what},{" "}
                 {formatRelativeTime(event.at)}
               </p>
-              {text ? (
-                <p className="line-clamp-6 whitespace-pre-wrap border-l-2 pl-3 [overflow-wrap:anywhere]">
-                  {text}
-                </p>
+              {event.data.reply && text ? (
+                // An answer the person asked for is read in full.
+                <Markdown
+                  text={text}
+                  sandboxDomain={sandboxDomain}
+                  className="max-w-[75ch] border-l-2 pl-3"
+                />
+              ) : text ? (
+                <EventText text={text} />
               ) : null}
             </li>
           );

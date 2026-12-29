@@ -12,6 +12,8 @@ export interface InboxDraft {
   values?: QuestionAnswer;
   /** A review's picked option. */
   optionId?: string;
+  /** Comments on parts of a review's document. */
+  comments?: { key: number; quote: string; text: string }[];
 }
 
 let drafts: ReadonlyMap<string, InboxDraft> = new Map();
@@ -50,8 +52,13 @@ export function useInboxDrafts(): ReadonlyMap<string, InboxDraft> {
 }
 
 /** Whether there is typed text to lose. A picked option isn't. */
-export function hasUnsentText({ item, text, values }: InboxDraft): boolean {
-  if (text?.trim()) return true;
+export function hasUnsentText({
+  item,
+  text,
+  values,
+  comments,
+}: InboxDraft): boolean {
+  if (text?.trim() || comments?.some((c) => c.text.trim())) return true;
   return (item.details.fields ?? []).some((field) => {
     const value = values?.[field.key];
     return field.type === "text" && typeof value === "string" && !!value.trim();

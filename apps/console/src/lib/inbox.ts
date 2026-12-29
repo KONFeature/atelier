@@ -56,6 +56,30 @@ export function costLabel(cost: number | null | undefined): string | undefined {
   return `${cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`} at list price`;
 }
 
+/** The limits of `revise.comments`. */
+export const QUOTE_CHARS = 2_000;
+/** The server takes 50, and the general comment is one. */
+export const MAX_QUOTES = 49;
+
+/** A selection as it is sent: a long one ends with an ellipsis. */
+export function quoteOf(selection: string): string {
+  return selection.length > QUOTE_CHARS
+    ? `${selection.slice(0, QUOTE_CHARS - 1)}…`
+    : selection;
+}
+
+/** What sending a review back holds: the quoted comments, then the general
+ * one. Empty ones are left out. */
+export function reviseComments(
+  quoted: readonly { quote: string; text: string }[],
+  general: string,
+): { quote?: string; text: string }[] {
+  return [
+    ...quoted.map(({ quote, text }) => ({ quote, text: text.trim() })),
+    { text: general.trim() },
+  ].filter((comment) => comment.text);
+}
+
 /** A push may only open one of the console's own pages. */
 export function ownPath(path: unknown, origin: string): string | undefined {
   if (typeof path !== "string") return undefined;

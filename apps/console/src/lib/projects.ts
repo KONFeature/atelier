@@ -1,8 +1,10 @@
 import type {
   InboxAnswer,
   ProjectEventView,
+  ProjectPhase,
   ProjectSessionView,
   ProjectStatus,
+  TaskRole,
 } from "@atelier/spec";
 import type { BadgeVariant } from "@/components/ui/badge";
 
@@ -42,6 +44,58 @@ export function isFinished(status: ProjectStatus): boolean {
   return status === "done" || status === "failed" || status === "stopped";
 }
 
+export const PHASES: { id: ProjectPhase; label: string }[] = [
+  { id: "explore", label: "Explore" },
+  { id: "decide", label: "Decide" },
+  { id: "build", label: "Build" },
+  { id: "review", label: "Review" },
+];
+
+export const ROLES: Record<TaskRole, string> = {
+  solo: "Session",
+  explore: "Explore",
+  build: "Build",
+  review: "Review",
+};
+
+const MERGE_STATE: Record<
+  NonNullable<ProjectSessionView["integration"]>,
+  Presentation
+> = {
+  waiting: { label: "Waiting to merge", variant: "neutral" },
+  merging: { label: "Merging", variant: "info" },
+  merged: { label: "Merged", variant: "success" },
+  conflict: { label: "Merge conflict", variant: "danger" },
+  check_failed: { label: "Checks failed", variant: "danger" },
+  uncommitted: { label: "Nothing committed to merge", variant: "warning" },
+  environment: { label: "Couldn't merge", variant: "danger" },
+};
+
+/** Where a session's work stands. */
+export function mergeState({
+  integration,
+  givenUp,
+}: Pick<ProjectSessionView, "integration" | "givenUp">):
+  | Presentation
+  | undefined {
+  if (!integration) {
+    return givenUp ? { label: "Left out", variant: "neutral" } : undefined;
+  }
+  const state = MERGE_STATE[integration];
+  return givenUp
+    ? { label: `${state.label}, given up`, variant: "danger" }
+    : state;
+}
+
+/** A coordinator run is noise unless it failed. */
+export function isQuietRun({ kind, data }: ProjectEventView): boolean {
+  return (
+    kind === "attempt" &&
+    data.outcome !== "error" &&
+    data.outcome !== "turn_cap"
+  );
+}
+
 const EVENT_LABELS: Record<ProjectEventView["kind"], string> = {
   created: "launched the project",
   message: "wrote",
@@ -50,8 +104,8 @@ const EVENT_LABELS: Record<ProjectEventView["kind"], string> = {
   decision: "answered",
   session_started: "started a session",
   session_ended: "finished a turn",
-  integration: "merged work",
-  attempt: "ran an attempt",
+  integration: "reported",
+  attempt: "ran",
   pull_request: "found a pull request",
   budget: "set the budget",
   lifecycle: "changed the project's state",
@@ -70,35 +124,98 @@ function answerText(answer: InboxAnswer): string {
         )
         .join(", ");
     case "approve":
-      return answer.note ?? "Approved";
+      return answer.note ?? "";
     case "revise":
-      return answer.comments.map((comment) => comment.text).join("\n");
+      return answer.comments
+        .map(({ quote, text }) => (quote ? `“${quote}”: ${text}` : text))
+        .join("\n");
   }
 }
 
 function eventText({ kind, data }: ProjectEventView): string | undefined {
-  if (kind === "decision" && data.answer) {
-    return `${data.title}\n${answerText(data.answer as InboxAnswer)}`;
+  if (kind === "decision" || kind === "approved") {
+    if (data.answer) {
+      const answer = answerText(data.answer as InboxAnswer);
+      // An agent can have written the title and the choice, not the answer:
+      // on one line each, they can't pass for it.
+      const line = (text: unknown) => String(text).replace(/\s+/g, " ");
+      return [
+        data.title && `About: ${line(data.title)}`,
+        data.choice && `Chose: ${line(data.choice)}`,
+        answer && `Answer: ${answer}`,
+      ]
+        .filter(Boolean)
+        .join("\n");
+    }
+    // Commands are only shown where hidden characters are made visible.
+    if (data.checks) return undefined;
   }
-  const text = data.text ?? data.error ?? data.title;
+  // A started session's prompt is long and repeats the brief.
+  const text = data.role ? data.title : (data.text ?? data.error ?? data.title);
   return typeof text === "string" && text ? text : undefined;
 }
 
-function eventLabel({ kind, actor, data }: ProjectEventView): string {
-  if (kind === "budget" && actor.kind === "supervisor") {
-    return "stopped the work: the budget is spent";
+const INTEGRATION_LABELS: Record<string, string> = {
+  base: "set up the branch",
+  merged: "merged work",
+  conflict: "hit a merge conflict",
+  check_failed: "saw a check fail",
+  uncommitted: "found nothing to merge",
+  environment: "couldn't merge",
+  dropped: "left work out",
+  check_requested: "asked for the checks",
+  checked: "ran the checks",
+};
+
+const RUN_LABELS: Record<string, string> = {
+  error: "failed",
+  turn_cap: "failed: it took too many steps",
+  aborted: "was stopped",
+};
+
+function eventLabel(event: ProjectEventView): string {
+  const { kind, actor, taskId, data } = event;
+  switch (kind) {
+    case "message":
+      if (data.finished) return "finished the project";
+      if (data.role) return "asked for a new session";
+      if (data.reply) return "answered";
+      return actor.kind === "coordinator" && !taskId ? "asked" : "wrote";
+    case "decision":
+      if (data.dismissed) return "closed a question without answering";
+      return data.answer ? "answered" : "changed the checks";
+    case "integration":
+      return INTEGRATION_LABELS[String(data.state)] ?? "reported";
+    case "attempt":
+      return RUN_LABELS[String(data.outcome)] ?? "ran";
+    case "session_ended":
+      if (data.state === "failed") return "saw a session fail";
+      return data.state === "cancelled"
+        ? "saw a session cancelled"
+        : "finished a turn";
+    case "budget":
+      if (actor.kind === "supervisor") {
+        return "stopped the work: the budget is spent";
+      }
+      break;
+    case "lifecycle":
+      if (data.mode === "coordinated") return "gave it a coordinator";
+      if (typeof data.lifecycle === "string") {
+        return `marked the project ${data.lifecycle}`;
+      }
+      break;
+    case "pull_request":
+      if (data.state === "merged") return "saw the pull request merged";
+      break;
   }
-  if (kind === "lifecycle" && typeof data.lifecycle === "string") {
-    return `marked the project ${data.lifecycle}`;
-  }
-  if (kind === "pull_request" && data.state === "merged") {
-    return "saw the pull request merged";
-  }
-  return EVENT_LABELS[kind] ?? kind;
+  return EVENT_LABELS[kind] ?? "did something";
 }
 
 /** One line of a project's history: who, did what, and what they said. */
-export function describeEvent(event: ProjectEventView): {
+export function describeEvent(
+  event: ProjectEventView,
+  sessions: Pick<ProjectSessionView, "taskId" | "title">[] = [],
+): {
   who: string;
   what: string;
   text?: string;
@@ -110,7 +227,16 @@ export function describeEvent(event: ProjectEventView): {
       : actor.kind === "agent"
         ? "The agent"
         : actor.kind === "coordinator"
-          ? "The coordinator"
+          ? event.kind === "attempt"
+            ? "Coordinator run"
+            : "The coordinator"
           : "Atelier";
-  return { who, what: eventLabel(event), text: eventText(event) };
+  const what = eventLabel(event);
+  // A person or the coordinator talking to one session: say which.
+  const to =
+    event.kind === "message" && what === "wrote"
+      ? sessions.find((s) => s.taskId === event.taskId)?.title
+      : undefined;
+  const text = event.data.mode ? undefined : eventText(event);
+  return { who, what: to ? `wrote to “${to}”` : what, text };
 }

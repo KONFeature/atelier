@@ -1,6 +1,6 @@
 import { lexer, type MarkedToken, type Token } from "marked";
 import { Fragment, type ReactNode, useMemo } from "react";
-import { hiddenHost, safeHref } from "@/lib/safe-link";
+import { safeHref } from "@/lib/safe-link";
 import { cn } from "@/lib/utils";
 
 /** Deeper nesting is shown as source: an agent could otherwise overflow the
@@ -25,10 +25,36 @@ function decode(text: string): string {
 
 const HEADING_CLASS = "font-semibold text-foreground";
 
+/** A wider table is shown as source, and so is one inside a list or a quote:
+ * its last columns would be off-screen. */
+const MAX_COLUMNS = 8;
+
+/** Where a link or image points and its title, unless the label says it. */
+function target(label: string, href: string, title?: string | null): string {
+  const said = [label, `https://${label}`, `mailto:${label}`].includes(href);
+  const parts = [said ? "" : href, title ? `“${title}”` : ""].filter(Boolean);
+  return parts.length > 0 ? ` (${parts.join(" ")})` : "";
+}
+
+/** A table drops the cells its header has no column for. */
+function dropsCells(raw: string, columns: number): boolean {
+  return raw
+    .trim()
+    .split("\n")
+    .some((line) => {
+      const cells = line
+        .replace(/\\[\\|]/g, "")
+        .trim()
+        .replace(/^\||\|$/g, "");
+      return cells.split("|").length > columns;
+    });
+}
+
 /**
  * Markdown written by an agent, so untrusted. It is parsed to tokens and
  * rendered as React elements, never as an HTML string: raw HTML shows as
  * text, images show as their description, and links go through `safeHref`.
+ * A person approves what they read here, so no word of the source is left out.
  */
 export function Markdown({
   text,
@@ -60,8 +86,9 @@ export function Markdown({
     const inner = (list: readonly Token[]) => renderAll(list, depth + 1);
     switch (token.type) {
       case "space":
-      case "def":
         return null;
+      case "def":
+        return <p className="text-muted-foreground">{token.raw.trim()}</p>;
       case "paragraph":
         return <p>{inner(token.tokens)}</p>;
       case "text":
@@ -90,7 +117,11 @@ export function Markdown({
         );
       case "code":
         return (
-          <pre className="overflow-x-auto rounded-md border bg-muted/40 p-3 font-mono text-xs leading-relaxed">
+          // Wraps: what a sideways scroll hides, nobody approves knowingly.
+          <pre className="whitespace-pre-wrap rounded-md border bg-muted/40 p-3 font-mono text-xs leading-relaxed">
+            {token.lang ? (
+              <span className="block text-muted-foreground">{token.lang}</span>
+            ) : null}
             <code>{token.text}</code>
           </pre>
         );
@@ -101,16 +132,22 @@ export function Markdown({
           </blockquote>
         );
       case "list": {
-        const items = token.items.map((item, index) => (
-          // biome-ignore lint/suspicious/noArrayIndexKey: see renderAll
-          <li key={index} className={item.task ? "list-none" : undefined}>
-            {inner(item.tokens)}
-          </li>
-        ));
+        const items = token.items.map((item, index) => {
+          // A number the author wrote shows as written; 1. 1. 1. counts up.
+          const number = token.ordered ? Number.parseInt(item.raw, 10) : 1;
+          return (
+            <li
+              // biome-ignore lint/suspicious/noArrayIndexKey: see renderAll
+              key={index}
+              value={number === 1 ? undefined : number}
+              className={item.task ? "list-none" : undefined}
+            >
+              {inner(item.tokens)}
+            </li>
+          );
+        });
         return token.ordered ? (
-          <ol start={token.start || 1} className="list-decimal space-y-1 pl-5">
-            {items}
-          </ol>
+          <ol className="list-decimal space-y-1 pl-5">{items}</ol>
         ) : (
           <ul className="list-disc space-y-1 pl-5">{items}</ul>
         );
@@ -118,6 +155,13 @@ export function Markdown({
       case "checkbox":
         return token.checked ? "☑ " : "☐ ";
       case "table":
+        if (
+          depth > 0 ||
+          token.header.length > MAX_COLUMNS ||
+          dropsCells(token.raw, token.header.length)
+        ) {
+          return <p className="whitespace-pre-wrap">{token.raw.trim()}</p>;
+        }
         return (
           <div className="overflow-x-auto">
             <table className="border-collapse text-left text-xs">
@@ -155,33 +199,28 @@ export function Markdown({
       case "br":
         return <br />;
       case "image":
-        return `[image: ${decode(token.text) || "no description"}]`;
+        return `[image: ${decode(token.text) || "no description"}]${target(token.text, decode(token.href), token.title)}`;
       case "link": {
         const href = safeHref(decode(token.href), sandboxDomain);
         const label = inner(token.tokens);
-        if (href) {
-          const host = hiddenHost(href, decode(token.text));
-          return (
-            <>
-              <a
-                href={href}
-                title={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="underline underline-offset-2 hover:text-foreground"
-              >
-                {label}
-              </a>
-              {host ? ` (${host})` : null}
-            </>
-          );
-        }
-        // The address stays readable when the label hides it.
-        return token.text === token.href ? (
-          label
+        const to = target(decode(token.text), decode(token.href), token.title);
+        return href ? (
+          <>
+            <a
+              href={href}
+              title={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline underline-offset-2 hover:text-foreground"
+            >
+              {label}
+            </a>
+            {to}
+          </>
         ) : (
           <>
-            {label} ({decode(token.href)})
+            {label}
+            {to}
           </>
         );
       }
@@ -197,7 +236,11 @@ export function Markdown({
         className,
       )}
     >
-      {tokens ? renderAll(tokens, 0) : text}
+      {tokens ? (
+        renderAll(tokens, 0)
+      ) : (
+        <p className="whitespace-pre-wrap">{text}</p>
+      )}
     </div>
   );
 }

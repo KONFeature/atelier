@@ -158,6 +158,7 @@ export function LaunchBox() {
   const [moreOpen, setMoreOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [preparing, setPreparing] = useState(false);
+  const [needsRepo, setNeedsRepo] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => saveLaunchDraft(draft), [draft]);
@@ -205,6 +206,8 @@ export function LaunchBox() {
 
   async function launch(start: "go" | "plan") {
     if (!ready) return;
+    setNeedsRepo(start === "plan" && !draft.repo);
+    if (start === "plan" && !draft.repo) return;
     setPreparing(true);
     try {
       const attachments = await Promise.all(
@@ -428,7 +431,7 @@ export function LaunchBox() {
                 variant="outline"
                 size="touch"
                 disabled={!ready}
-                title="Explore and propose first, build once you approve"
+                aria-describedby="launch-plan-hint"
                 onClick={() => launch("plan")}
               >
                 Plan first
@@ -447,6 +450,23 @@ export function LaunchBox() {
           </div>
         </div>
       </div>
+
+      {capabilities?.coordinated ? (
+        <p
+          id="launch-plan-hint"
+          aria-live="polite"
+          className={cn(
+            "px-3 pb-3 text-xs",
+            needsRepo && !draft.repo
+              ? "text-destructive"
+              : "text-muted-foreground",
+          )}
+        >
+          {needsRepo && !draft.repo
+            ? "Plan first needs a repository: pick one above."
+            : "Plan first: proposes a plan and builds once you approve. Needs a repository."}
+        </p>
+      ) : null}
 
       <RepoDialog
         open={repoOpen}

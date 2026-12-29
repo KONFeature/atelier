@@ -1,12 +1,38 @@
 import { describe, expect, test } from "bun:test";
 import type { InboxDetails, QuestionField } from "@atelier/spec";
-import { answerValues, checksLabel, costLabel, ownPath } from "./inbox.ts";
+import {
+  answerValues,
+  checksLabel,
+  costLabel,
+  ownPath,
+  QUOTE_CHARS,
+  quoteOf,
+  reviseComments,
+} from "./inbox.ts";
 
 const field = (
   key: string,
   type: QuestionField["type"],
   required = false,
 ): QuestionField => ({ key, label: key, type, required });
+
+test("a review sends quoted comments, then the general one", () => {
+  expect(
+    reviseComments(
+      [
+        { quote: "a", text: " no " },
+        { quote: "b", text: " " },
+      ],
+      "overall",
+    ),
+  ).toEqual([{ quote: "a", text: "no" }, { text: "overall" }]);
+});
+
+test("a long quote says it was shortened and fits the limit", () => {
+  const quote = quoteOf("x".repeat(QUOTE_CHARS + 1));
+  expect(quote).toHaveLength(QUOTE_CHARS);
+  expect(quote.endsWith("…")).toBe(true);
+});
 
 describe("answerValues", () => {
   test("waits for required fields and drops empty and unknown ones", () => {

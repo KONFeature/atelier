@@ -65,14 +65,14 @@ describe("links", () => {
     "[github.com/evil.dev](https://evil.dev/1)",
     "[https://evil.dev.github.com](https://evil.dev/1)",
     "[https://github.com@evil.dev](https://evil.dev/1)",
-  ])("%s shows the host it opens", (text) => {
-    expect(html(text)).toContain("</a> (evil.dev)");
+  ])("%s shows the address it opens", (text) => {
+    expect(html(text)).toContain("</a> (https://evil.dev/1)");
   });
 
   test.each(["https://docs.dev/a", "[docs.dev/a](https://docs.dev/a)"])(
-    "%s doesn't repeat its host",
+    "%s doesn't repeat its address",
     (text) => {
-      expect(html(text)).not.toContain("(docs.dev)");
+      expect(html(text)).not.toContain("</a> (");
     },
   );
 });
@@ -114,6 +114,81 @@ test("tables, code and mermaid render without markup from the source", () => {
   expect(out).toContain("<code>graph TD; A--&gt;B</code>");
 });
 
-test("very deep nesting doesn't crash", () => {
-  expect(html(`${"> ".repeat(300)}hi`)).toContain("hi");
+test("nothing sits off-screen to the right", () => {
+  const code = html(`\`\`\`\nbun test${" ".repeat(300)}# hidden\n\`\`\``);
+  expect(code).toMatch(/<pre class="whitespace-pre-wrap /);
+  expect(code).not.toContain("overflow-x");
+  const row = (cell: string) => `|${cell.repeat(20)}\n`;
+  const wide = html(`${row("a|")}${row("-|")}${row("b|")}`);
+  expect(wide).not.toContain("<table");
+  expect(wide).toContain("b|b|b");
+  const nested = html("- |a|b|\n  |-|-|\n  |c|d|\n");
+  expect(nested).not.toContain("<table");
+  expect(nested).toContain("|c|d|");
+});
+
+test("very deep nesting shows its source", () => {
+  expect(html(`${"> ".repeat(300)}[//]: # (hidden words)`)).toContain(
+    "(hidden words)",
+  );
+});
+
+test("no word of the source disappears", () => {
+  const source = `# Head1 ##
+
+[//]: # (def1 def2)
+
+[r]: https://docs.dev/path1 "title1"
+[R]: https://docs.dev/path2 'title2'
+
+[link1][r] [link2](https://docs.dev/path3 "title3") [](<empty1>)
+[link3](/path4 "title4") ![alt1](https://docs.dev/path5 "title5")
+<https://docs.dev/path6> <!-- comment1 --> <b attr1="value1">bold1</b>
+
+<!-- comment2 -->
+
+<div data-x="attr2">
+html1
+</div>
+
+\`\`\`js info1 info2
+code1
+\`\`\`
+
+~~~ info3
+~~~
+
+    indented1
+
+| th1 | th2 |
+|-----|-----|
+| td1 | td2 | extra1 |
+
+| th3 |
+|-----|
+| \`a|cell1\` |
+
+1. item1
+999. item2
+
+0. item3
+
+- [x] task1
+- [d]: https://docs.dev/path7 "title6"
+
+> [q]: https://docs.dev/path8 (title7)
+> ~~struck1~~ **strong1** *em1* \`span1\`
+
+[^1]: foot1
+Setext1
+===
+
+[last]: <> "title8"`;
+  const shown = html(source).replace(/<[^>]*value="(\d+)"[^>]*>/g, " $1 ");
+  // Tags of the output go; the source's own are escaped and stay.
+  const text = shown.replace(/<[^>]*>/g, " ");
+  // "x" is a ticked box.
+  const words = source.match(/[\p{L}\p{N}]+/gu)?.filter((w) => w !== "x");
+  expect(words?.filter((word) => !text.includes(word))).toEqual([]);
+  expect(text).toContain("999");
 });
