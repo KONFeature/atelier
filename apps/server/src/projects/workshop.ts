@@ -16,13 +16,13 @@ import {
   branchName,
   type EnvironmentFailure,
   type Integration,
+  type Neighbour,
   type ProjectRepo,
 } from "./integration.ts";
 import {
   briefItem,
   brokenChecksId,
   commandList,
-  isBrief,
   openReview,
   projectItem,
 } from "./items.ts";
@@ -47,21 +47,33 @@ import {
   checkFailedMessage,
   conflictMessage,
   explorePrompt,
+  type Place,
   reviewPrompt,
   takenOffMessage,
   uncommittedMessage,
 } from "./prompts.ts";
 import {
   awaitsApproval,
+  baseEvent,
   baselineOf,
+  type Checkout,
   type CheckRun,
+  changedRepos,
   checksOf,
   type IntegrationRecord,
   isFixing,
   neverStartedKey,
+  ofRepo,
   type ProjectSession,
   type Roster,
   readRoster,
+  repoChecks,
+  repoDirs,
+  repoName,
+  repoOf,
+  reposOf,
+  runCommands,
+  sameChecks,
   startedKey,
   wordsSinceBrief,
 } from "./roster.ts";
@@ -102,9 +114,80 @@ interface Job {
 }
 
 const startOf = ({ taskId }: ProjectSession) => `start:${taskId}`;
+const checkKey = (projectId: string, repo = "") => `check:${projectId}:${repo}`;
 
 function mayStart(project: Project, session: ProjectSession): boolean {
   return session.pending && !awaitsApproval(project, session);
+}
+
+/** Where the work on a repo began. */
+function baseOf(project: Project, roster: Roster, repo?: string): string {
+  const { base } = repoOf(roster, repo);
+  return repo
+    ? (base ?? "HEAD")
+    : (project.startCommit ?? base ?? project.baseBranch ?? "HEAD");
+}
+
+/** The repo a session works in and the others; undefined when the sandbox
+ * holds one repo. */
+function placeOf(
+  project: Project,
+  roster: Roster,
+  repo?: string,
+): Place | undefined {
+  if (roster.checkouts.length === 0) return undefined;
+  const others = repoDirs(roster).filter((other) => other.repo !== repo);
+  return {
+    name: repoName(project, roster, repo),
+    others: others.map(({ repo, dir, folder }) => ({
+      ...(repo && { repo }),
+      name: repoName(project, roster, repo),
+      dir: folder ? `../${folder}` : dir,
+      base: baseOf(project, roster, repo),
+    })),
+  };
+}
+
+/** With which checks a job runs, and whether next to the project branches as
+ * they are now, which an agent can move: only to judge just that. */
+interface Conditions {
+  checks?: ProjectChecks;
+  isLive?: boolean;
+  /** As they were before any work of the project. */
+  isBefore?: boolean;
+}
+
+/** What stands next to the worktrees for a job in `own`. */
+function besideOf(
+  project: Project,
+  roster: Roster,
+  own?: string,
+  { checks = checksOf(project), isLive, isBefore }: Conditions = {},
+): Pick<ProjectRepo, "folder" | "beside"> {
+  if (roster.checkouts.length === 0) return {};
+  const dirs = repoDirs(roster);
+  const beside = dirs.flatMap(({ repo, dir, folder }): Neighbour[] => {
+    const { merged, base } = repoOf(roster, repo);
+    const launched = roster.checkouts.find((c) => c.url === repo)?.head;
+    const at = (isBefore ? undefined : merged?.head) ?? base ?? launched;
+    if (!folder || !at || repo === own) return [];
+    const { setup } = repoChecks(checks, repo);
+    return [
+      {
+        ...(repo && { repo }),
+        name: repoName(project, roster, repo),
+        repoDir: dir,
+        folder,
+        at,
+        // One nobody opened has no project branch of ours.
+        ...(isLive && base && { isLive }),
+        ...(setup && { setup }),
+        isRequired: reposOf(checks).includes(repo),
+      },
+    ];
+  });
+  const folder = dirs.find(({ repo }) => repo === own)?.folder;
+  return { ...(folder && { folder }), beside };
 }
 
 /** Written when it starts, so from the brief approved by then. */
@@ -112,17 +195,28 @@ function firstPrompt(
   projects: ProjectStore,
   project: Project,
   roster: Roster,
-  { role, builder, prompt }: ProjectSession,
+  { role, builder, prompt, repo }: ProjectSession,
+  setupError?: string,
 ): string {
+  const place = placeOf(project, roster, repo);
   if (role === "review") {
-    const { startCommit } = project;
-    const base = startCommit ?? roster.base ?? project.baseBranch ?? "HEAD";
     const words = wordsSinceBrief(projects, project.id);
-    const more = roster.adopted && !startCommit;
-    return reviewPrompt(project, base, checksOf(project), words, more);
+    const more = repoOf(roster, repo).adopted && !project.startCommit;
+    const changed = changedRepos(roster);
+    return reviewPrompt(
+      project,
+      baseOf(project, roster, repo),
+      repoChecks(checksOf(project), repo),
+      words,
+      more,
+      place && {
+        ...place,
+        others: place.others.filter((other) => changed.has(other.repo)),
+      },
+    );
   }
   return builder
-    ? buildPrompt(project, builder, prompt)
+    ? buildPrompt(project, builder, prompt, place, setupError)
     : explorePrompt(prompt);
 }
 
@@ -168,12 +262,16 @@ export class Workshop {
     const key = `measure:${id}`;
     if (!command || this.jobs.has(id) || !this.isDue(key)) return;
     this.run(id, id, async () => {
-      const result = await this.inSandbox(project, (repo) =>
-        this.deps.integration.measureProjectBranch(
-          repo,
-          command,
-          checksOf(project).setup,
-        ),
+      const result = await this.inSandbox(
+        project,
+        undefined,
+        async (repo) =>
+          (await this.open(project, repo)) ??
+          this.deps.integration.measureProjectBranch(
+            repo,
+            command,
+            checksOf(project).setup,
+          ),
       );
       const broken = result.outcome === "environment";
       if (broken && !this.failed(key)) return;
@@ -211,14 +309,22 @@ export class Workshop {
   }
 
   /** What this can't remove goes when the next session starts. */
-  removeWorktrees(project: Project, builders: number[]): void {
+  removeWorktrees(project: Project, sessions: ProjectSession[]): void {
     const { id } = project;
     if (this.jobs.has(id)) return;
-    this.run(id, id, async () => {
-      await this.inSandbox(project, (repo) =>
+    this.run(id, id, () => this.removeNow(project, sessions));
+  }
+
+  /** Each in the repo that owns it. */
+  private async removeNow(project: Project, sessions: ProjectSession[]) {
+    for (const url of new Set(sessions.map((s) => s.repo))) {
+      const builders = sessions.flatMap((s) =>
+        s.repo === url ? (s.builder ?? []) : [],
+      );
+      await this.inSandbox(project, url, (repo) =>
         this.deps.integration.removeWorktrees(repo, builders),
       );
-    });
+    }
   }
 
   /** Whether something is left to do, now or once a retry is due. */
@@ -239,26 +345,50 @@ export class Workshop {
       (s) => s.builder && mayStart(project, s) && isDue(startOf(s)),
     );
     if (starting) return { work: () => this.start(project, starting) };
-    const check = (checks: ProjectChecks, reason: CheckRun["reason"]) =>
-      isDue(`check:${project.id}`)
-        ? { work: () => this.check(project, checks, reason) }
-        : undefined;
+    /** Of the first of `repos` that can be checked now. */
+    const check = (
+      repos: (string | undefined)[],
+      checks: ProjectChecks,
+      reason: CheckRun["reason"],
+    ) => {
+      const due = repos.findIndex((repo) => isDue(checkKey(project.id, repo)));
+      if (due === -1) return undefined;
+      const repo = repos[due];
+      return { work: () => this.check(project, repo, checks, reason) };
+    };
+    const needsBaseline = (checks: ProjectChecks, repo?: string) =>
+      repoChecks(checks, repo).commands.length > 0 &&
+      !baselineOf(roster, checks, repo);
     const checks = checksOf(project);
-    if (roster.checkRequested) return check(checks, "requested");
-    const builder = this.mergeable(project, roster, isDue);
+    const requested = [...roster.repos]
+      .filter(([, { checkRequested }]) => checkRequested)
+      .map(([repo]) => repo);
+    const asked = check(requested, checks, "requested");
+    if (asked) return asked;
+    // One that waits for another try holds back its own repo only.
+    const builder = this.mergeable(
+      project,
+      roster,
+      (s) =>
+        isDue(`merge:${s.taskId}`) &&
+        !requested.includes(s.repo) &&
+        (!needsBaseline(checks, s.repo) || isDue(checkKey(project.id, s.repo))),
+    );
     if (builder) {
-      return checks.commands.length === 0 || baselineOf(roster, checks)
+      return !needsBaseline(checks, builder.repo)
         ? {
             work: () => this.merge(project, roster, builder),
             merging: builder.taskId,
           }
-        : check(checks, "baseline");
+        : check([builder.repo], checks, "baseline");
     }
     const proposed = openReview(this.deps.inboxStore, project.id)?.details
       .proposedChecks;
-    return proposed?.commands.length && !baselineOf(roster, proposed)
-      ? check(proposed, "baseline")
-      : undefined;
+    if (!proposed) return undefined;
+    const unknown = reposOf(proposed).filter(
+      (r) => !requested.includes(r) && needsBaseline(proposed, r),
+    );
+    return check(unknown, proposed, "baseline");
   }
 
   private run(
@@ -296,21 +426,69 @@ export class Workshop {
     return false;
   }
 
+  /** `url` is that of a checkout, undefined for the main repo. */
   private async inSandbox<T>(
     project: Project,
+    url: string | undefined,
     work: (repo: ProjectRepo) => Promise<T>,
+    conditions?: Conditions,
   ): Promise<T | EnvironmentFailure> {
     const { sandboxes } = this.deps;
     try {
       const { sandboxId } = project;
       if (!sandboxId) throw new Error("no sandbox");
       await sandboxes.prepare(sandboxId, []);
-      const repoDir = await sandboxes.cwd(sandboxId, project);
-      return await work({ sandboxId, projectId: project.id, repoDir });
+      const repoDir = url
+        ? this.checkout(project, url).dir
+        : await sandboxes.cwd(sandboxId, project);
+      const roster = readRoster(project, this.deps);
+      return await work({
+        sandboxId,
+        projectId: project.id,
+        repoDir,
+        ...besideOf(project, roster, url, conditions),
+      });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       return { outcome: "environment", step: "reach the sandbox", detail };
     }
+  }
+
+  private checkout(project: Project, url: string): Checkout {
+    const { checkouts } = readRoster(project, this.deps);
+    const checkout = checkouts.find((c) => c.url === url);
+    if (!checkout) throw new Error(`no checkout of ${url}`);
+    return checkout;
+  }
+
+  /** Sees to it that the project branch is there: undefined when it is. An
+   * agent may have made that of another repo first, so without its event the
+   * branch goes back to where the checkout was at launch. Later it is only
+   * made again while nothing was merged: then it would hide lost work. */
+  private async open(
+    project: Project,
+    repo: ProjectRepo,
+    url?: string,
+  ): Promise<EnvironmentFailure | undefined> {
+    const { projects, integration } = this.deps;
+    const { id } = project;
+    const roster = readRoster(project, this.deps);
+    const { base } = repoOf(roster, url);
+    if (base) {
+      if (changedRepos(roster).has(url)) return;
+      const made = await integration.createProjectBranch(repo, base);
+      return made.outcome === "environment" ? made : undefined;
+    }
+    if (!url) return;
+    const { head } = this.checkout(project, url);
+    const opened = await integration.forceProjectBranch(repo, head);
+    if (opened.outcome === "environment") return opened;
+    transaction(() => {
+      if (projects.get(id)) {
+        const name = repoName(project, roster, url);
+        projects.addEvent(id, baseEvent(id, head, { repo: url, name }));
+      }
+    });
   }
 
   // ── starting sessions ────────────────────────────────────────────────────
@@ -321,11 +499,13 @@ export class Workshop {
   ): Promise<void> {
     const { projects, tasks, integration, inOrg, exclusive } = this.deps;
     const { id } = project;
-    const { taskId, builder, branch, role, title } = session;
+    const { taskId, builder, branch, role, title, repo: url } = session;
     const key = startOf(session);
-    const outcome = await this.inSandbox(project, async (repo) => {
-      const { setup } = checksOf(project);
-      const ready = builder && (await this.prepareRound(project, repo));
+    const outcome = await this.inSandbox(project, url, async (repo) => {
+      const { setup } = repoChecks(checksOf(project), url);
+      const unopened = builder && (await this.open(project, repo, url));
+      if (unopened) return unopened;
+      const ready = builder && (await this.prepareRound(project, repo, url));
       if (ready && ready.outcome === "environment") return ready;
       const prepared = builder
         ? await integration.prepareBuilder(
@@ -359,7 +539,7 @@ export class Workshop {
           ...(branch && { branch }),
           title,
           prompt: sessionPrompt(
-            firstPrompt(projects, current, roster, asked),
+            firstPrompt(projects, current, roster, asked, prepared?.setupError),
             [],
           ),
         });
@@ -391,16 +571,21 @@ export class Workshop {
 
   /** Before a worktree is made: those of past rounds go, and the project
    * branch holds measured work only. `from` is that work, wherever an agent
-   * moves the branch next. */
-  private async prepareRound(project: Project, repo: ProjectRepo) {
+   * moves the branch next. Only the main repo is measured. */
+  private async prepareRound(
+    project: Project,
+    repo: ProjectRepo,
+    url?: string,
+  ) {
     const { projects, integration } = this.deps;
     const state = readMission(project.id, projects);
     if (!state.setAt) return undefined;
-    const past = readRoster(project, this.deps)
-      .sessions.filter((s) => isPast(state, s))
-      .flatMap((s) => s.builder ?? []);
-    if (past.length > 0) await integration.removeWorktrees(repo, past);
-    const gate = startGate(state);
+    const { sessions } = readRoster(project, this.deps);
+    await this.removeNow(
+      project,
+      sessions.filter((s) => isPast(state, s)),
+    );
+    const gate = url ? undefined : startGate(state);
     if (!gate) return undefined;
     const restored = await integration.restore(repo, gate);
     if (restored.outcome === "environment") return restored;
@@ -423,15 +608,34 @@ export class Workshop {
 
   private async check(
     project: Project,
-    checks: ProjectChecks,
+    url: string | undefined,
+    all: ProjectChecks,
     reason: CheckRun["reason"],
   ): Promise<void> {
     const { projects, integration, inbox, inboxStore } = this.deps;
     const { id } = project;
-    const result = await this.inSandbox(project, (repo) =>
-      integration.checkProjectBranch(repo, checks),
+    const commands = runCommands(all, url);
+    const { checks } = commands;
+    const { merged } = repoOf(readRoster(project, this.deps), url);
+    const result = await this.inSandbox(
+      project,
+      url,
+      async (repo) =>
+        (await this.open(project, repo, url)) ??
+        integration.checkProjectBranch(repo, checks),
+      {
+        checks: all,
+        isLive: reason === "requested",
+        isBefore: reason === "baseline" && !merged,
+      },
     );
-    const key = `check:${id}`;
+    const key = checkKey(id, url);
+    const where = ofRepo(
+      project,
+      readRoster(project, this.deps),
+      checksOf(project),
+      url,
+    );
     const broken = result.outcome === "environment";
     if (broken && !this.failed(key)) return;
     this.failures.delete(key);
@@ -440,47 +644,62 @@ export class Workshop {
     const error = broken ? `${result.step}: ${result.detail}` : undefined;
     const run: CheckRun = {
       state: "checked",
-      checks,
-      ...(!broken && { head: result.head }),
+      ...(url && { repo: url }),
+      ...commands,
+      ...(!broken && { head: result.head, beside: result.beside }),
       failing,
       ...(error && { error }),
       reason,
       ...(failures[0] && { output: failures[0].output }),
       text: error
-        ? `The checks could not run. ${error}`
+        ? `The checks${where} could not run. ${error}`
         : failing.length > 0
-          ? `Checks that fail on the project branch: ${failing.join("; ")}`
-          : "All checks pass on the project branch",
+          ? `Checks that fail on the project branch${where}: ${failing.join("; ")}`
+          : `All checks pass on the project branch${where}`,
     };
     const { changed, created } = transaction(() => {
       const current = projects.get(id);
       if (!current) return {};
+      const others = [...readRoster(current, this.deps).repos]
+        .filter(([repo]) => repo !== url)
+        .map(([, state]) => state);
+      const checksFollow =
+        reason === "requested" && others.some((r) => r.checkRequested);
       projects.addEvent(id, {
         kind: "integration",
         actor: SUPERVISOR,
-        data: run,
+        data: { ...run, ...(checksFollow && { checksFollow }) },
       });
       if (error && reason === "requested") {
+        const person = lastStart(projects, id);
+        // One item tells of all the repos.
+        const before = others.flatMap(({ checkRuns }) => {
+          const last = checkRuns.filter((r) => r.reason === reason).at(-1);
+          return last?.error && last.seq > person ? [last.text] : [];
+        });
+        const errors = where ? [...before, run.text] : [error];
         const item = projectItem(current, {
-          id: brokenChecksId(id, lastStart(projects, id)),
+          id: brokenChecksId(id, person),
           kind: "failure",
           dedupeKey: `checks:${id}`,
           title: `The checks can't run: ${current.title}`,
-          body: `The work can't be finished without them. Answer to try again.\n\n${commandList([error])}`,
+          body: `The work can't be finished without them. Answer to try again.\n\n${commandList(errors)}`,
         });
-        return inboxStore.put(item) === "created" ? { created: item } : {};
+        const was = inboxStore.put(item);
+        return was === "created" ? { created: item } : { changed: item };
       }
       const review = openReview(inboxStore, id);
+      const proposed = review?.details.proposedChecks;
       if (
         reason !== "baseline" ||
         !review ||
-        !Bun.deepEquals(review.details.proposedChecks, checks) ||
-        !isBrief(review)
+        !proposed ||
+        !sameChecks(repoChecks(proposed, url), checks)
       ) {
         return {};
       }
       const roster = readRoster(current, this.deps);
-      const item = briefItem(current, review.id, checks, roster);
+      const item = briefItem(current, review.id, proposed, roster);
       return inboxStore.put(item) === "unchanged" ? {} : { changed: item };
     });
     if (changed) inbox.changed(changed);
@@ -492,15 +711,15 @@ export class Workshop {
   private mergeable(
     project: Project,
     { sessions }: Roster,
-    isDue: (key: string) => boolean,
+    isDue: (session: ProjectSession) => boolean,
   ): ProjectSession | undefined {
     const mission = readMission(project.id, this.deps.projects);
     const builders = sessions.filter(
       (s) => s.role === "build" && s.task && !closedBecause(mission, s),
     );
-    if (builders.some(isFixing)) return undefined;
+    const held = new Set(builders.filter(isFixing).map((s) => s.repo));
     const ready = builders.filter(
-      (s) => isDue(`merge:${s.taskId}`) && this.isReady(s),
+      (s) => !held.has(s.repo) && isDue(s) && this.isReady(s),
     );
     // One that comes back with a fix goes first: it has just caught up.
     return (
@@ -528,15 +747,18 @@ export class Workshop {
     session: ProjectSession,
   ): Promise<void> {
     const { integration, projects } = this.deps;
-    const { task, builder } = session;
+    const { task, builder, repo: url } = session;
     if (!task || !builder) return;
     const mission = readMission(project.id, projects);
-    const gate = gateOf(mission);
+    const gate = url ? undefined : gateOf(mission);
     /** The round decides alone, so nobody has to hear of it. */
     const decided = gate && { round: mission.round?.number };
-    const checks = checksOf(project);
-    const skipped = baselineOf(roster, checks)?.failing ?? [];
-    const result = await this.inSandbox(project, async (repo) => {
+    const commands = runCommands(checksOf(project), url);
+    const { checks } = commands;
+    const skipped = baselineOf(roster, checksOf(project), url)?.failing ?? [];
+    const result = await this.inSandbox(project, url, async (repo) => {
+      const unopened = await this.open(project, repo, url);
+      if (unopened) return unopened;
       if (gate) {
         const restored = await integration.restore(repo, gate, builder);
         if (restored.outcome === "environment") return restored;
@@ -548,6 +770,8 @@ export class Workshop {
         state.merge !== undefined &&
         !session.integrations.some((r) => r.head === state.merge);
       if (state.outcome !== "ready" && !unrecorded) return state;
+      // A session that has to fix its merge sees what it was checked against.
+      if (repo.beside) await integration.refreshCopies(repo);
       const merged = await integration.integrate(
         repo,
         builder,
@@ -561,6 +785,7 @@ export class Workshop {
         // So that their next turn starts from this work.
         for (const s of readRoster(project, this.deps).sessions) {
           if (s.role !== "build" || !s.builder || !s.task) continue;
+          if (s.repo !== url) continue;
           if (isBusy(s.task) || closedBecause(mission, s)) continue;
           await integration.fastForward(repo, s.builder);
         }
@@ -573,7 +798,7 @@ export class Workshop {
     if (result.outcome !== "environment") this.failures.delete(key);
 
     /** Results since the last merge or since it was given up. */
-    const streak: IntegrationRecord[] = [];
+    const streak: ProjectSession["integrations"] = [];
     for (const record of session.integrations) {
       if (record.state === "merged" || record.givenUp) streak.length = 0;
       else streak.push(record);
@@ -592,8 +817,10 @@ export class Workshop {
           state: "merged",
           turn,
           head: result.head,
-          checks,
+          ...(result.onto && { onto: result.onto }),
+          ...commands,
           ...decided,
+          ...(result.beside && { beside: result.beside }),
           ...(result.value !== undefined && { value: result.value }),
           ...(skipped.length > 0 && { skipped }),
           ...(foreignTests.length > 0 && { foreignTests }),
@@ -709,7 +936,7 @@ export class Workshop {
   /** The outcome, with what goes back to the session or to the person. */
   private record(
     projectId: string,
-    { taskId, title }: ProjectSession,
+    { taskId, title, repo }: ProjectSession,
     data: IntegrationRecord,
     { message, problem }: { message?: string; problem?: string } = {},
   ): void {
@@ -720,8 +947,9 @@ export class Workshop {
       const task = tasks.snapshot(taskId);
       if (!project || !task) return undefined;
       // Stopped by the coordinator meanwhile: nothing sets it to work again.
-      const last = readRoster(project, this.deps)
-        .sessions.find((s) => s.taskId === taskId)
+      const roster = readRoster(project, this.deps);
+      const last = roster.sessions
+        .find((s) => s.taskId === taskId)
         ?.integrations.at(-1);
       if (
         data.state !== "merged" &&
@@ -734,7 +962,7 @@ export class Workshop {
         kind: "integration",
         actor: SUPERVISOR,
         taskId,
-        data,
+        data: { ...data, repo },
       });
       if (message) {
         projects.addEvent(projectId, {
@@ -755,7 +983,7 @@ export class Workshop {
             questionId: null,
             kind: "failure",
             dedupeKey: `failure:${taskId}`,
-            title: `Not merged: ${title}`,
+            title: `Not merged: ${title}${repo || checksOf(project).others ? ` (${repoName(project, roster, repo)})` : ""}`,
             body: problem,
             details: {},
           }

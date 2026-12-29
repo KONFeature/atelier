@@ -3,7 +3,7 @@
  * with the owner's token. The sandbox is agent-controlled, so its answer only
  * counts when it names the project's own repository.
  */
-import type { PullRequestView } from "@atelier/spec";
+import { type PullRequestView, repoKey } from "@atelier/spec";
 
 const FIND_TIMEOUT_MS = 20_000;
 const FIND_OUTPUT_BYTES = 4_096;
@@ -80,6 +80,11 @@ function parsePullRequestUrl(url: string): PullRequestRef | undefined {
   const [, owner, repo, number] = PR_URL.exec(url) ?? [];
   if (!owner || !repo) return undefined;
   return { owner, repo, number: Number(number) };
+}
+
+/** Whether the pull request at `url` is one of the repo. */
+export function isPullOf(url: string, repoUrl: string): boolean {
+  return repoKey(url.replace(/\/pull\/\d+$/, "")) === repoKey(repoUrl);
 }
 
 function shellQuote(arg: string): string {

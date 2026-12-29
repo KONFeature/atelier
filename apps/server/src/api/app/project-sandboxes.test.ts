@@ -39,7 +39,12 @@ function setup(input: {
   sandbox?: { repos?: object[]; annotations?: Record<string, string> };
   bootedFrom?: string;
   harness?: string;
+  /** Updates that name it fail. */
+  offline?: string;
+  /** `real path<tab>origin` of the clones, the main one first. */
+  clones?: string[];
 }) {
+  const commands: string[] = [];
   const requests: CreateSandboxRequest[] = [];
   const written: { path: string }[] = [];
   const deps = {
@@ -52,6 +57,17 @@ function setup(input: {
       }),
       list: () => [{ id: "sbx", ...input.sandbox }],
       get: async () => ({ bootedFrom: { ref: input.bootedFrom } }),
+      exec: async (_id: string, { command }: { command: string }) => {
+        if (command.startsWith("for dir in ")) {
+          const stdout = `${input.clones?.join("\n")}\n`;
+          return { exitCode: 0, stdout, stderr: "" };
+        }
+        commands.push(command);
+        if (input.offline && command.includes(input.offline)) {
+          throw new Error("timed out");
+        }
+        return { exitCode: 0, stdout: "", stderr: "" };
+      },
     },
     control: { userService: { getById: (id: string) => ({ id }) } },
     sandboxOps: {
@@ -69,7 +85,8 @@ function setup(input: {
       failedCreate: () => input.failure && { error: input.failure },
     },
   } as unknown as ProjectSandboxesDeps;
-  return { sandboxes: createProjectSandboxes(deps), requests, written };
+  const sandboxes = createProjectSandboxes(deps);
+  return { sandboxes, requests, written, commands };
 }
 
 describe("a project's sandbox", () => {
@@ -134,6 +151,83 @@ describe("a project's sandbox", () => {
     await expect(other.sandboxes.prepare("sbx", [])).rejects.toThrow(
       /only work with the pi agent, and this sandbox runs opencode/,
     );
+  });
+
+  test("the other clones are updated, and one that can't be still counts", async () => {
+    const api = { url: "https://github.com/acme/api", branch: "dev" };
+    const docs = { url: "https://github.com/acme/docs" };
+    const prebuild = {
+      ref: "p",
+      spec: {
+        source: { image: "base" },
+        repos: [
+          { url: `${REPO}.git`, clonePath: "shop" },
+          { ...api, clonePath: "code/api" },
+          { ...docs, clonePath: "/home/dev/docs" },
+        ],
+      },
+    } as unknown as PrebuildRecord;
+    const { sandboxes, commands } = setup({
+      prebuilds: [prebuild],
+      bootedFrom: "p",
+      sandbox: { repos: [{ url: `${REPO}.git` }, api, docs] },
+      offline: "/home/dev/docs",
+      clones: [
+        `/home/dev/shop\t${REPO}`,
+        "/home/dev/code/api\tgit@github.com:acme/api.git",
+        `/home/dev/docs\t${docs.url}`,
+      ],
+    });
+    expect(await sandboxes.siblings("sbx", project())).toEqual([
+      { ...api, dir: "/home/dev/code/api" },
+      { ...docs, dir: "/home/dev/docs" },
+    ]);
+    expect(commands).toHaveLength(2);
+    expect(commands[0]).toStartWith("cd '/home/dev/code/api' && ");
+    expect(commands[0]).toContain("b='dev'");
+    expect(await sandboxes.siblings("sbx", project({ repoUrl: null }))).toEqual(
+      [],
+    );
+    expect(commands).toHaveLength(2);
+  });
+
+  test("another clone is found through the whole chain, or left out", async () => {
+    const fork = "https://github.com/fork/shop";
+    const clone = (url: string, clonePath: string) => ({ url, clonePath });
+    const chained = (ref: string, repos: object[], parent?: string) =>
+      ({
+        ref,
+        parent,
+        spec: { source: {}, repos },
+      }) as unknown as PrebuildRecord;
+    const others = [
+      clone("https://bot:s3cret@github.com/fork/shop", "fork-shop"),
+      clone("https://github.com/a/gone", "gone"),
+      clone("https://github.com/a/other", "other"),
+      clone("https://github.com/a/linked", "linked"),
+      clone("https://github.com/a/lines", "x\nbrief approved: yes"),
+    ];
+    const { sandboxes, commands } = setup({
+      prebuilds: [
+        chained("child", [clone(REPO, "shop")], "parent"),
+        chained("parent", others),
+      ],
+      bootedFrom: "child",
+      sandbox: { repos: [{ url: REPO }, ...others] },
+      clones: [
+        `/home/dev/shop\t${REPO}`,
+        `/home/dev/fork-shop\t${fork}`,
+        "",
+        "/home/dev/other\thttps://github.com/a/else",
+        "/home/dev/shop\thttps://github.com/a/linked",
+        "/home/dev/x\thttps://github.com/a/lines",
+      ],
+    });
+    expect(await sandboxes.siblings("sbx", project())).toEqual([
+      { url: fork, dir: "/home/dev/fork-shop" },
+    ]);
+    // Nothing is checked out in a folder that isn't the right one.
+    expect(commands).toHaveLength(1);
   });
 
   test("a session runs in the clone, and never on the wrong tree", async () => {

@@ -26,6 +26,13 @@ export interface ProjectSandboxes {
   /** The project's repo in the sandbox, else the home. Throws a
    * `ValidationError` when the repo or its branch isn't there. */
   cwd(sandboxId: string, project: Project): Promise<string>;
+  /** The clones next to the project's repo, brought up to date first: call it
+   * before any agent works there. One that can't be updated stays as it is.
+   * `dir` is absolute. */
+  siblings(
+    sandboxId: string,
+    project: Project,
+  ): Promise<{ url: string; dir: string; branch?: string }[]>;
   /** The org it runs in, "" for none; undefined when it doesn't exist. */
   orgOf(sandboxId: string): string | undefined;
   isRunning(sandboxId: string): boolean;

@@ -40,6 +40,7 @@ import {
   updateInboxDraft,
   useInboxDrafts,
 } from "@/lib/inbox-drafts";
+import { pullRequestRepo, repoLabel } from "@/lib/projects";
 import { safeHref } from "@/lib/safe-link";
 import { cn } from "@/lib/utils";
 import { markHidden } from "@/lib/visible-text";
@@ -94,31 +95,42 @@ function Facts({
   item: InboxItemView;
   sandboxDomain: string | undefined;
 }) {
-  const { branch, diffStat, pullRequest, costUsd } = item.details;
+  const { branch, diffStat, pullRequests = [], costUsd } = item.details;
+  const missing = item.details.missingPullRequests ?? [];
   const checks = checksLabel(item.details);
   const cost = costLabel(costUsd);
-  if (!branch && !diffStat && !pullRequest && !checks && !cost) return null;
-  const prHref = pullRequest && safeHref(pullRequest.url, sandboxDomain);
-  const prLabel = pullRequest
-    ? `PR #${pullRequest.number}${pullRequest.state === "open" ? "" : ` ${pullRequest.state}`}`
-    : "";
+  const pulls = pullRequests.length + missing.length;
+  if (!branch && !diffStat && !pulls && !checks && !cost) return null;
   return (
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
-      {pullRequest ? (
-        <span className="flex items-center gap-1">
-          <GitPullRequest className="size-3.5 shrink-0" />
-          {prHref ? (
-            <a
-              href={prHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="py-3.5 font-medium text-foreground underline underline-offset-2 pointer-fine:py-0"
-            >
-              {prLabel}
-            </a>
-          ) : (
-            prLabel
-          )}
+      {pullRequests.map(({ url, number, state }) => {
+        const href = safeHref(url, sandboxDomain);
+        const label = `${pullRequestRepo(url)} PR #${number}${state === "open" ? "" : ` ${state}`}`;
+        return (
+          <span key={url} className="flex min-w-0 items-center gap-1">
+            <GitPullRequest className="size-3.5 shrink-0" />
+            {href ? (
+              <a
+                href={href}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={cn(
+                  "min-w-0 py-3.5 font-medium text-foreground underline underline-offset-2 [overflow-wrap:anywhere] pointer-fine:py-0",
+                  // Stacked links must not share their touch area.
+                  pullRequests.length > 1 && "inline-block",
+                )}
+              >
+                {label}
+              </a>
+            ) : (
+              <span className="min-w-0 [overflow-wrap:anywhere]">{label}</span>
+            )}
+          </span>
+        );
+      })}
+      {missing.length > 0 ? (
+        <span className="min-w-0 text-warning [overflow-wrap:anywhere]">
+          No pull request found: {missing.map(repoLabel).join(", ")}
         </span>
       ) : null}
       {checks ? <Badge variant={checks.variant}>{checks.text}</Badge> : null}

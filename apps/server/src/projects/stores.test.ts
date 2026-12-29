@@ -32,18 +32,20 @@ describe("inbox store", () => {
       "updated",
     );
     expect(store.get("itm_1")?.revision).toBe(1);
-    const pullRequest = {
-      url: "https://github.com/a/b/pull/1",
-      number: 1,
-      state: "open" as const,
-      checks: "passing" as const,
-    };
-    store.put(item({ details: { branch: "main", costUsd: 2, pullRequest } }));
+    const pullRequests = [
+      {
+        url: "https://github.com/a/b/pull/1",
+        number: 1,
+        state: "open" as const,
+        checks: "passing" as const,
+      },
+    ];
+    store.put(item({ details: { branch: "main", costUsd: 2, pullRequests } }));
     // A sync that knows nothing of the pull request keeps it.
     store.put(item({ body: "New", details: { branch: "main", costUsd: 2 } }));
     expect(store.get("itm_1")).toMatchObject({
       revision: 2,
-      details: { pullRequest },
+      details: { pullRequests },
     });
   });
 

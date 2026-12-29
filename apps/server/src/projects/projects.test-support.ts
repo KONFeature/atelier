@@ -1,6 +1,7 @@
 /** Test doubles of what projects/ is given: sessions and sandboxes held in
  * memory, which outlive a "restart" (a second `createProjectsContainer`). */
 import { Database } from "bun:sqlite";
+import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { PushPayload } from "@atelier/spec";
 import { drizzle } from "drizzle-orm/bun-sqlite";
@@ -22,6 +23,7 @@ import {
   type Gate,
   type Integration,
   isBetter,
+  type ProjectRepo,
 } from "./integration.ts";
 import type { ProjectSandboxes, ProjectSandboxState } from "./sandboxes.ts";
 import { isBusy } from "./status.ts";
@@ -178,12 +180,15 @@ class FakeTasks implements ProjectTasks {
   }
 }
 
+const MAIN_DIR = "/home/dev/repo";
+
 class FakeSandboxes implements ProjectSandboxes {
   readonly byName = new Map<string, string>();
   readonly states = new Map<string, ProjectSandboxState>();
   readonly files: { path: string; content: string }[] = [];
   readonly destroyed: string[] = [];
   created = 0;
+  others: Awaited<ReturnType<ProjectSandboxes["siblings"]>> = [];
   /** What a new sandbox starts as. */
   initial: ProjectSandboxState = { kind: "ready" };
 
@@ -209,7 +214,11 @@ class FakeSandboxes implements ProjectSandboxes {
   }
 
   async cwd() {
-    return "/home/dev/repo";
+    return MAIN_DIR;
+  }
+
+  async siblings() {
+    return this.others;
   }
 
   orgOf(id: string): string | undefined {
@@ -231,10 +240,15 @@ class FakeSandboxes implements ProjectSandboxes {
 
 type Outcome<K extends keyof Integration> = Awaited<ReturnType<Integration[K]>>;
 
-/** Merges that work unless a test says otherwise. */
+/** Merges that work unless a test says otherwise. What happens in another
+ * repo than the main one starts with the name of its folder. */
 class FakeIntegration implements Integration {
   /** The commit the project branch is at: one more per merge. */
   head = 0;
+  /** The same for the other repos, by folder. */
+  readonly heads = new Map<string, number>();
+  /** Where another checkout is now, by folder; as at launch by default. */
+  readonly checkouts = new Map<string, Outcome<"checkoutHead">>();
   readonly calls: string[] = [];
   /** What a builder's worktree looks like; `ready` by default. */
   readonly builders = new Map<number, BuilderState>();
@@ -254,31 +268,76 @@ class FakeIntegration implements Integration {
   checkout: Outcome<"adoptCheckout"> = { outcome: "ready", head: "c0" };
   start: Outcome<"checkoutHead"> = { outcome: "ready", head: "start" };
 
-  async createProjectBranch() {
-    return { outcome: "ready" as const, head: `c${this.head}` };
+  private name({ repoDir }: ProjectRepo): string {
+    return repoDir === MAIN_DIR ? "" : `${basename(repoDir)}: `;
+  }
+
+  private at({ repoDir }: Pick<ProjectRepo, "repoDir">): string {
+    return repoDir === MAIN_DIR
+      ? `c${this.head}`
+      : `${basename(repoDir)}${this.heads.get(repoDir) ?? 0}`;
+  }
+
+  async createProjectBranch(repo: ProjectRepo) {
+    return { outcome: "ready" as const, head: this.at(repo) };
+  }
+
+  private beside({ beside }: ProjectRepo) {
+    const stood = beside?.map(({ repo, repoDir, at, isLive }) => ({
+      ...(repo && { repo }),
+      head: isLive ? this.at({ repoDir }) : at,
+    }));
+    return stood && { beside: stood };
+  }
+
+  async refreshCopies() {
+    return { outcome: "refreshed" as const };
+  }
+
+  /** The folders whose project branch is gone. */
+  readonly lost = new Set<string>();
+
+  async readProjectBranch(
+    repo: ProjectRepo,
+  ): Promise<Outcome<"readProjectBranch">> {
+    return this.lost.has(repo.repoDir)
+      ? { outcome: "lost" }
+      : { outcome: "ready", head: this.at(repo) };
+  }
+
+  async forceProjectBranch(repo: ProjectRepo, head: string) {
+    this.calls.push(`${this.name(repo)}open at ${head}`);
+    return { outcome: "ready" as const };
   }
 
   async adoptCheckout() {
     return this.checkout;
   }
 
-  async checkoutHead() {
-    return this.start;
+  async checkoutHead(repo: ProjectRepo): Promise<Outcome<"checkoutHead">> {
+    if (repo.repoDir === MAIN_DIR) return this.start;
+    return (
+      this.checkouts.get(repo.repoDir) ?? {
+        outcome: "ready",
+        head: this.at(repo),
+        branch: "main",
+      }
+    );
   }
 
   async prepareBuilder(
-    { projectId }: { projectId: string },
+    repo: ProjectRepo,
     n: number,
     setup?: string,
     from?: string,
   ) {
     this.calls.push(
-      `prepare ${n}${setup ? ` ${setup}` : ""}${from ? ` from ${from}` : ""}`,
+      `${this.name(repo)}prepare ${n}${setup ? ` ${setup}` : ""}${from ? ` from ${from}` : ""}`,
     );
     if (this.prepare) return this.prepare();
     return {
       outcome: "prepared" as const,
-      branch: `atelier/${projectId}/${n}`,
+      branch: `atelier/${repo.projectId}/${n}`,
       worktree: `/worktrees/${n}`,
     };
   }
@@ -289,11 +348,15 @@ class FakeIntegration implements Integration {
     );
   }
 
-  async checkProjectBranch(_repo: unknown, checks: { commands: string[] }) {
-    this.calls.push(`check c${this.head}: ${checks.commands.join(", ")}`);
+  async checkProjectBranch(repo: ProjectRepo, checks: { commands: string[] }) {
+    const head = this.at(repo);
+    this.calls.push(
+      `${this.name(repo)}check ${head}: ${checks.commands.join(", ")}`,
+    );
     return {
       outcome: "checked" as const,
-      head: `c${this.head}`,
+      head,
+      ...this.beside(repo),
       failures: checks.commands
         .filter((command) => this.failing.includes(command))
         .map((command) => ({ command, exitCode: 1, output: "it broke" })),
@@ -323,18 +386,20 @@ class FakeIntegration implements Integration {
     return { outcome: "restored" as const, moved };
   }
 
-  async removeWorktrees(_repo: unknown, builders: number[]) {
-    this.calls.push(`remove ${builders.join(", ")}`);
+  async removeWorktrees(repo: ProjectRepo, builders: number[]) {
+    this.calls.push(`${this.name(repo)}remove ${builders.join(", ")}`);
     return { outcome: "removed" as const };
   }
 
   async integrate(
-    _repo: unknown,
+    repo: ProjectRepo,
     n: number,
     checks: { commands: string[] },
     gate?: Gate,
   ): Promise<Outcome<"integrate">> {
-    this.calls.push(`merge ${n}: ${checks.commands.join(", ")}`);
+    this.calls.push(
+      `${this.name(repo)}merge ${n}: ${checks.commands.join(", ")}`,
+    );
     const next = this.merges.shift();
     const result = typeof next === "function" ? await next() : next;
     if (result && result.outcome !== "merged") return result;
@@ -346,20 +411,25 @@ class FakeIntegration implements Integration {
     ) {
       return { outcome: "not_better", output: "", ...measured };
     }
-    this.head++;
+    const { repoDir } = repo;
+    const onto = this.at(repo);
+    if (repoDir === MAIN_DIR) this.head++;
+    else this.heads.set(repoDir, (this.heads.get(repoDir) ?? 0) + 1);
     return (
       result ?? {
         outcome: "merged",
-        head: `c${this.head}`,
+        head: this.at(repo),
+        onto,
+        ...this.beside(repo),
         ...(value !== undefined && { value }),
         foreignTests: [],
       }
     );
   }
 
-  async fastForward(_repo: unknown, n: number) {
-    this.calls.push(`fast-forward ${n}`);
-    return { outcome: "updated" as const, head: `c${this.head}` };
+  async fastForward(repo: ProjectRepo, n: number) {
+    this.calls.push(`${this.name(repo)}fast-forward ${n}`);
+    return { outcome: "updated" as const, head: this.at(repo) };
   }
 
   async cleanUp() {

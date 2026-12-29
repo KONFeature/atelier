@@ -309,7 +309,7 @@ describe("the pull request at the end", () => {
       {
         kind: "result",
         body: "100 to 80, target 50 not reached",
-        details: { headSha: "c1", pullRequest: { number: 1 } },
+        details: { headSha: "c1", pullRequests: [{ number: 1 }] },
       },
     ]);
   });

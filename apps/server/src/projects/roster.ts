@@ -3,18 +3,22 @@
  * included, and what was merged and checked. Read from its events, so there is
  * nothing else to keep in step.
  */
-import type {
-  InboxAnswer,
-  ProjectChecks,
-  ProjectSessionView,
-  TaskRole,
+import { posix } from "node:path";
+import {
+  type InboxAnswer,
+  type ProjectChecks,
+  type ProjectSessionView,
+  type RepoChecks,
+  repoKey,
+  repoShortName,
+  type TaskRole,
 } from "@atelier/spec";
 import type {
   ProjectTasks,
   TaskSnapshot,
   TaskState,
 } from "../sessions/index.ts";
-import { branchName } from "./integration.ts";
+import { branchName, type Standing } from "./integration.ts";
 import type { Project, ProjectEvent, ProjectStore } from "./project.store.ts";
 import { isBusy } from "./status.ts";
 
@@ -32,6 +36,18 @@ export interface SessionRequest extends Record<string, unknown> {
   text: string;
   /** Names its branch and worktree; explorers use the main checkout. */
   builder?: number;
+  /** Where it works, when not in the main repo: the URL of a `Checkout`. */
+  repo?: string;
+}
+
+/** A clone next to the main repo. All of it was read before any agent ran:
+ * nothing git says there later can be trusted. */
+export interface Checkout {
+  url: string;
+  /** Absolute. */
+  dir: string;
+  branch?: string;
+  head: string;
 }
 
 /** `data` of an `integration` event about a session: the outcome for what it
@@ -55,8 +71,14 @@ export interface IntegrationRecord extends Record<string, unknown> {
   /** `merged`: the project branch after it, the checks it had to pass, and
    * those left out because they failed before. */
   head?: string;
-  checks?: ProjectChecks;
+  /** `merged`: where the project branch was before. */
+  onto?: string;
+  checks?: RepoChecks;
+  /** Those of the other repos, run next to them. */
+  setups?: string[];
   skipped?: string[];
+  /** Where the other repos of the sandbox stood during these checks. */
+  beside?: Standing[];
   foreignTests?: string[];
   /** In a mission's measured round: its number, what the measure printed, and
    * why the work is left out, in fixed words. */
@@ -69,13 +91,21 @@ export interface IntegrationRecord extends Record<string, unknown> {
 /** `data` of an `integration` event about the project branch itself. */
 export interface CheckRun extends Record<string, unknown> {
   state: "checked";
-  checks: ProjectChecks;
+  /** Absent for the main one. */
+  repo?: string;
+  checks: RepoChecks;
+  /** Those of the other repos, run next to them. */
+  setups?: string[];
   /** Absent with an `error`: they could not run. */
   head?: string;
+  /** Where the other repos of the sandbox stood. */
+  beside?: Standing[];
   failing: string[];
   error?: string;
   /** To know what fails before anyone is blamed, or for `finish`. */
   reason: "baseline" | "requested";
+  /** Those of another repo were asked for as well, and still have to run. */
+  checksFollow?: true;
   text: string;
 }
 
@@ -87,6 +117,8 @@ export interface ProjectSession {
   role: TaskRole;
   builder?: number;
   branch?: string;
+  /** Absent for the main one. */
+  repo?: string;
   /** What was asked of it at first. */
   prompt: string;
   state: TaskState;
@@ -97,22 +129,48 @@ export interface ProjectSession {
   pending: boolean;
   deleted: boolean;
   /** Oldest first. */
-  integrations: IntegrationRecord[];
+  integrations: (IntegrationRecord & { seq: number })[];
   createdAt: string;
+}
+
+/** What happened to the project branch of one repo. */
+interface RepoState {
+  /** Where it began; absent until it is opened. */
+  base?: string;
+  /** The commits of a solo session come before `base`. */
+  adopted?: boolean;
+  /** The project branch after its last merge. */
+  merged?: { head: string; at: string };
+  /** Merges made `onto` another commit than the one the server `left`. */
+  strays: { onto: string; left: string }[];
+  checkRuns: (CheckRun & { seq: number })[];
+  /** `finish` waits for a run on the current head. */
+  checkRequested: boolean;
 }
 
 export interface Roster {
   /** The first one is the one the person launched. */
   sessions: ProjectSession[];
-  /** Where the project branch began. */
-  base?: string;
-  /** The commits of a solo session come before `base`. */
-  adopted?: boolean;
-  checkRuns: (CheckRun & { seq: number })[];
-  /** `finish` waits for a run on the current head. */
-  checkRequested: boolean;
+  /** The other repos of the sandbox, in the project or not. */
+  checkouts: Checkout[];
+  /** Those a solo session left on another branch, with commits. */
+  moved: string[];
+  /** By the URL of their checkout, undefined for the main one. */
+  repos: Map<string | undefined, RepoState>;
   /** A person approved a brief, this one or an earlier one. */
   approvedOnce: boolean;
+}
+
+export function repoOf({ repos }: Roster, repo?: string): RepoState {
+  const known = repos.get(repo);
+  if (known) return known;
+  const state: RepoState = {
+    strays: [],
+    checkRuns: [],
+    checkRequested: false,
+  };
+  repos.set(repo, state);
+  return state;
 }
 
 export function readRoster(
@@ -121,8 +179,9 @@ export function readRoster(
 ): Roster {
   const roster: Roster = {
     sessions: [],
-    checkRuns: [],
-    checkRequested: false,
+    checkouts: [],
+    moved: [],
+    repos: new Map(),
     approvedOnce: false,
   };
   const byId = new Map<string, ProjectSession>();
@@ -137,6 +196,7 @@ export function readRoster(
         builder: data.builder,
         branch: branchName(project.id, data.builder),
       }),
+      ...(data.repo && { repo: data.repo }),
       prompt: data.text,
       state: task?.state ?? "opening",
       ...(task?.lastError && { error: task.lastError }),
@@ -170,15 +230,35 @@ export function readRoster(
     } else if (kind === "approved") {
       roster.approvedOnce = true;
     } else if (kind === "integration") {
-      if (session) session.integrations.push(data as IntegrationRecord);
-      else if (data.state === "base") {
-        roster.base = String(data.head);
-        roster.adopted = data.adopted === true;
-      } else if (data.state === "check_requested") roster.checkRequested = true;
+      if (session) {
+        const record = data as IntegrationRecord;
+        session.integrations.push({ ...record, seq: event.seq });
+        const { state, head, onto } = record;
+        if (state === "merged" && head) {
+          const repo = repoOf(roster, session.repo);
+          const left = repo.merged?.head ?? repo.base;
+          if (onto && left && onto !== left) repo.strays.push({ onto, left });
+          repo.merged = { head, at: event.at };
+        }
+        continue;
+      }
+      if (data.state === "checkouts") {
+        roster.checkouts = data.repos as Checkout[];
+        continue;
+      }
+      if (data.state === "moved") {
+        roster.moved = data.repos as string[];
+        continue;
+      }
+      const repo = repoOf(roster, data.repo as string | undefined);
+      if (data.state === "base") {
+        repo.base = String(data.head);
+        repo.adopted = data.adopted === true;
+      } else if (data.state === "check_requested") repo.checkRequested = true;
       else if (data.state === "checked") {
         const run = data as CheckRun;
-        roster.checkRuns.push({ ...run, seq: event.seq });
-        if (run.reason === "requested") roster.checkRequested = false;
+        repo.checkRuns.push({ ...run, seq: event.seq });
+        if (run.reason === "requested") repo.checkRequested = false;
       }
     } else if (session?.pending && key) {
       const never = key === neverStartedKey(session.taskId);
@@ -289,6 +369,102 @@ export function sameChecks(a?: ProjectChecks, b?: ProjectChecks): boolean {
   return Bun.deepEquals(a, b);
 }
 
+/** The URLs of the project's pull requests, the latest of each repo. */
+export function pullsOf(project: Pick<Project, "pullRequests">): string[] {
+  return project.pullRequests
+    ? (JSON.parse(project.pullRequests) as string[])
+    : [];
+}
+
+/** The repos `checks` cover, the main one first. */
+export function reposOf({ others = [] }: ProjectChecks) {
+  return [undefined, ...others.map((other) => other.repo)];
+}
+
+/** The commands of one repo; none for a repo that `checks` doesn't cover. */
+export function repoChecks(checks: ProjectChecks, repo?: string): RepoChecks {
+  const { setup, commands }: RepoChecks =
+    repo === undefined
+      ? checks
+      : (checks.others?.find((other) => other.repo === repo) ?? {
+          commands: [],
+        });
+  return { ...(setup && { setup }), commands };
+}
+
+/** `owner/name`, or the URL when that fits another repo of the sandbox too. */
+export function repoName(
+  { repoUrl }: Pick<Project, "repoUrl">,
+  { checkouts }: Pick<Roster, "checkouts">,
+  repo?: string,
+): string {
+  const main = repoUrl ?? "";
+  const url = repo ?? main;
+  const short = (u: string) => repoShortName(u).toLowerCase();
+  const fits = [main, ...checkouts.map((c) => c.url)].filter(
+    (u) => short(u) === short(url),
+  );
+  return fits.length > 1 ? url : repoShortName(url);
+}
+
+/** ` of owner/name`, unless `checks` only cover the main repo. */
+export function ofRepo(
+  project: Pick<Project, "repoUrl">,
+  roster: Roster,
+  checks: ProjectChecks,
+  repo?: string,
+): string {
+  return repo || checks.others ? ` of ${repoName(project, roster, repo)}` : "";
+}
+
+/** The main checkout of each repo, and the folder it has next to the worktrees
+ * unless its name is taken there. */
+export function repoDirs({
+  sessions,
+  checkouts,
+}: Roster): { repo?: string; dir: string; folder?: string }[] {
+  const taken = new Set(["", "merge"]);
+  return [
+    { dir: sessions[0]?.task?.cwd ?? "" },
+    ...checkouts.map(({ url, dir }) => ({ repo: url, dir })),
+  ].map((at) => {
+    const folder = posix.basename(at.dir);
+    if (/^\d+$/.test(folder) || taken.has(folder)) return at;
+    taken.add(folder);
+    return { ...at, folder };
+  });
+}
+
+/** The first event about the project branch of a repo: where it began. */
+export function baseEvent(
+  projectId: string,
+  head: string,
+  {
+    repo,
+    name,
+    adopted,
+  }: {
+    repo?: string;
+    /** Of `repo`. */
+    name?: string;
+    /** It holds the commits of a solo session. */
+    adopted?: true;
+  } = {},
+) {
+  return {
+    kind: "integration",
+    actor: { kind: "supervisor" },
+    data: {
+      state: "base",
+      head,
+      ...(adopted && { adopted }),
+      ...(repo && { repo }),
+      text: `Created the project branch${name ? ` of ${name}` : ""}`,
+    },
+    key: `base:${projectId}${repo ? `:${repoKey(repo)}` : ""}`,
+  } satisfies Partial<ProjectEvent>;
+}
+
 // ── merging ─────────────────────────────────────────────────────────────────
 
 /** A failed merge went back to it, and its answer isn't there yet: nobody else
@@ -338,42 +514,110 @@ export function integrationView(
 
 // ── checks ──────────────────────────────────────────────────────────────────
 
-export function baselineOf(
-  { checkRuns }: Roster,
-  checks: ProjectChecks,
-): CheckRun | undefined {
-  return checkRuns.find(
-    (run) => run.reason === "baseline" && sameChecks(run.checks, checks),
+/** The repos whose project branch holds work of the project. */
+export function changedRepos(roster: Roster): Set<string | undefined> {
+  const changed = new Set(
+    roster.sessions
+      .filter((s) => s.integrations.some((i) => i.state === "merged"))
+      .map((s) => s.repo),
+  );
+  return repoOf(roster).adopted ? changed.add(undefined) : changed;
+}
+
+/** The commands of a run in one repo. */
+type RunCommands = Pick<IntegrationRecord, "checks" | "setups">;
+
+/** Those of `repo`, and the setups of the repos that stand next to it. */
+export function runCommands(checks: ProjectChecks, repo?: string) {
+  const setups = reposOf(checks).flatMap((other) => {
+    const { setup } = repoChecks(checks, other);
+    return other !== repo && setup ? [`${other ?? ""} ${setup}`] : [];
+  });
+  return { checks: repoChecks(checks, repo), setups };
+}
+
+export function sameCommands(a: RunCommands, b: RunCommands): boolean {
+  return (
+    sameChecks(a.checks, b.checks) &&
+    Bun.deepEquals(a.setups ?? [], b.setups ?? [])
   );
 }
 
-/** Checks that already failed before any work: nobody has to fix them. */
-export function brokenOnBase(roster: Roster, checks: ProjectChecks): string[] {
-  const run = baselineOf(roster, checks);
-  return run?.head && run.head === roster.base ? run.failing : [];
+/** The latest first. */
+function mergesOf({ sessions }: Roster, repo?: string) {
+  return sessions
+    .filter((s) => s.repo === repo)
+    .flatMap((s) => s.integrations.filter((i) => i.state === "merged"))
+    .sort((a, b) => b.seq - a.seq);
 }
 
-/** Whether `head` passed `checks`, apart from those that failed on the base. */
-export function hasPassed(
+export function baselineOf(
   roster: Roster,
   checks: ProjectChecks,
-  head: string,
+  repo?: string,
+): CheckRun | undefined {
+  const { checkRuns } = repoOf(roster, repo);
+  const now = runCommands(checks, repo);
+  // With work merged, it is too late to know what failed before: the one that
+  // counted for the last merge goes on. That merge may have had it from an
+  // earlier one.
+  const merges = mergesOf(roster, repo).filter((merge) =>
+    sameChecks(merge.checks, now.checks),
+  );
+  for (const commands of [now, ...merges]) {
+    const run = checkRuns.find(
+      (run) => run.reason === "baseline" && sameCommands(run, commands),
+    );
+    if (run) return run;
+  }
+  return undefined;
+}
+
+/** Checks that already failed before any work: nobody has to fix them. */
+export function brokenOnBase(
+  roster: Roster,
+  checks: ProjectChecks,
+  repo?: string,
+): string[] {
+  const run = baselineOf(roster, checks, repo);
+  return run?.head && run.head === repoOf(roster, repo).base ? run.failing : [];
+}
+
+/** Whether checks in `repo` ran next to the other repos at these `heads`. */
+export function ranBeside(
+  { beside = [] }: { beside?: Standing[] },
+  heads: Map<string | undefined, string>,
+  repo?: string,
 ): boolean {
-  if (checks.commands.length === 0) return true;
-  const broken = new Set(brokenOnBase(roster, checks));
+  return [...heads].every(
+    ([other, head]) =>
+      other === repo ||
+      beside.some((at) => at.repo === other && at.head === head),
+  );
+}
+
+/** Whether the head of `repo` passed `checks` next to the other `heads`, apart
+ * from those that failed on the base. */
+export function hasPassed(
+  roster: Roster,
+  all: ProjectChecks,
+  head: string,
+  heads: Map<string | undefined, string>,
+  repo?: string,
+): boolean {
+  const now = runCommands(all, repo);
+  if (now.checks.commands.length === 0) return true;
+  const broken = new Set(brokenOnBase(roster, all, repo));
   const passed = (
-    at: { head?: string; checks?: ProjectChecks },
+    at: RunCommands & { head?: string; beside?: Standing[] },
     not: string[],
   ) =>
     at.head === head &&
-    sameChecks(at.checks, checks) &&
+    ranBeside(at, heads, repo) &&
+    sameCommands(at, now) &&
     not.every((command) => broken.has(command));
   return (
-    roster.checkRuns.some((run) => passed(run, run.failing)) ||
-    roster.sessions.some((s) =>
-      s.integrations.some(
-        (i) => i.state === "merged" && passed(i, i.skipped ?? []),
-      ),
-    )
+    repoOf(roster, repo).checkRuns.some((run) => passed(run, run.failing)) ||
+    mergesOf(roster, repo).some((merge) => passed(merge, merge.skipped ?? []))
   );
 }

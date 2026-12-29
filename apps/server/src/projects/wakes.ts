@@ -27,7 +27,17 @@ import {
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
-import { checksOf, integrationView, readRoster } from "./roster.ts";
+import { isPullOf } from "./pull-requests.ts";
+import {
+  changedRepos,
+  checksOf,
+  integrationView,
+  pullsOf,
+  type Roster,
+  readRoster,
+  repoName,
+  reposOf,
+} from "./roster.ts";
 import { spent } from "./status.ts";
 
 const log = createChildLogger("coordinator-wakes");
@@ -72,7 +82,9 @@ function wakes(event: ProjectEvent): boolean {
     return (
       data.state === "merged" ||
       data.givenUp === true ||
-      (data.state === "checked" && data.reason === "requested")
+      (data.state === "checked" &&
+        data.reason === "requested" &&
+        !data.checksFollow)
     );
   }
   return (
@@ -81,6 +93,35 @@ function wakes(event: ProjectEvent): boolean {
       kind === "approved" ||
       (kind === "message" && taskId === null))
   );
+}
+
+function reposContext(
+  project: Project,
+  roster: Roster,
+): CoordinatorContext["repos"] {
+  const inForce = reposOf(checksOf(project));
+  const changed = changedRepos(roster);
+  const describe = (
+    url: string,
+    dir: string,
+    baseBranch: string | null | undefined,
+    repo?: string,
+  ) => {
+    const pullRequest = pullsOf(project).find((pull) => isPullOf(pull, url));
+    return {
+      name: repoName(project, roster, repo),
+      dir,
+      ...(baseBranch && { baseBranch }),
+      inProject: inForce.includes(repo),
+      merged: changed.has(repo),
+      ...(pullRequest && { pullRequest }),
+    };
+  };
+  const cwd = roster.sessions[0]?.task?.cwd ?? "";
+  return [
+    describe(project.repoUrl ?? "", cwd, project.baseBranch),
+    ...roster.checkouts.map((c) => describe(c.url, c.dir, c.branch, c.url)),
+  ];
 }
 
 export class Wakes {
@@ -268,7 +309,8 @@ export class Wakes {
   ): CoordinatorContext {
     const { tasks, projects, inboxStore, merging } = this.deps;
     const { id } = project;
-    const { sessions } = readRoster(project, this.deps);
+    const roster = readRoster(project, this.deps);
+    const { sessions, checkouts } = roster;
     const mission = missionContext(readMission(id, projects));
     return {
       prompt: project.prompt,
@@ -278,6 +320,7 @@ export class Wakes {
       approved: project.approvedAt !== null,
       ...(project.checks && { checks: checksOf(project) }),
       ...(mission && { mission }),
+      ...(checkouts.length > 0 && { repos: reposContext(project, roster) }),
       events,
       cursor: project.coordinatorCursor,
       sessions: sessions.map((s) => {
@@ -287,6 +330,7 @@ export class Wakes {
           sessionId: s.taskId,
           role: s.role,
           title: s.title,
+          ...(s.repo && { repo: repoName(project, roster, s.repo) }),
           state: s.state,
           ...(integration && {
             integration:

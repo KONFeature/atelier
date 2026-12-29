@@ -50,7 +50,8 @@ export const projects = sqliteTable(
     nextRunAt: text("next_run_at"),
     /** Last `project_events.seq` the coordinator has seen. */
     coordinatorCursor: integer("coordinator_cursor").notNull().default(0),
-    prUrl: text("pr_url"),
+    /** JSON `string[]`: the URL of the latest one of each repo. */
+    pullRequests: text("pull_requests"),
     error: text("error"),
     createdAt: text("created_at").notNull(),
     updatedAt: text("updated_at").notNull(),

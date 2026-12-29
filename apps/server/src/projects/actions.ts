@@ -31,6 +31,7 @@ import {
   briefItem,
   commandList,
   isBrief,
+  lostKey,
   openReview,
   projectItem,
   resultKey,
@@ -51,18 +52,29 @@ import {
   transaction,
 } from "./project.store.ts";
 import { takenOffMessage } from "./prompts.ts";
+import { assertVisible, findRepo, resolveChecks } from "./repos.ts";
 import {
   brokenOnBase,
+  changedRepos,
   checksOf,
   hasPassed,
   isSettled,
   neverStartedKey,
+  ofRepo,
   type ProjectSession,
   type Roster,
+  ranBeside,
   readRoster,
+  repoChecks,
+  repoDirs,
+  repoName,
+  repoOf,
+  reposOf,
   requestKey,
+  runCommands,
   type SessionRequest,
   sameChecks,
+  sameCommands,
 } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
@@ -106,21 +118,6 @@ function assertNoGap(brief = ""): void {
       );
     }
   }
-}
-
-/** A person approves what they see: nothing in it may be invisible. */
-function assertVisible(name: string, text = ""): void {
-  // U+FE0F makes ordinary emoji; U+2800 and U+FFFC are blanks that count as
-  // symbols.
-  const hidden =
-    /(?!\n|\t|(?<=\p{Emoji})\uFE0F)[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\uFFFC]/u
-      .exec(text)?.[0]
-      .codePointAt(0);
-  if (hidden === undefined) return;
-  const code = hidden.toString(16).toUpperCase().padStart(4, "0");
-  throw new ValidationError(
-    `The ${name} has an invisible character, U+${code}: write it with visible characters only`,
-  );
 }
 
 export function createActions(
@@ -207,7 +204,8 @@ export function createActions(
   }
 
   return {
-    async startSession({ role, title, prompt }): Promise<ActionResult> {
+    async startSession(input): Promise<ActionResult> {
+      const { role, title, prompt } = input;
       const { project, roster, mission } = current();
       if (!["explore", "build", "review"].includes(role)) {
         throw new ValidationError("The role is explore, build or review");
@@ -223,7 +221,24 @@ export function createActions(
           `A ${role} session needs a brief approved by a person: use update_brief`,
         );
       }
-      allow(refuseSession(mission, roster, role));
+      const repo =
+        input.repo === undefined
+          ? undefined
+          : findRepo(project, roster, input.repo);
+      if (repo && role !== "explore") {
+        const named = repoName(project, roster, repo);
+        if (!reposOf(checksOf(project)).includes(repo)) {
+          throw new ConflictError(
+            `${named} is not in the project yet: add it with its commands to "others" in proposed_done_when of update_brief, for a person to approve`,
+          );
+        }
+        if (role === "review" && !changedRepos(roster).has(repo)) {
+          throw new ConflictError(
+            `No work was merged in ${named}: there is nothing to review`,
+          );
+        }
+      }
+      allow(refuseSession(mission, roster, role, repo));
       const name = titleOf(required("title", title), "Session");
       const builder =
         role === "explore"
@@ -235,6 +250,7 @@ export function createActions(
         title: name,
         text: role === "review" ? "" : required("prompt", prompt ?? ""),
         ...(builder && { builder }),
+        ...(repo && { repo }),
       };
       const closed = transaction(() => {
         projects.addEvent(projectId, {
@@ -340,6 +356,7 @@ export function createActions(
               state: "dropped",
               turn: task.turnCount,
               givenUp: true,
+              repo: session.repo,
               text: `Stopped "${session.title}": its last work is not merged`,
             },
           });
@@ -363,14 +380,14 @@ export function createActions(
     },
 
     async readSession({ sessionId }): Promise<ActionResult> {
-      const { roster } = current();
-      const { title, role, state, error, branch, task, integrations } =
+      const { project, roster } = current();
+      const { title, role, state, error, branch, repo, task, integrations } =
         sessionOf(roster, sessionId);
       const { diffStat } = task?.result ?? {};
       const merge = integrations.at(-1);
       return {
         text: [
-          `${role} "${title}", ${state}${branch ? `, on ${branch}` : ""}`,
+          `${role} "${title}", ${state}${branch ? `, on ${branch}` : ""}${repo ? ` of ${repoName(project, roster, repo)}` : ""}`,
           ...(error ? [`Error: ${error}`] : []),
           ...(merge ? [`Merge: ${merge.text}`] : []),
           ...(diffStat ? [`Not committed: ${diffStat}`] : []),
@@ -435,7 +452,7 @@ export function createActions(
         !Value.Check(ProjectChecksSchema, proposedChecks)
       ) {
         throw new ValidationError(
-          `The checks are ${PROJECT_LIMITS.checks} commands at most, of ${PROJECT_LIMITS.commandChars} characters`,
+          `The checks are ${PROJECT_LIMITS.checks} commands at most, of ${PROJECT_LIMITS.commandChars} characters, for ${PROJECT_LIMITS.otherRepos} other repos at most`,
         );
       }
       assertVisible("brief", brief);
@@ -445,10 +462,7 @@ export function createActions(
         assertVisible(`check "${command}"`, command);
       }
       const checks: ProjectChecks = proposedChecks
-        ? {
-            ...(proposedChecks.setup && { setup: proposedChecks.setup }),
-            commands: proposedChecks.commands,
-          }
+        ? resolveChecks(project, roster, proposedChecks)
         : (open?.details.proposedChecks ?? checksOf(project));
       const same =
         text === project.brief && sameChecks(checks, checksOf(project));
@@ -538,7 +552,11 @@ export function createActions(
         }
         return { project, roster, mission };
       };
-      const { project: before, mission: measured } = assertReady();
+      const {
+        project: before,
+        roster: known,
+        mission: measured,
+      } = assertReady();
       const { sandboxId } = before;
       if (!sandboxId) throw new ConflictError("There is no sandbox");
       await deps.sandboxes.prepare(sandboxId, []);
@@ -546,53 +564,128 @@ export function createActions(
       const repo = { sandboxId, projectId, repoDir };
       const gate = startGate(measured);
       const restored = gate && (await integration.restore(repo, gate));
+      /** Of each repo whose project branch has to pass its checks. */
+      const heads = new Map<string | undefined, string>();
+      /** Of each repo that stands next to the others when they are checked. */
+      const standing = new Map<string | undefined, string>();
+      /** Somebody else than the server moved these. */
+      const moved: string[] = [];
+      const lost: string[] = [];
+      let mainHead: string | undefined;
+      const changed = changedRepos(known);
+      const covered = reposOf(checksOf(before));
+      for (const { repo: url, dir, folder } of repoDirs(known)) {
+        const { base, merged, strays } = repoOf(known, url);
+        if (url && !base) continue;
+        const branch = await integration.readProjectBranch({
+          ...repo,
+          repoDir: url ? dir : repoDir,
+        });
+        const where = ofRepo(before, known, checksOf(before), url);
+        if (branch.outcome === "environment") {
+          throw new ConflictError(
+            `The project branch${where} can't be read: ${branch.detail}`,
+          );
+        }
+        const left = merged?.head ?? base;
+        if (branch.outcome === "lost" && changed.has(url)) {
+          lost.push(
+            `${repoName(before, known, url)}, in ${url ? dir : repoDir}: ${branchName(projectId, "main")} was at ${left}`,
+          );
+          continue;
+        }
+        // Without merged work, one that is gone is as good as at its base.
+        const head = branch.outcome === "lost" ? base : branch.head;
+        if (!head) continue;
+        if (!url) mainHead = head;
+        if (folder) standing.set(url, head);
+        for (const stray of strays) {
+          moved.push(
+            `- Work was merged onto \`${stray.onto}\` on the project branch${where}, but Atelier had left it at \`${stray.left}\``,
+          );
+        }
+        if (left && head !== left) {
+          moved.push(
+            `- The project branch${where} is at \`${head}\`, but Atelier left it at \`${left}\``,
+          );
+        }
+        // What was merged in one repo may break another.
+        const mustPass = !url || (changed.size > 0 && covered.includes(url));
+        if (mustPass || head !== base) heads.set(url, head);
+      }
+      if (lost.length > 0) {
+        const { project } = assertReady();
+        const item = projectItem(project, {
+          id: `itm_${projectId}_lost_${lastStart(projects, projectId)}`,
+          kind: "failure",
+          dedupeKey: lostKey(projectId),
+          title: `The project branch is gone: ${project.title}`,
+          body: `The work can't be finished without it. Put it back, or answer to say how to go on.\n\n${commandList(lost)}`,
+        });
+        show(
+          item,
+          transaction(() => inboxStore.put(item)),
+        );
+        throw new ConflictError(
+          `A project branch with merged work is gone, and the person was told: ${lost.join("; ")}`,
+        );
+      }
       if (restored?.outcome === "environment") {
         throw new ConflictError(
           `The project branch can't be read: ${restored.detail}`,
         );
       }
-      // The branch exists: this only reads where it is.
-      const branch = await integration.createProjectBranch(repo, "HEAD");
-      if (branch.outcome === "environment") {
-        throw new ConflictError(
-          `The project branch can't be read: ${branch.detail}`,
-        );
-      }
       // It may have moved again since: the next call takes that off too.
       const unmeasured =
         restored?.moved ??
-        (gate && branch.head !== gate.head ? branch.head : undefined);
+        (gate && mainHead !== gate.head ? mainHead : undefined);
       if (unmeasured) {
         throw new ConflictError(
           `${takenOffMessage(projectId, unmeasured)} Then call finish again`,
         );
       }
       const { project, roster, mission } = assertReady();
-      const checks = checksOf(project);
-      if (!hasPassed(roster, checks, branch.head)) {
+      const all = checksOf(project);
+      const inForce = reposOf(all);
+      const together = new Map(
+        [...standing].filter(([url]) => inForce.includes(url)),
+      );
+      const unchecked = [...heads].filter(
+        ([url, head]) => !hasPassed(roster, all, head, together, url),
+      );
+      if (unchecked.length > 0) {
         // A word from a person is worth another try.
         const person = lastStart(projects, projectId);
-        const failed = roster.checkRuns.find(
-          (run) =>
-            run.reason === "requested" &&
-            run.seq > person &&
-            (run.error !== undefined || run.head === branch.head) &&
-            sameChecks(run.checks, checks),
-        );
-        if (failed) {
+        for (const [url, head] of unchecked) {
+          const failed = repoOf(roster, url).checkRuns.find(
+            (run) =>
+              run.reason === "requested" &&
+              run.seq > person &&
+              (run.error !== undefined ||
+                (run.head === head && ranBeside(run, together, url))) &&
+              sameCommands(run, runCommands(all, url)),
+          );
+          if (!failed) continue;
+          const where = ofRepo(project, roster, all, url);
           throw new ConflictError(
             failed.error
-              ? `The checks can't run, and the person was told: wait for their answer. ${failed.error}`
-              : `The project branch fails: ${failed.failing.join("; ")}. Have it fixed first`,
+              ? `The checks${where} can't run, and the person was told: wait for their answer. ${failed.error}`
+              : `The project branch${where} fails: ${failed.failing.join("; ")}. Have it fixed first`,
           );
         }
-        projects.addEvent(projectId, {
-          kind: "integration",
-          actor: COORDINATOR,
-          data: {
-            state: "check_requested",
-            text: "Asked to check the project branch",
-          },
+        transaction(() => {
+          for (const [url] of unchecked) {
+            if (repoOf(roster, url).checkRequested) continue;
+            projects.addEvent(projectId, {
+              kind: "integration",
+              actor: COORDINATOR,
+              data: {
+                state: "check_requested",
+                repo: url,
+                text: `Asked to check the project branch${ofRepo(project, roster, all, url)}`,
+              },
+            });
+          }
         });
         ended = true;
         done(project);
@@ -601,7 +694,17 @@ export function createActions(
           ends: true,
         };
       }
-      const skipped = brokenOnBase(roster, checks);
+      const skipped = [...heads.keys()].flatMap((url) =>
+        brokenOnBase(roster, all, url).map((command) =>
+          all.others
+            ? `${repoName(project, roster, url)}: ${command}`
+            : command,
+        ),
+      );
+      const hasChecks = [...heads.keys()].some(
+        (url) => repoChecks(all, url).commands.length > 0,
+      );
+      const headSha = heads.get(undefined);
       // What the coordinator dropped, it replaced or explains itself.
       const { round } = mission;
       const own = roster.sessions.filter((s) => !round || s.seq > round.seq);
@@ -641,16 +744,21 @@ export function createActions(
                 `**These checks failed before the work began and were left out:**\n\n${commandList(skipped)}`,
               ]
             : []),
+          ...(moved.length > 0
+            ? [
+                `**Not what was merged here.** Compare the two commits: work may be missing, or was never reviewed.\n\n${moved.join("\n")}`,
+              ]
+            : []),
           ...(leftOut.length > 0
-            ? [`**Work left out:** ${leftOut.map((s) => s.title).join(", ")}`]
+            ? [
+                `**Work left out:** ${leftOut.map((s) => (all.others ? `${s.title} (${repoName(project, roster, s.repo)})` : s.title)).join(", ")}`,
+              ]
             : []),
         ].join("\n\n"),
         details: {
           branch: branchName(projectId, "main"),
-          headSha: branch.head,
-          ...(checks.commands.length > 0 && {
-            checksPassed: skipped.length === 0,
-          }),
+          ...(headSha && { headSha }),
+          ...(hasChecks && { checksPassed: skipped.length === 0 }),
           costUsd: spent(project, tasks.snapshots({ projectId })),
           ...(foreignTests.length > 0 && { editedOthersTests: foreignTests }),
         },
@@ -663,10 +771,12 @@ export function createActions(
         });
         return {
           was: inboxStore.put(item),
-          // They ran since.
+          // They ran since, and the branches are there.
           closed: inbox.closeOpen(
             { projectId },
-            (i) => i.dedupeKey === `checks:${projectId}`,
+            (i) =>
+              i.dedupeKey === `checks:${projectId}` ||
+              i.dedupeKey === lostKey(projectId),
           ),
         };
       });

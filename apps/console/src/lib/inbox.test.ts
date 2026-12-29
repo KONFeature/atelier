@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { InboxDetails, QuestionField } from "@atelier/spec";
+import type { PullRequestView, QuestionField } from "@atelier/spec";
 import {
   answerValues,
   checksLabel,
@@ -58,25 +58,41 @@ describe("answerValues", () => {
 });
 
 describe("checksLabel", () => {
-  const pr = (
-    checks: "passing" | "none" | "unknown",
-  ): InboxDetails["pullRequest"] => ({
-    url: "https://github.com/o/r/pull/1",
-    number: 1,
-    state: "open",
-    checks,
+  type Checks = PullRequestView["checks"];
+  const prs = (...all: Checks[]): PullRequestView[] =>
+    all.map((checks, index) => ({
+      url: `https://github.com/o/r${index}/pull/1`,
+      number: 1,
+      state: "open",
+      checks,
+    }));
+
+  test("several pull requests read as the worst of them", () => {
+    const summed = (...all: Checks[]) =>
+      checksLabel({ pullRequests: prs(...all) })?.text;
+    expect(summed("passing", "pending", "failing")).toBe("CI failed");
+    expect(summed("unknown", "pending", "passing")).toBe("CI running");
+    expect(summed("passing", "unknown")).toBe("CI checks not readable");
+    expect(summed("passing", "passing")).toBe("CI passed");
+    expect(summed("passing", "none")).toBe("No CI in some repos");
+    expect(summed("none", "failing")).toBe("CI failed");
+    expect(summed("none", "none")).toBe("No checks ran");
+    const missingPullRequests = ["https://github.com/o/r1"];
+    expect(
+      checksLabel({ pullRequests: prs("passing"), missingPullRequests })?.text,
+    ).toBe("No CI in some repos");
   });
 
   test("CI wins over the sandbox's own result", () => {
     expect(
-      checksLabel({ pullRequest: pr("passing"), checksPassed: false })?.text,
+      checksLabel({ pullRequests: prs("passing"), checksPassed: false })?.text,
     ).toBe("CI passed");
   });
 
   test("says when checks only ran in the sandbox, never as a success", () => {
     for (const details of [
       { checksPassed: true },
-      { checksPassed: true, pullRequest: pr("none") },
+      { checksPassed: true, pullRequests: prs("none") },
     ]) {
       const label = checksLabel(details);
       expect(label?.text).toContain("only in the sandbox");
@@ -86,12 +102,12 @@ describe("checksLabel", () => {
 
   test("unreadable checks never read as passed", () => {
     expect(
-      checksLabel({ pullRequest: pr("unknown"), checksPassed: true })?.text,
+      checksLabel({ pullRequests: prs("unknown"), checksPassed: true })?.text,
     ).toBe("CI checks not readable");
   });
 
   test("says when a pull request has no checks at all", () => {
-    expect(checksLabel({ pullRequest: pr("none") })?.text).toBe(
+    expect(checksLabel({ pullRequests: prs("none") })?.text).toBe(
       "No checks ran",
     );
     expect(checksLabel({})).toBeUndefined();

@@ -65,6 +65,13 @@ export function createTools(
             description: "Required but for a review",
           }),
         ),
+        repo: Type.Optional(
+          Type.String({
+            minLength: 1,
+            description:
+              "The repo it works in, as owner/name from the state. Without it, the main one",
+          }),
+        ),
       }),
       (input) => actions.startSession(input),
     ),
@@ -115,7 +122,7 @@ export function createTools(
     ),
     tool(
       "update_brief",
-      "Write the brief, the plan or the checks. A new brief or new checks go to the person for approval; the plan does not.",
+      "Write the brief, the plan or the checks. A new brief or new checks go to the person for approval; the plan does not. Other repos the work changes go in proposed_done_when.others, as owner/name, each with its own commands.",
       Type.Object({
         brief: Type.Optional(Type.String({ description: "Markdown" })),
         plan: Type.Optional(Type.String({ description: "Markdown" })),

@@ -307,10 +307,13 @@ test("the whole path: explore, brief, two builders, a conflict, review, pull req
       branch: `atelier/${id}/main`,
       headSha: "c2",
       checksPassed: true,
-      pullRequest: { number: 1 },
+      pullRequests: [{ number: 1 }],
     },
   });
-  expect(detail(id)).toMatchObject({ status: "waiting", prUrl: PULL });
+  expect(detail(id)).toMatchObject({
+    status: "waiting",
+    pullRequests: [PULL],
+  });
 
   Object.assign(pull, { state: "merged", mergedAt: "2999-01-01T00:00:00Z" });
   h.clock.now += 3 * 60_000;
@@ -1646,7 +1649,7 @@ describe("what the person said", () => {
     expect(server.inbox.open()).toMatchObject([
       { dedupeKey: `stalled:${id}`, details: {} },
     ]);
-    expect(server.inbox.open()[0]?.details.pullRequest).toBeUndefined();
+    expect(server.inbox.open()[0]?.details.pullRequests).toBeUndefined();
     await later(5);
     expect(detail(id).status).toBe("done");
     expect(server.inbox.open()).toEqual([]);

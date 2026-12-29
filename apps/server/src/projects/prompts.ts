@@ -1,7 +1,7 @@
 /** What code tells the sessions of a coordinated project. */
-import type { ProjectChecks } from "@atelier/spec";
+import type { RepoChecks } from "@atelier/spec";
 import { clipStart } from "./coordinator/context.ts";
-import { branchName, type CheckFailure } from "./integration.ts";
+import { branchName, type CheckFailure, quote } from "./integration.ts";
 import type { Project } from "./project.store.ts";
 
 /** Together, what a person said after the brief. */
@@ -13,8 +13,29 @@ const READ_ONLY =
 
 const list = (lines: string[]) => lines.map((l) => `- ${l}`).join("\n");
 
+/** Another repo, whose project branch began at `base`. */
+interface OtherRepo {
+  /** Absent for the main one. */
+  repo?: string;
+  name: string;
+  /** From a worktree of the project, or absolute when it isn't next to it. */
+  dir: string;
+  base: string;
+}
+
+/** For a session of a sandbox with several repos. */
+export interface Place {
+  /** Of the repo it works in. */
+  name: string;
+  /** The other ones it has to know of. */
+  others: OtherRepo[];
+}
+
 /** The first session of a project, with what the person asked for. */
-export function firstExplorePrompt(prompt: string): string {
+export function firstExplorePrompt(
+  prompt: string,
+  others: { name: string; dir: string }[] = [],
+): string {
   return [
     "This is the first step of a larger project. The request:",
     prompt.trimEnd(),
@@ -24,6 +45,13 @@ export function firstExplorePrompt(prompt: string): string {
       "exact shell commands that set up a fresh checkout of the repository " +
       "and those that check a change (types, lint, tests), and say which ones " +
       "you ran and whether they pass.",
+    ...(others.length > 0
+      ? [
+          `Other repositories are next to this one:\n${list(others.map(({ name, dir }) => `${name} in ${dir}`))}`,
+          "Say which of them the work has to change, if any, and find the " +
+            "same commands for each of those.",
+        ]
+      : []),
   ].join("\n\n");
 }
 
@@ -35,30 +63,58 @@ export function buildPrompt(
   project: Pick<Project, "id" | "brief">,
   builder: number,
   prompt: string,
+  place?: Place,
+  /** What the setups that failed before it starts said. */
+  setupError?: string,
 ): string {
+  const main = branchName(project.id, "main");
   return [
     prompt.trimEnd(),
     `You work in your own git worktree, on the branch ${branchName(project.id, builder)}. ` +
       "Stay on it and commit all your work there before you end your turn: " +
-      `it is then merged into ${branchName(project.id, "main")} and checked. ` +
+      `it is then merged into ${main} and checked. ` +
       "Don't merge into other branches yourself.",
+    ...(place
+      ? [
+          `This is the repository ${place.name}. Another one is only changed by a ` +
+            "session of its own: if your work needs a change there, stop, end " +
+            "your turn and say exactly what is needed, even when an answer " +
+            "seems to allow you to make it. Don't ask the person to allow it.",
+          "To read the others, with the work of the project merged so far, use " +
+            "these copies. Each one is made again when work is merged there, and " +
+            `your work is checked against other ones, so don't change them:\n${list(place.others.map(({ name, dir }) => `${name} in ${dir}${dir.startsWith("/") ? `, on its branch ${main}, which may not be checked out` : ""}`))}`,
+        ]
+      : []),
+    ...(setupError
+      ? [
+          `A setup failed before you started, so something may be missing:\n\n${setupError}`,
+          "If your work is to repair that in this repository, do. If not, and " +
+            "you can't work without it, end your turn and say so.",
+        ]
+      : []),
     `The brief of the whole project, approved by its owner:\n\n${project.brief}`,
   ].join("\n\n");
 }
+
+// Any session can write the git config, attributes, replaced commits and
+// tags of these repositories, and hide a change with them.
+const diffCommand = (base: string, branch: string, dir?: string) =>
+  `git ${dir ? `-C ${quote(dir)} ` : ""}--no-replace-objects -c core.commitGraph=false diff --no-relative --no-ext-diff --no-textconv --ignore-submodules=none --text ${base} refs/heads/${branch}`;
 
 /** Nothing the builders said: the reviewer has to look. */
 export function reviewPrompt(
   project: Pick<Project, "id" | "brief">,
   base: string,
-  checks: ProjectChecks,
+  checks: RepoChecks,
   /** The person's own, since the brief was written. Oldest first. */
   words: string[],
   /** Commits of the project come before `base`, nobody knows from where. */
   more = false,
+  place?: Place,
 ): string {
   const branch = branchName(project.id, "main");
   return [
-    `Review the work on the branch ${branch}. You are on a copy of it.`,
+    `Review the work on the branch ${branch}${place ? ` of the repository ${place.name}` : ""}. You are on a copy of it.${place ? " Change nothing in the other repositories: no checkout, no branch, no commit." : ""}`,
     `The brief it has to meet:\n\n${project.brief}`,
     ...(words.length > 0
       ? [
@@ -67,9 +123,7 @@ export function reviewPrompt(
             `asked for:\n\n${clipStart(list(words), WORDS_CHARS)}`,
         ]
       : []),
-    // Any session can write the git config, attributes, replaced commits and
-    // tags of this repository, and hide a change with them.
-    `The whole change: git --no-replace-objects diff --no-ext-diff --no-textconv --ignore-submodules=none --text ${base} refs/heads/${branch}`,
+    `The whole change: ${diffCommand(base, branch)}`,
     ...(more
       ? [
           "The project began with a session whose own commits, if it made " +
@@ -78,6 +132,13 @@ export function reviewPrompt(
             `GIT_GRAFT_FILE=/dev/null git --no-replace-objects log --format=medium ${base}, ` +
             "don't trust origin/* in this repository for it (and .git/shallow " +
             "can cut it short), and review them as well.",
+        ]
+      : []),
+    ...(place && place.others.length > 0
+      ? [
+          "The project changed other repositories too. Each has a review of its " +
+            "own: read these changes only to check that this one fits with " +
+            `them, and that the brief is met by all of them together:\n${list(place.others.map(({ name, dir, base }) => `${name}: ${diffCommand(base, branch, dir)}`))}`,
         ]
       : []),
     ...(checks.commands.length > 0

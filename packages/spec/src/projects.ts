@@ -12,6 +12,8 @@ export const PROJECT_LIMITS = {
   attachmentBytes: 5 * 1024 * 1024,
   checks: 10,
   commandChars: 1_000,
+  /** Besides the one the project was launched on. */
+  otherRepos: 7,
   parallelSessions: 3,
   /** Over the life of a project. */
   sessions: 50,
@@ -48,8 +50,7 @@ export type ProjectStatus =
   | "failed"
   | "stopped";
 
-/** Commands a person approved. They run in the sandbox. */
-export const ProjectChecksSchema = Type.Object({
+const repoChecks = {
   /** Run in every new worktree, before an agent starts there. */
   setup: Type.Optional(
     Type.String({ minLength: 1, maxLength: PROJECT_LIMITS.commandChars }),
@@ -58,6 +59,26 @@ export const ProjectChecksSchema = Type.Object({
   commands: Type.Array(
     Type.String({ minLength: 1, maxLength: PROJECT_LIMITS.commandChars }),
     { maxItems: PROJECT_LIMITS.checks },
+  ),
+};
+const RepoChecksSchema = Type.Object(repoChecks);
+/** The commands of one repo. */
+export type RepoChecks = Static<typeof RepoChecksSchema>;
+
+/** Commands a person approved, and the repos they let the project change. They
+ * run in the sandbox. */
+export const ProjectChecksSchema = Type.Object({
+  ...repoChecks,
+  /** Besides the repo the project was launched on. */
+  others: Type.Optional(
+    Type.Array(
+      Type.Object({
+        /** Its clone URL. */
+        repo: Type.String({ minLength: 1, maxLength: 500 }),
+        ...repoChecks,
+      }),
+      { minItems: 1, maxItems: PROJECT_LIMITS.otherRepos },
+    ),
   ),
 });
 export type ProjectChecks = Static<typeof ProjectChecksSchema>;
@@ -141,7 +162,11 @@ export interface InboxDetails {
   branch?: string;
   headSha?: string;
   diffStat?: string;
-  pullRequest?: PullRequestView;
+  /** One per repo. */
+  pullRequests?: PullRequestView[];
+  /** URLs of the repos with work and no pull request found, when the project
+   * has several. */
+  missingPullRequests?: string[];
   /** Checks run in the sandbox: information, never proof. */
   checksPassed?: boolean;
   costUsd?: number | null;
@@ -269,6 +294,8 @@ export interface ProjectSessionView {
     | "failed"
     | "cancelled";
   branch?: string;
+  /** When it isn't the one the project was launched on. */
+  repoUrl?: string;
   /** Builders only. */
   integration?:
     | "waiting"
@@ -305,7 +332,10 @@ export interface ProjectSummary {
   /** null when no session reported a cost. */
   costUsd: number | null;
   budgetUsd?: number;
-  prUrl?: string;
+  /** How many repos the checks in force add to the main one. */
+  otherRepos?: number;
+  /** URLs, one per repo. */
+  pullRequests?: string[];
   error?: string;
   createdAt: string;
   updatedAt: string;

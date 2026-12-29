@@ -16,7 +16,7 @@ import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import { type InboxService, turnItemId } from "./inbox.service.ts";
 import type { InboxStore, NewItem } from "./inbox.store.ts";
-import { resultKey } from "./items.ts";
+import { lostKey, resultKey } from "./items.ts";
 import { KeyedRunner } from "./keyed-runner.ts";
 import { attachmentPath, sessionPrompt } from "./launch.ts";
 import { goesOn, readMission } from "./missions.ts";
@@ -26,7 +26,8 @@ import {
   transaction,
 } from "./project.store.ts";
 import { firstExplorePrompt } from "./prompts.ts";
-import type { PullRequests } from "./pull-requests.ts";
+import { isPullOf, type PullRequests } from "./pull-requests.ts";
+import { type Checkout, pullsOf, readRoster, repoName } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
 
@@ -36,6 +37,8 @@ const TICK_MS = 10_000;
 /** How long a launch step may keep failing before the project does. */
 const LAUNCH_RETRY_MS = 2 * 60_000;
 const PULL_REQUEST_POLL_MS = 2 * 60_000;
+/** For a pull request that wasn't found: each one keeps the sandbox awake. */
+const MORE_LOOKS = 5;
 /** At start, sessions outside projects that changed this recently may have
  * ended without an item. */
 const CATCH_UP_MS = 60 * 60_000;
@@ -59,8 +62,12 @@ export interface SupervisorDeps {
 interface PullRequestSource {
   taskId?: string;
   sandboxId: string;
-  cwd: string;
-  branch?: string;
+  /** Where to look for one, in each repo. Asked in a running sandbox only. */
+  repos: () => Promise<{ repoUrl: string; cwd: string; branch?: string }[]>;
+  /** With several repos, those that hold work: the project isn't over while one
+   * has no pull request, or only one merged before `since`. Asked after
+   * `repos`. */
+  changed: () => { repoUrl: string; since: string }[];
   /** Looked for again when it changes: a command keeps the sandbox awake. */
   mark: string;
   /** What it still has to hear; undefined while it works or once it went on. */
@@ -74,7 +81,16 @@ export class Supervisor {
   /** When a project's launch began to fail. */
   private readonly failingSince = new Map<string, number>();
   /** The last pull request read, and what it was last looked for after. */
-  private readonly polled = new Map<string, { at: number; mark: string }>();
+  private readonly polled = new Map<
+    string,
+    {
+      at: number;
+      mark: string;
+      /** How often it may still look for the `missing` ones. */
+      left: number;
+      missing: string[];
+    }
+  >();
   /** The session state last announced, so a stream of updates isn't. */
   private readonly announced = new Map<string, string>();
 
@@ -210,13 +226,21 @@ export class Supervisor {
     inbox.sync(current, project);
     const { state, turnCount, costUsd, queuedMessages } = current;
     this.announce(project, [state, turnCount, costUsd, queuedMessages]);
-    if (active && !isBusy(current)) {
+    const { repoUrl } = project;
+    if (active && repoUrl && !isBusy(current)) {
       const { sandboxId, cwd, result } = current;
       await this.followPullRequest(project, {
         taskId,
         sandboxId,
-        cwd,
-        branch: result?.branch,
+        repos: async () => [
+          { repoUrl, cwd, branch: result?.branch },
+          ...(await this.movedCheckouts(project, sandboxId)),
+        ],
+        changed: () =>
+          readRoster(project, this.deps).moved.map((url) => ({
+            repoUrl: url,
+            since: project.createdAt,
+          })),
         mark: String(turnCount),
         waiting: () => {
           const now = tasks.snapshot(taskId);
@@ -225,6 +249,50 @@ export class Supervisor {
         },
       });
     }
+  }
+
+  /** The other repos a solo session left on another branch than at launch.
+   * Those with commits are stored: the sandbox may be paused when their pull
+   * requests are merged. */
+  private async movedCheckouts(project: Project, sandboxId: string) {
+    const { projects, integration } = this.deps;
+    const { id } = project;
+    const roster = readRoster(project, this.deps);
+    const read = await Promise.all(
+      roster.checkouts.map(async ({ url, dir, branch, head }) => {
+        const repo = { sandboxId, projectId: id, repoDir: dir };
+        const now = await integration.checkoutHead(repo);
+        // Not read: as it was.
+        if (now.outcome !== "ready")
+          return { url, dir, hasWork: roster.moved.includes(url) };
+        const isMoved = now.branch !== undefined && now.branch !== branch;
+        return {
+          url,
+          dir,
+          ...(isMoved && { branch: now.branch }),
+          hasWork: isMoved && now.head !== head,
+        };
+      }),
+    );
+    const repos = read.filter((r) => r.hasWork).map((r) => r.url);
+    if (!Bun.deepEquals(repos, roster.moved)) {
+      const names = repos.map((url) => repoName(project, roster, url));
+      projects.addEvent(id, {
+        kind: "integration",
+        actor: SUPERVISOR,
+        data: {
+          state: "moved",
+          repos,
+          text:
+            names.length > 0
+              ? `Work was left on another branch of ${names.join(", ")}`
+              : "No work is left on another branch of the other repos",
+        },
+      });
+    }
+    return read.flatMap(({ url, dir, branch }) =>
+      branch ? [{ repoUrl: url, cwd: dir, branch }] : [],
+    );
   }
 
   // ── launch ───────────────────────────────────────────────────────────────
@@ -303,6 +371,8 @@ export class Supervisor {
         projects.update(id, { startCommit: read.head });
       }
     }
+    await this.storeCheckouts(project, sandboxId);
+    const roster = readRoster(project, this.deps);
     // Both may have changed while the sandbox came up.
     if (projects.get(id)?.lifecycle !== "active" || !checkOwner()) return;
     await tasks.start({
@@ -314,13 +384,62 @@ export class Supervisor {
       cwd,
       title: project.title,
       prompt: sessionPrompt(
-        coordinated ? firstExplorePrompt(project.prompt) : project.prompt,
+        coordinated
+          ? firstExplorePrompt(
+              project.prompt,
+              roster.checkouts.map(({ url, dir }) => ({
+                name: repoName(project, roster, url),
+                dir,
+              })),
+            )
+          : project.prompt,
         attachments,
       ),
     });
     // The next step sees the session, and cancels it if someone stopped the
     // project meanwhile.
     void this.wake(id);
+  }
+
+  /** Where the other repos of the sandbox are, while no agent has worked
+   * there. Without them the project goes on with the main one. */
+  private async storeCheckouts(
+    project: Project,
+    sandboxId: string,
+  ): Promise<void> {
+    const { projects, sandboxes, integration } = this.deps;
+    const { id } = project;
+    const key = `checkouts:${id}`;
+    if (projects.hasEvent(key)) return;
+    const siblings = await sandboxes
+      .siblings(sandboxId, project)
+      .catch((err) => {
+        log.warn({ projectId: id, err }, "Other repos not found");
+        return [];
+      });
+    const read = siblings.map(async (sibling): Promise<Checkout[]> => {
+      const { url, dir } = sibling;
+      const repo = { sandboxId, projectId: id, repoDir: dir };
+      const at = await integration.checkoutHead(repo);
+      if (at.outcome === "ready") {
+        const branch = at.branch ?? sibling.branch;
+        return [{ url, dir, ...(branch && { branch }), head: at.head }];
+      }
+      log.warn({ projectId: id, url, err: at.detail }, "Repo left out");
+      return [];
+    });
+    const repos = (await Promise.all(read)).flat();
+    if (repos.length === 0) return;
+    projects.addEvent(id, {
+      kind: "integration",
+      actor: SUPERVISOR,
+      data: {
+        state: "checkouts",
+        repos,
+        text: `Next to the main repo: ${repos.map((r) => repoName(project, { checkouts: repos }, r.url)).join(", ")}`,
+      },
+      key,
+    });
   }
 
   /** The project can't go on. `task` names the item it leaves. */
@@ -412,71 +531,130 @@ export class Supervisor {
     const { projects, inboxStore, inbox, sandboxes } = this.deps;
     const { pullRequests, hints, inOrg } = this.deps;
     const { id, ownerId, repoUrl } = project;
-    const { taskId, sandboxId, cwd, branch, mark } = source;
+    const { taskId, sandboxId, mark } = source;
     if (!repoUrl || !inOrg(project.orgId, ownerId)) return;
     const last = this.polled.get(id);
     const newTurn = last?.mark !== mark;
     if (last && !newTurn && this.now() - last.at < PULL_REQUEST_POLL_MS) return;
-    this.polled.set(id, { at: this.now(), mark });
-    let url = project.prUrl;
-    // Once per turn: a command in the sandbox keeps it awake.
-    if (newTurn && branch && sandboxes.isRunning(sandboxId)) {
-      const found = await pullRequests.find({
-        sandboxId,
-        cwd,
-        repoUrl,
-        branch,
-      });
-      if (found && found.url !== url) {
-        url = found.url;
+    const looksAgain = !newTurn && last.left > 0 && last.missing.length > 0;
+    const poll = {
+      at: this.now(),
+      mark,
+      left: newTurn ? MORE_LOOKS : last.left - Number(looksAgain),
+      missing: newTurn ? [] : last.missing,
+    };
+    this.polled.set(id, poll);
+    const { checkouts } = readRoster(project, this.deps);
+    const event = (url: string, state: "open" | "merged") => ({
+      kind: "pull_request" as const,
+      actor: SUPERVISOR,
+      taskId,
+      data: {
+        url,
+        state,
+        repo: checkouts.find((c) => isPullOf(url, c.url))?.url,
+      },
+    });
+    let urls = pullsOf(project);
+    // Once per turn, or a few times: a command in the sandbox keeps it awake.
+    if ((newTurn || looksAgain) && sandboxes.isRunning(sandboxId)) {
+      const places = (await source.repos()).filter(
+        ({ repoUrl }) => newTurn || poll.missing.includes(repoUrl),
+      );
+      const found = await Promise.all(
+        places.map(async ({ repoUrl, cwd, branch }) => {
+          const pull =
+            branch &&
+            (await pullRequests.find({ sandboxId, cwd, repoUrl, branch }));
+          return pull && !urls.includes(pull.url)
+            ? [{ repoUrl, url: pull.url }]
+            : [];
+        }),
+      );
+      const opened = found.flat();
+      if (opened.length > 0) {
+        for (const { repoUrl, url } of opened) {
+          urls = [...urls.filter((u) => !isPullOf(u, repoUrl)), url];
+        }
         transaction(() => {
-          projects.update(id, { prUrl: found.url });
-          projects.addEvent(id, {
-            kind: "pull_request",
-            actor: SUPERVISOR,
-            taskId,
-            data: { url: found.url, state: "open" },
-            key: `pr:${id}:${found.url}`,
-          });
+          projects.update(id, { pullRequests: JSON.stringify(urls) });
+          for (const { url } of opened) {
+            const key = `pr:${id}:${url}`;
+            projects.addEvent(id, { ...event(url, "open"), key });
+          }
         });
         hints.emit("projects", project);
       }
     }
-    const read = url ? await pullRequests.read({ ownerId, url }) : undefined;
-    if (!read) return;
-    const { mergedAt, ...pull } = read;
+    const read = await Promise.all(
+      urls.map((url) => pullRequests.read({ ownerId, url })),
+    );
+    const known = read.flatMap((pull) => pull ?? []);
+    const missing = source
+      .changed()
+      .filter(
+        ({ repoUrl, since }) =>
+          !urls.some((url, i) => {
+            if (!isPullOf(url, repoUrl)) return false;
+            const pull = read[i];
+            return (
+              pull?.state !== "merged" ||
+              Date.parse(pull.mergedAt ?? "") > Date.parse(since)
+            );
+          }),
+      )
+      .map(({ repoUrl }) => repoUrl);
+    poll.missing = missing;
+    if (known.length === 0 && missing.length === 0) return;
     // A message may have started a turn during these calls.
     const waiting = source.waiting();
     if (waiting === undefined) return;
     const open = inboxStore.open({ projectId: id });
     const item = open.find((i) => i.dedupeKey === resultKey(id));
     if (item) {
-      const details = { ...item.details, pullRequest: pull };
+      const shown = item.details.pullRequests ?? [];
+      const views = urls.flatMap((url, i) => {
+        const pull = read[i];
+        // One that can't be read now is shown as it was.
+        if (!pull) return shown.filter((p) => p.url === url);
+        const { mergedAt: _mergedAt, ...view } = pull;
+        return view;
+      });
+      const named = item.details.missingPullRequests ?? [];
+      const details = {
+        ...item.details,
+        ...(views.length > 0 && { pullRequests: views }),
+        // Named once nobody looks for them any more.
+        missingPullRequests:
+          poll.left === 0 ? missing : missing.filter((r) => named.includes(r)),
+      };
       if (inboxStore.put({ ...item, details }) !== "unchanged") {
         inbox.changed(item);
       }
     }
-    // The sandbox named the pull request: an old one ends nothing.
+    // The sandbox named the pull requests: an old one ends nothing.
+    const times = known
+      .map((p) => (p.state === "merged" ? Date.parse(p.mergedAt ?? "") : NaN))
+      .filter((time) => !(time <= Date.parse(project.createdAt)));
+    const lastMerge = Math.max(...times);
     const counts =
-      pull.state === "merged" &&
-      mergedAt !== null &&
-      Date.parse(mergedAt) > Date.parse(project.createdAt);
+      known.length === urls.length &&
+      missing.length === 0 &&
+      Number.isFinite(lastMerge);
     const asking = open.some(
       (i) => i.kind === "question" || i.kind === "review",
     );
     if (!counts || asking || waiting > 0) return;
-    const at = new Date(mergedAt).toISOString();
+    const at = new Date(lastMerge).toISOString();
     const wentOn = projects.instructedSince(id, at);
     // Once per pull request: a project may go on after its merge.
     const closed = transaction(() => {
+      const isNew = known.filter(({ url }) => {
+        const key = `merged:${id}:${url}`;
+        return projects.addEvent(id, { ...event(url, "merged"), key });
+      });
       const merged =
-        projects.addEvent(id, {
-          kind: "pull_request",
-          actor: SUPERVISOR,
-          taskId,
-          data: { url: pull.url, state: "merged" },
-          key: `merged:${id}:${pull.url}`,
-        }) &&
+        isNew.length > 0 &&
         !wentOn &&
         (goesOn(readMission(id, projects)) ||
           projects.update(id, { lifecycle: "done" }, ["active"]));
@@ -487,7 +665,7 @@ export class Supervisor {
         (open) =>
           open.kind === "result"
             ? open.createdAt <= at
-            : open.dedupeKey === stalledKey(id),
+            : [stalledKey(id), lostKey(id)].includes(open.dedupeKey),
       );
     });
     if (!closed) return;

@@ -1,9 +1,9 @@
 import type { InboxAnswer, InboxItemView } from "@atelier/spec";
 import { useQuery } from "@tanstack/react-query";
 import { MessageSquarePlus, X } from "lucide-react";
-import { type RefObject, useEffect, useState } from "react";
+import { Fragment, type RefObject, useEffect, useState } from "react";
 import { projectDetailQuery } from "@/api/queries/projects";
-import { ChecksView } from "@/components/projects/checks";
+import { ChecksView, RepoName } from "@/components/projects/checks";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { MAX_QUOTES, QUOTE_CHARS, quoteOf, reviseComments } from "@/lib/inbox";
@@ -67,6 +67,14 @@ export function ReviewForm({
 }) {
   const options = item.details.options ?? [];
   const checks = item.details.proposedChecks;
+  const others = checks?.others ?? [];
+  const { data: project } = useQuery({
+    ...projectDetailQuery(item.projectId ?? ""),
+    enabled: others.length > 0 && item.projectId !== undefined,
+  });
+  const hasCommands = [checks, ...others].some(
+    (of) => of?.setup || of?.commands.length,
+  );
   const { optionId, text = "", comments = [] } = draft ?? {};
   const locked = pending || closed;
   const note = text.trim();
@@ -117,13 +125,26 @@ export function ReviewForm({
       ) : null}
       {checks ? (
         <div className="space-y-2 rounded-md border border-warning/40 p-3 text-sm">
+          {others.length > 0 ? (
+            <p>
+              Approving lets this project change {others.length + 1}{" "}
+              repositories: <RepoName url={project?.repoUrl} />
+              {others.map(({ repo }, index) => (
+                <Fragment key={repo}>
+                  {index === others.length - 1 ? " and " : ", "}
+                  <RepoName url={repo} />
+                </Fragment>
+              ))}
+              .
+            </p>
+          ) : null}
           <p>
-            {checks.setup || checks.commands.length > 0
+            {hasCommands
               ? "The sandbox runs these commands once without waiting for you, to see what already fails. Once you approve, work is merged only when the others pass:"
               : "Approving puts no checks in place: merges aren't tested."}
           </p>
-          {checks.setup || checks.commands.length > 0 ? (
-            <ChecksView checks={checks} />
+          {hasCommands || others.length > 0 ? (
+            <ChecksView checks={checks} repo={project?.repoUrl} />
           ) : null}
         </div>
       ) : null}

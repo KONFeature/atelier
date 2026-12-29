@@ -52,16 +52,32 @@ export interface CoordinatorContext {
   events: ProjectEvent[];
   cursor: number;
   sessions: CoordinatorSession[];
+  /** Those of the sandbox, the main one first; absent when it is alone. */
+  repos?: CoordinatorRepo[];
   /** What a person still has to answer, by title. */
   waitingOn: string[];
   budgetUsd: number | null;
   spentUsd: number | null;
 }
 
+interface CoordinatorRepo {
+  /** `owner/name`. */
+  name: string;
+  dir: string;
+  /** What its pull request goes to, when known. */
+  baseBranch?: string;
+  /** A person let the project change it. */
+  inProject: boolean;
+  merged: boolean;
+  pullRequest?: string;
+}
+
 interface CoordinatorSession {
   sessionId: string;
   role: TaskRole;
   title: string;
+  /** `owner/name`, when it isn't the main one. */
+  repo?: string;
   state: TaskState;
   /** Builders: where their work stands. */
   integration?: string;
@@ -82,6 +98,8 @@ export interface CoordinatorActions {
     title: string;
     /** Not for a review: code writes it. */
     prompt?: string;
+    /** `owner/name` or a URL; the main one without. */
+    repo?: string;
   }): Promise<ActionResult>;
   messageSession(input: {
     sessionId: string;

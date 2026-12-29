@@ -270,6 +270,17 @@ function stateBlock(c: CoordinatorContext): string {
     `brief and checks approved: ${c.approved ? "yes" : "no"}`,
     `spent: ${money(c.spentUsd, "unknown")}, budget: ${money(c.budgetUsd, "none")}`,
     `events with seq above ${c.cursor} are new since your last run`,
+    ...(c.repos ?? []).map((r, i) =>
+      escapeData(
+        [
+          `repo ${r.name}: ${i === 0 ? "the main one, " : ""}in ${r.dir}`,
+          `base branch ${r.baseBranch ?? "unknown"}`,
+          r.inProject ? "in the project" : "not in the project",
+          r.merged ? "work was merged" : "no work merged",
+          r.pullRequest ? `pull request ${r.pullRequest}` : "no pull request",
+        ].join(", "),
+      ),
+    ),
     c.mission ? missionBlock(c.mission, c) : "",
     wrap("plan", c.plan),
     wrap("checks", c.checks ? JSON.stringify(c.checks) : ""),
@@ -278,8 +289,9 @@ function stateBlock(c: CoordinatorContext): string {
       const integration = s.integration
         ? ` integration="${attr(s.integration)}"`
         : "";
+      const repo = s.repo ? ` repo="${attr(s.repo)}"` : "";
       return [
-        `<session id="${attr(s.sessionId)}" role="${s.role}" state="${s.state}"${integration}>`,
+        `<session id="${attr(s.sessionId)}" role="${s.role}"${repo} state="${s.state}"${integration}>`,
         `title: ${escapeData(clip(s.title, 200))}`,
         "its last report:",
         // Cut again: escaped, it can be four times as long.

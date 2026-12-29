@@ -49,7 +49,12 @@ function toItem(row: Row): InboxItem {
 /** What a person decides on. Cost and pull request state move by themselves:
  * a change there must not refuse an answer being written. */
 function decisive(item: Pick<InboxItem, "title" | "body" | "details">) {
-  const { costUsd: _cost, pullRequest: _pr, ...details } = item.details;
+  const {
+    costUsd: _cost,
+    pullRequests: _prs,
+    missingPullRequests: _missing,
+    ...details
+  } = item.details;
   return JSON.stringify([item.title, item.body, details]);
 }
 
@@ -126,11 +131,15 @@ export class InboxStore {
       return "created";
     }
     if (existing.status !== "open") return "unchanged";
+    // Who writes the item anew doesn't know them; an empty list clears.
+    const missing =
+      item.details.missingPullRequests ?? existing.details.missingPullRequests;
     const details: InboxDetails = {
       ...item.details,
-      ...(existing.details.pullRequest && !item.details.pullRequest
-        ? { pullRequest: existing.details.pullRequest }
+      ...(existing.details.pullRequests && !item.details.pullRequests
+        ? { pullRequests: existing.details.pullRequests }
         : {}),
+      missingPullRequests: missing?.length ? missing : undefined,
     };
     const next = { title: item.title, body: item.body, details };
     const changed = decisive(existing) !== decisive(next);

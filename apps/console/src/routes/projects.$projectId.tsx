@@ -1,8 +1,4 @@
-import {
-  type ProjectDetail,
-  type ProjectSessionView,
-  repoShortName,
-} from "@atelier/spec";
+import type { ProjectDetail, ProjectSessionView } from "@atelier/spec";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { Box, GitPullRequest, Radio, Square, Trash2 } from "lucide-react";
@@ -42,6 +38,8 @@ import {
   isQuietRun,
   isWorking,
   PROJECT_STATUS,
+  pullRequestRepo,
+  repoLabel,
   SESSION_STATE,
 } from "@/lib/projects";
 
@@ -148,14 +146,18 @@ function Header({ project }: { project: ProjectDetail }) {
   const { data: capabilities } = useQuery(projectCapabilitiesQuery());
   const [deleteOpen, setDeleteOpen] = useState(false);
   const status = PROJECT_STATUS[project.status];
-  const prHref = project.prUrl && safeHref(project.prUrl, sandboxDomain);
+  const pullRequests = project.pullRequests ?? [];
+  const repos = [
+    project.repoUrl,
+    ...(project.checks?.others ?? []).map((other) => other.repo),
+  ].flatMap((url) => (url ? [repoLabel(url)] : []));
   const cost = costLabel(project.costUsd);
   const canStop =
     isWorking(project.status) ||
     project.status === "waiting" ||
     project.status === "scheduled";
   const meta = [
-    project.repoUrl ? repoShortName(project.repoUrl) : undefined,
+    repos.join(", "),
     project.branch,
     project.ownerName,
     cost,
@@ -192,14 +194,27 @@ function Header({ project }: { project: ProjectDetail }) {
         {project.sandboxId ? (
           <SandboxLinks sandboxId={project.sandboxId} />
         ) : null}
-        {prHref ? (
-          <Button asChild variant="outline" size="touch">
-            <a href={prHref} target="_blank" rel="noopener noreferrer">
-              <GitPullRequest />
-              Pull request
-            </a>
-          </Button>
-        ) : null}
+        {pullRequests.map((url) => {
+          const href = safeHref(url, sandboxDomain);
+          return href ? (
+            <Button
+              key={url}
+              asChild
+              variant="outline"
+              size="touch"
+              className="h-auto min-h-11 max-w-full whitespace-normal py-1.5 pointer-fine:h-auto pointer-fine:min-h-9"
+            >
+              <a href={href} target="_blank" rel="noopener noreferrer">
+                <GitPullRequest />
+                <span className="min-w-0 [overflow-wrap:anywhere]">
+                  {pullRequests.length > 1 || repos.length > 1
+                    ? pullRequestRepo(url)
+                    : "Pull request"}
+                </span>
+              </a>
+            </Button>
+          ) : null;
+        })}
         {canStop ? (
           <Button
             variant="outline"

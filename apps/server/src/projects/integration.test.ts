@@ -8,6 +8,7 @@ import {
   test,
 } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -15,6 +16,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -22,6 +24,7 @@ import { dirname, join } from "node:path";
 import {
   type Gate,
   type IntegrationExec,
+  type Neighbour,
   ProjectIntegration,
   readNumber,
 } from "./integration.ts";
@@ -34,7 +37,7 @@ let repoDir: string;
 let repo: { sandboxId: string; projectId: string; repoDir: string };
 let integration: ProjectIntegration;
 /** Called before each command; throwing is losing the sandbox there. */
-let before: (command: string) => void;
+let before: (command: string, cwd: string) => void;
 
 const MAIN = "atelier/prj_1/main";
 const NO_CHECKS = { commands: [] };
@@ -58,7 +61,7 @@ function git(args: string, cwd = repoDir): string {
 }
 
 const exec: IntegrationExec = async (_id, { command, cwd }) => {
-  before(command);
+  before(command, cwd);
   return sh(command, cwd);
 };
 
@@ -159,6 +162,271 @@ describe("prepareBuilder", () => {
   });
 });
 
+describe("another repo next to the worktrees", () => {
+  const SETUP = "cat lib.txt >> $HOME/setups; cp lib.txt deps";
+  let libDir: string;
+  /** The one that builders read. */
+  let copy: string;
+  let lib: Neighbour;
+  let repos: Parameters<ProjectIntegration["prepareBuilder"]>[0];
+  const setups = () => {
+    const file = join(home, "setups");
+    return existsSync(file)
+      ? readFileSync(file, "utf8").trim().split("\n")
+      : [];
+  };
+  const release = (content: string) => {
+    write(libDir, { "lib.txt": `${content}\n` });
+    git("add -A", libDir);
+    git(`commit -qm ${content}`, libDir);
+    return git("rev-parse HEAD", libDir);
+  };
+  const seen = async (command = "cat ../lib/lib.txt; ls ../lib; false") => {
+    const result = await integration.checkProjectBranch(repos, {
+      commands: [command],
+    });
+    if (result.outcome !== "checked") throw new Error(result.detail);
+    return result.failures[0]?.output.split("\n");
+  };
+
+  beforeEach(() => {
+    libDir = join(home, "lib");
+    copy = join(home, ".atelier/worktrees/prj_1/lib");
+    mkdirSync(libDir);
+    git("init -q -b trunk", libDir);
+    git("config user.name Agent", libDir);
+    git("config user.email agent@example.com", libDir);
+    write(libDir, { ".gitignore": "deps\n" });
+    lib = {
+      repo: "lib",
+      name: "a/lib",
+      repoDir: libDir,
+      folder: "lib",
+      at: release("one"),
+      setup: SETUP,
+      isRequired: true,
+    };
+    repos = { ...repo, folder: "app", beside: [lib] };
+  });
+
+  test("stands at the commit it is given, or where its branch is", async () => {
+    const known = lib.at;
+    const moved = release("moved");
+    git(`update-ref refs/heads/${MAIN} ${moved}`, libDir);
+    write(libDir, { "lib.txt": "edited\n", "new.txt": "x" });
+    const run = () => integration.checkProjectBranch(repos, NO_CHECKS);
+    expect(await seen()).toEqual(["one", "deps", "lib.txt"]);
+    expect(await run()).toMatchObject({
+      beside: [{ repo: "lib", head: known }],
+    });
+    repos.beside = [{ ...lib, isLive: true }];
+    expect(await seen()).toEqual(["moved", "deps", "lib.txt"]);
+    expect(await run()).toMatchObject({
+      beside: [{ repo: "lib", head: moved }],
+    });
+    git(`update-ref -d refs/heads/${MAIN}`, libDir);
+    expect(await seen()).toEqual(["one", "deps", "lib.txt"]);
+    expect(
+      await integration.measureProjectBranch(repos, "wc -l < ../lib/deps"),
+    ).toMatchObject({ value: 1 });
+  });
+
+  test.each<[string, () => void]>([
+    ["an edit", () => write(copy, { "lib.txt": "x\n", "new/x.txt": "x" })],
+    [
+      "an edit git doesn't look for",
+      () => {
+        git("update-index --skip-worktree lib.txt", copy);
+        write(copy, { "lib.txt": "x\n" });
+      },
+    ],
+    [
+      "a file git was told to ignore",
+      () => {
+        write(join(libDir, ".git/info"), { exclude: "x.txt\n" });
+        write(copy, { "x.txt": "x" });
+      },
+    ],
+    ["what a setup made, edited", () => write(copy, { deps: "x\n" })],
+    [
+      "a link to the main checkout",
+      () => {
+        rmSync(copy, { recursive: true });
+        symlinkSync(libDir, copy);
+      },
+    ],
+  ])("%s in a copy reaches no check", async (_name, tamper) => {
+    const left = join(dirOf("merge"), "lib");
+    await integration.prepareBuilder(repos, 3);
+    write(libDir, { "lib.txt": "in the main checkout\n" });
+    const command = "cat ../lib/lib.txt ../lib/deps; ls ../lib; false";
+    const clean = ["one", "one", "deps", "lib.txt"];
+    tamper();
+    expect(await seen(command)).toEqual(clean);
+    // The same in one that a check cut short left there.
+    mkdirSync(dirOf("merge"));
+    git(`worktree add -q --detach '${left}' ${lib.at}`, libDir);
+    write(dirOf("merge"), { "docs/x.txt": "x" });
+    copy = left;
+    tamper();
+    expect(await seen(`${command.slice(0, -7)}; ls ..; false`)).toEqual([
+      ...clean,
+      "app",
+      "lib",
+    ]);
+    expect(readFileSync(join(libDir, "lib.txt"), "utf8")).toBe(
+      "in the main checkout\n",
+    );
+  });
+
+  test("builders keep theirs until its commit or its setup changes", async () => {
+    lib.setup = `${SETUP}; echo locked >> lib.txt`;
+    await integration.prepareBuilder(repos, 3);
+    write(copy, { "mine.txt": "x" });
+    await integration.prepareBuilder(repos, 4);
+    await integration.refreshCopies(repos);
+    expect(existsSync(join(copy, "mine.txt"))).toBe(true);
+    expect(setups()).toEqual(["one"]);
+    lib.at = release("two");
+    await integration.refreshCopies(repos);
+    expect(existsSync(join(copy, "mine.txt"))).toBe(false);
+    expect(setups()).toEqual(["one", "two"]);
+    lib.setup = SETUP;
+    await integration.prepareBuilder(repos, 5);
+    expect(setups()).toEqual(["one", "two", "two"]);
+    rmSync(copy, { recursive: true });
+    await integration.prepareBuilder(repos, 6);
+    expect(readFileSync(join(copy, "lib.txt"), "utf8")).toBe("two\n");
+    // Git knows it where it belongs.
+    expect(git("worktree list", libDir)).toContain(copy);
+    expect(git("worktree list")).not.toContain(copy);
+  });
+
+  test("one that can't be placed is left out, unless the checks cover it", async () => {
+    const gone = join(home, "gone");
+    before = (_command, cwd) => {
+      if (cwd === gone) throw new Error("no such directory");
+    };
+    const docs = { ...lib, name: "a/docs", folder: "docs", repoDir: gone };
+    repos.beside = [{ ...docs, isRequired: false }, lib];
+    expect(await integration.prepareBuilder(repos, 3)).toMatchObject({
+      outcome: "prepared",
+    });
+    expect(await seen("ls ..; false")).toEqual(["app", "lib"]);
+    repos.beside = [docs, lib];
+    for (const result of [
+      await integration.prepareBuilder(repos, 3),
+      await integration.checkProjectBranch(repos, NO_CHECKS),
+    ]) {
+      expect(result).toMatchObject({
+        outcome: "environment",
+        step: "put a/docs next to the worktree",
+      });
+    }
+  });
+
+  test("a setup that fails blames nobody, and stops no builder", async () => {
+    lib.setup = "echo x >> $HOME/setups; echo no registry; exit 7";
+    const check = (command: string, setup?: string) =>
+      integration.checkProjectBranch(repos, {
+        ...(setup && { setup }),
+        commands: [command],
+      });
+    expect(await check("true")).toMatchObject({ failures: [] });
+    for (const result of [
+      await check("echo no deps; false"),
+      await check("true", "echo no deps; false"),
+    ]) {
+      expect(result).toMatchObject({
+        outcome: "environment",
+        detail: expect.stringMatching(
+          /^no registry\nexit 7 \(setup of a\/lib\)\n\nno deps/,
+        ),
+      });
+    }
+    const own = "echo mine; exit 8";
+    expect(await integration.prepareBuilder(repos, 3, own)).toMatchObject({
+      outcome: "prepared",
+      setupError: "no registry\nexit 7 (setup of a/lib)\n\nmine\nexit 8",
+    });
+    // It isn't run again for the same commit, but the next one hears of it.
+    const tries = setups().length;
+    await integration.refreshCopies(repos);
+    expect(await integration.prepareBuilder(repos, 4)).toMatchObject({
+      setupError: "no registry\nexit 7 (setup of a/lib)",
+    });
+    expect(setups()).toHaveLength(tries);
+    lib.setup = "";
+    expect(await integration.prepareBuilder(repos, 4)).not.toHaveProperty(
+      "setupError",
+    );
+    // Alone in the sandbox, nothing starts, as ever.
+    expect(await integration.prepareBuilder(repo, 5, own)).toMatchObject({
+      outcome: "environment",
+      step: "setup",
+      detail: "mine\nexit 8",
+    });
+  });
+
+  test("a merge cut short anywhere is no trouble for the next one", async () => {
+    commit(1, { "work.txt": "x\n" });
+    const start = git(`rev-parse ${MAIN}`);
+    const checks = {
+      setup: "touch deps",
+      commands: ["test -e ../lib/deps && test -e deps"],
+    };
+    const merge = () => integration.integrate(repos, 1, checks);
+    let steps = 0;
+    before = () => {
+      steps++;
+    };
+    expect(await merge()).toMatchObject({ outcome: "merged" });
+    const all = steps;
+    expect(all).toBeGreaterThan(10);
+    // The last ones only clean up and move the branch.
+    for (let cut = 1; cut <= all; cut++) {
+      git(`update-ref refs/heads/${MAIN} ${start}`);
+      steps = 0;
+      before = () => {
+        if (++steps >= cut) throw new Error("sandbox gone");
+      };
+      await merge();
+      const lost = join(dirOf("merge"), "lib");
+      if (existsSync(lost)) git(`worktree lock '${lost}'`, libDir);
+      before = () => {};
+      expect(await merge()).toMatchObject({ outcome: "merged" });
+      expectNoMergeWorktree();
+      expect(git("worktree list --porcelain", libDir)).not.toContain("/merge");
+    }
+  }, 120_000);
+});
+
+test("a filter that only a worktree sees changes no file", async () => {
+  const libDir = join(home, "lib");
+  git(`clone -q . '${libDir}'`);
+  write(home, {
+    inc: '[filter "z"]\n\tsmudge = sed s/one/bad/\n\tclean = sed s/bad/one/\n',
+  });
+  for (const dir of [repoDir, libDir]) {
+    git(`config 'includeIf.gitdir:**/worktrees/**.path' '${home}/inc'`, dir);
+    write(join(dir, ".git/info"), { attributes: "app.txt filter=z\n" });
+  }
+  const commands = ["grep -qx one app.txt"];
+  const result = await integration.checkProjectBranch(repo, { commands });
+  expect(result).toMatchObject({ outcome: "checked", failures: [] });
+  const beside = {
+    name: "a/lib",
+    repoDir: libDir,
+    folder: "lib",
+    at: git("rev-parse HEAD"),
+    isRequired: true,
+  };
+  await integration.prepareBuilder({ ...repo, beside: [beside] }, 3);
+  for (const dir of [dirOf(3), join(dirname(dirOf(3)), "lib")]) {
+    expect(readFileSync(join(dir, "app.txt"), "utf8")).toBe("one\n");
+  }
+});
+
 describe("what a session leaves in the repository", () => {
   let base: string;
   let merged: string;
@@ -191,6 +459,24 @@ describe("what a session leaves in the repository", () => {
       () => {
         git("config diff.x.textconv true");
         info("attributes", "*.txt diff=x\n");
+      },
+    ],
+    [
+      "a forged commit graph",
+      () => {
+        git("commit-graph write --reachable");
+        const file = join(repoDir, ".git/objects/info/commit-graph");
+        const bytes = readFileSync(file);
+        const tree = (at: string) =>
+          Buffer.from(git(`rev-parse ${at}^{tree}`), "hex");
+        const at = bytes.indexOf(tree(base));
+        expect(at).toBeGreaterThan(0);
+        tree(merged).copy(bytes, at);
+        const end = bytes.length - 20;
+        const sum = new Bun.CryptoHasher("sha1").update(bytes.subarray(0, end));
+        sum.digest().copy(bytes, end);
+        chmodSync(file, 0o644);
+        writeFileSync(file, bytes);
       },
     ],
     [
@@ -234,6 +520,29 @@ describe("what a session leaves in the repository", () => {
     },
   );
 
+  test("a relative diff hides nothing from a reviewer, there or from next to it", async () => {
+    git("config diff.relative true");
+    git("config extensions.worktreeConfig true");
+    await integration.prepareBuilder(repo, 3);
+    for (const dir of [repoDir, dirOf(3)]) {
+      git(`config --worktree core.worktree '${dirname(dir)}'`, dir);
+    }
+    const others = [{ name: "a/b", dir: repoDir, base }];
+    const place = { name: "a/a", others };
+    const prompt = reviewPrompt(
+      { id: "prj_1", brief: "" },
+      base,
+      NO_CHECKS,
+      [],
+      false,
+      place,
+    );
+    const own = /The whole change: (git .*)/.exec(prompt)?.[1];
+    expect(sh(own ?? "", dirOf(3)).stdout).toContain("+hidden line");
+    const other = /- a\/b: (git -C .*)/.exec(prompt)?.[1];
+    expect(sh(other ?? "", dirOf(3)).stdout).toContain("+hidden line");
+  });
+
   test("a graft or a format hides no commit from the log of a reviewer", async () => {
     info("grafts", `${merged}\n`);
     git("config format.pretty format:");
@@ -272,6 +581,7 @@ test("adoptCheckout points the project branch at the checkout", async () => {
   expect(await integration.checkoutHead(repo)).toEqual({
     outcome: "ready",
     head,
+    branch: "trunk",
   });
   expect(await integration.adoptCheckout(repo)).toEqual({
     outcome: "ready",
@@ -295,7 +605,9 @@ describe("integrate", () => {
       outcome: "no_commits",
       merge: first.head,
     });
-    expect(await integration.integrate(repo, 1, NO_CHECKS)).toEqual(first);
+    expect(first).toMatchObject(
+      await integration.integrate(repo, 1, NO_CHECKS),
+    );
   });
 
   test("long file names stay short enough to be sent", async () => {
@@ -317,7 +629,8 @@ describe("integrate", () => {
       commands: ["test -f deps && test -f a.txt"],
     });
     const head = git(`rev-parse ${MAIN}`);
-    expect(result).toEqual({ outcome: "merged", head, foreignTests: [] });
+    const onto = git("rev-parse trunk");
+    expect(result).toEqual({ outcome: "merged", head, onto, foreignTests: [] });
     expect(git(`log -1 --format='%an|%cn|%s' ${MAIN}`)).toBe(
       "Atelier|Atelier|Merge atelier/prj_1/1",
     );
@@ -455,7 +768,9 @@ describe("integrate", () => {
       foreignTests: [{ file: "src/a.test.ts", builder: 1 }],
     });
     // The answer got lost: asking again gives the same one.
-    expect(await integration.integrate(repo, 2, NO_CHECKS)).toEqual(result);
+    expect(result).toMatchObject(
+      await integration.integrate(repo, 2, NO_CHECKS),
+    );
   });
 
   test("runs no hook, filter or merge driver of the repository", async () => {
@@ -622,8 +937,8 @@ describe("a measured merge", () => {
     // A number of its own would be no better than itself.
     const again = { ...before, command: "exit 1" };
     await integration.restore(repo, again, 1);
-    expect(await integration.integrate(repo, 1, NO_CHECKS, again)).toEqual(
-      kept,
+    expect(kept).toMatchObject(
+      await integration.integrate(repo, 1, NO_CHECKS, again),
     );
   });
 

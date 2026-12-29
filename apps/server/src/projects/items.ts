@@ -2,7 +2,7 @@
 import type { ProjectChecks } from "@atelier/spec";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import type { Project, ProjectEvent } from "./project.store.ts";
-import { baselineOf, type Roster } from "./roster.ts";
+import { baselineOf, ofRepo, type Roster, reposOf } from "./roster.ts";
 
 /** Answering it goes to the coordinator. */
 export function projectItem(
@@ -23,6 +23,9 @@ export function projectItem(
 
 /** The item with the outcome of the work; an answer is a `result` too. */
 export const resultKey = (projectId: string) => `result:${projectId}`;
+
+/** A project branch with merged work is gone. */
+export const lostKey = (projectId: string) => `lost:${projectId}`;
 
 /** The one thing the coordinator asks at a time. */
 export function openReview(
@@ -57,25 +60,31 @@ export function commandList(commands: string[]): string {
 }
 
 export function briefItem(
-  project: Pick<Project, "id" | "orgId" | "ownerId" | "title" | "brief">,
+  project: Pick<
+    Project,
+    "id" | "orgId" | "ownerId" | "title" | "brief" | "repoUrl"
+  >,
   id: string,
   proposedChecks: ProjectChecks,
   roster: Roster,
 ): NewItem {
-  const run = baselineOf(roster, proposedChecks);
-  const notes = [
-    ...(run?.error
-      ? [
-          `**Atelier could not run these checks yet:**\n\n${commandList([run.error])}`,
-        ]
-      : []),
-    ...(run && run.failing.length > 0
-      ? [
-          "**These checks already fail before any work. Merges are not " +
-            `held to them:**\n\n${commandList(run.failing)}`,
-        ]
-      : []),
-  ];
+  const notes = reposOf(proposedChecks).flatMap((repo) => {
+    const run = baselineOf(roster, proposedChecks, repo);
+    const where = ofRepo(project, roster, proposedChecks, repo);
+    return [
+      ...(run?.error
+        ? [
+            `**Atelier could not run these checks${where} yet:**\n\n${commandList([run.error])}`,
+          ]
+        : []),
+      ...(run && run.failing.length > 0
+        ? [
+            `**These checks${where} already fail before any work. Merges are not ` +
+              `held to them:**\n\n${commandList(run.failing)}`,
+          ]
+        : []),
+    ];
+  });
   return projectItem(project, {
     id,
     kind: "review",

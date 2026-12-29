@@ -1,6 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import type { ProjectEventView } from "@atelier/spec";
-import { describeEvent, isQuietRun, mergeState } from "./projects.ts";
+import {
+  checksDraft,
+  describeEvent,
+  draftedChecks,
+  isQuietRun,
+  mergeState,
+  pullRequestRepo,
+  repoLabel,
+} from "./projects.ts";
 
 const event = (
   kind: ProjectEventView["kind"],
@@ -17,6 +25,9 @@ describe("describeEvent", () => {
         event("integration", { state: "merged", text: 'Merged "A"' }),
       ),
     ).toEqual({ who: "Atelier", what: "merged work", text: 'Merged "A"' });
+    expect(
+      describeEvent(event("integration", { state: "checkouts" })).what,
+    ).toBe("found other repositories");
     expect(
       describeEvent(
         event("attempt", { outcome: "error", error: "boom" }, coordinator),
@@ -63,6 +74,46 @@ describe("describeEvent", () => {
       answer: { kind: "revise", comments: [{ quote: "q", text: "no" }] },
     });
     expect(describeEvent(revise).text).toBe("About: Brief\nAnswer: “q”: no");
+  });
+});
+
+test("only a github.com repo is shortened", () => {
+  expect(repoLabel("https://github.com/acme/shop.git")).toBe("acme/shop");
+  expect(repoLabel("git@github.com:acme/shop")).toBe("acme/shop");
+  for (const url of [
+    "https://github.com.evil.io/acme/shop",
+    "https://evil.io/github.com/acme/shop",
+    "https://github.com@evil.io/acme/shop",
+    "git@gitlab.com:acme/shop",
+  ]) {
+    expect(repoLabel(url)).toBe(url);
+  }
+});
+
+test("a pull request names its repo", () => {
+  const url = "https://github.com/acme/shop/pull/7";
+  expect(pullRequestRepo(url)).toBe("acme/shop");
+  expect(
+    describeEvent(event("pull_request", { url, state: "merged" })).what,
+  ).toBe("saw the pull request in acme/shop merged");
+});
+
+test("editing the main repo's checks sends the others back unchanged", () => {
+  const checks = {
+    commands: ["bun test"],
+    others: [
+      {
+        repo: "https://github.com/o/infra",
+        setup: "make",
+        commands: ["a"],
+      },
+      { repo: "https://github.com/o/docs", commands: [] },
+    ],
+  };
+  const [main, ...others] = checksDraft(checks);
+  expect(draftedChecks([{ ...main, setup: "bun i" }, ...others])).toEqual({
+    setup: "bun i",
+    ...checks,
   });
 });
 

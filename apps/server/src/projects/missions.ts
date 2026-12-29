@@ -308,10 +308,21 @@ export function refuseMessage(
 
 /** Why the coordinator can't start this session, or undefined. */
 export function refuseSession(
-  { round, mission, overAt, finished }: MissionState,
+  state: MissionState,
   { sessions }: Roster,
   role: "explore" | "build" | "review",
+  /** Not the main one. */
+  repo?: string,
 ): string | undefined {
+  const { round, mission, overAt, finished } = state;
+  if (
+    repo &&
+    role !== "explore" &&
+    (round?.mission ?? mission)?.measure &&
+    goesOn(state)
+  ) {
+    return "While the mission goes on, its measure decides what is kept, and it only covers the main repo: no other one is built or reviewed";
+  }
   if (round?.mission.measure) {
     if (role === "review") {
       return "Reviews belong to the end of the mission: a round only builds";
@@ -489,7 +500,7 @@ export interface MissionsDeps {
   wake: (projectId: string) => Promise<void>;
   /** Measure the project branch, unless a retry isn't due. */
   measure: (project: Project, state: MissionState) => void;
-  removeWorktrees: (project: Project, builders: number[]) => void;
+  removeWorktrees: (project: Project, sessions: ProjectSession[]) => void;
 }
 
 export class Missions {
@@ -635,6 +646,7 @@ export class Missions {
             state: "dropped",
             turn: session.task.turnCount,
             givenUp: true,
+            repo: session.repo,
             round: number,
             text: `Round ${number} is over: the last work of "${session.title}" is not merged`,
           },
@@ -660,7 +672,7 @@ export class Missions {
     });
     if (item && created) inbox.announce(item);
     this.changed(project);
-    const builders = own.flatMap((s) => s.builder ?? []);
+    const builders = own.filter((s) => s.builder);
     if (builders.length > 0) removeWorktrees(project, builders);
     void wake(id);
   }

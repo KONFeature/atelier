@@ -16,6 +16,7 @@ import {
   mergeState,
   PHASES,
   ROLES,
+  repoLabel,
   SESSION_STATE,
 } from "@/lib/projects";
 import { cn } from "@/lib/utils";
@@ -138,6 +139,7 @@ function Session({
   const state = SESSION_STATE[session.state];
   const merge = mergeState(session);
   const meta = [
+    session.repoUrl ? repoLabel(session.repoUrl) : undefined,
     session.branch,
     costLabel(session.costUsd),
     `active ${formatRelativeTime(session.lastActivityAt)}`,

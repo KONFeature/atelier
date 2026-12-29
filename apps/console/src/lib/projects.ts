@@ -1,10 +1,13 @@
-import type {
-  InboxAnswer,
-  ProjectEventView,
-  ProjectPhase,
-  ProjectSessionView,
-  ProjectStatus,
-  TaskRole,
+import {
+  type InboxAnswer,
+  type ProjectChecks,
+  type ProjectEventView,
+  type ProjectPhase,
+  type ProjectSessionView,
+  type ProjectStatus,
+  type RepoChecks,
+  repoShortName,
+  type TaskRole,
 } from "@atelier/spec";
 import type { BadgeVariant } from "@/components/ui/badge";
 
@@ -87,6 +90,68 @@ export function mergeState({
     : state;
 }
 
+const GITHUB_REPO =
+  /^(?:https:\/\/|ssh:\/\/git@|git@)github\.com[/:][\w.-]+\/[\w.-]+\/?$/i;
+
+/** `owner/name` for a repo on github.com, else the whole URL: an agent wrote
+ * it, and another host must show. */
+export function repoLabel(url: string): string {
+  return GITHUB_REPO.test(url) ? repoShortName(url) : url;
+}
+
+/** The repo a pull request is in, or its URL when that can't be told. */
+export function pullRequestRepo(url: string): string {
+  const found = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i.exec(url);
+  return found?.[1] ?? url;
+}
+
+/** One repo's checks while a person edits them. */
+export interface RepoChecksDraft {
+  /** Absent for the repo the project was launched on. */
+  repo?: string;
+  setup: string;
+  commands: { key: number; text: string }[];
+}
+
+/** The main repo first, then the others. */
+export function checksDraft(
+  checks: ProjectChecks | undefined,
+): [RepoChecksDraft, ...RepoChecksDraft[]] {
+  const draft = (of: RepoChecks | undefined) => ({
+    setup: of?.setup ?? "",
+    commands: (of?.commands ?? []).map((text, key) => ({ key, text })),
+  });
+  return [
+    draft(checks),
+    ...(checks?.others ?? []).map((other) => ({
+      repo: other.repo,
+      ...draft(other),
+    })),
+  ];
+}
+
+/** What saving the draft sends: blank commands are left out, no repo is. */
+export function draftedChecks([main, ...others]: [
+  RepoChecksDraft,
+  ...RepoChecksDraft[],
+]): ProjectChecks {
+  const checks = ({ setup, commands }: RepoChecksDraft): RepoChecks => ({
+    ...(setup.trim() ? { setup } : {}),
+    commands: commands.map((c) => c.text).filter((text) => text.trim()),
+  });
+  return {
+    ...checks(main),
+    ...(others.length > 0
+      ? {
+          others: others.map((other) => ({
+            repo: other.repo ?? "",
+            ...checks(other),
+          })),
+        }
+      : {}),
+  };
+}
+
 /** A coordinator run is noise unless it failed. */
 export function isQuietRun({ kind, data }: ProjectEventView): boolean {
   return (
@@ -159,6 +224,7 @@ function eventText({ kind, data }: ProjectEventView): string | undefined {
 
 const INTEGRATION_LABELS: Record<string, string> = {
   base: "set up the branch",
+  checkouts: "found other repositories",
   merged: "merged work",
   conflict: "hit a merge conflict",
   check_failed: "saw a check fail",
@@ -217,9 +283,13 @@ function eventLabel(event: ProjectEventView): string {
         return `marked the project ${data.lifecycle}`;
       }
       break;
-    case "pull_request":
-      if (data.state === "merged") return "saw the pull request merged";
-      break;
+    case "pull_request": {
+      const where =
+        typeof data.url === "string" ? ` in ${pullRequestRepo(data.url)}` : "";
+      return data.state === "merged"
+        ? `saw the pull request${where} merged`
+        : `found a pull request${where}`;
+    }
   }
   return EVENT_LABELS[kind] ?? "did something";
 }

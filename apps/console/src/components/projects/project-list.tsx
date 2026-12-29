@@ -1,4 +1,4 @@
-import { type ProjectSummary, repoShortName } from "@atelier/spec";
+import type { ProjectSummary } from "@atelier/spec";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronRight } from "lucide-react";
@@ -9,7 +9,12 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelativeTime } from "@/lib/formatters";
 import { costLabel } from "@/lib/inbox";
-import { isFinished, isWorking, PROJECT_STATUS } from "@/lib/projects";
+import {
+  isFinished,
+  isWorking,
+  PROJECT_STATUS,
+  repoLabel,
+} from "@/lib/projects";
 import { cn } from "@/lib/utils";
 
 function ProjectRow({
@@ -20,12 +25,19 @@ function ProjectRow({
   showOwner: boolean;
 }) {
   const status = PROJECT_STATUS[project.status];
-  const meta = [
+  const who = [
     showOwner ? project.ownerName : undefined,
-    project.repoUrl ? repoShortName(project.repoUrl) : undefined,
+    project.repoUrl ? repoLabel(project.repoUrl) : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const rest = [
     costLabel(project.costUsd),
     formatRelativeTime(project.updatedAt),
-  ].filter(Boolean);
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const others = project.otherRepos;
   return (
     <Link
       to="/projects/$projectId"
@@ -36,8 +48,29 @@ function ProjectRow({
         <span className="block truncate text-sm font-medium">
           {project.title}
         </span>
-        <span className="block truncate text-xs text-muted-foreground">
-          {project.error ?? meta.join(" · ")}
+        <span
+          className={cn(
+            "block text-xs text-muted-foreground",
+            project.error ? "truncate" : "[overflow-wrap:anywhere]",
+          )}
+        >
+          {project.error ?? (
+            <>
+              {who}
+              {others ? (
+                <>
+                  <span aria-hidden="true"> +{others}</span>
+                  <span className="sr-only">
+                    {" "}
+                    and {others} other{" "}
+                    {others === 1 ? "repository" : "repositories"}
+                  </span>
+                </>
+              ) : null}
+              {who ? " · " : null}
+              {rest}
+            </>
+          )}
         </span>
       </span>
       <Badge

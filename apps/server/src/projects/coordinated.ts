@@ -25,9 +25,12 @@ import {
   transaction,
 } from "./project.store.ts";
 import {
+  baseEvent,
+  changedRepos,
   integrationView,
   type ProjectSession,
   readRoster,
+  repoOf,
   startedKey,
 } from "./roster.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
@@ -79,8 +82,8 @@ export class CoordinatedProjects {
     this.missions = new Missions({
       ...beside,
       measure: (project, state) => this.workshop.measure(project, state),
-      removeWorktrees: (project, builders) =>
-        this.workshop.removeWorktrees(project, builders),
+      removeWorktrees: (project, sessions) =>
+        this.workshop.removeWorktrees(project, sessions),
     });
   }
 
@@ -449,22 +452,36 @@ export class CoordinatedProjects {
 
   private async followPullRequest(project: Project): Promise<void> {
     const { tasks, inboxStore, projects } = this.deps;
-    const { id, sandboxId, branch } = project;
+    const { id, sandboxId, repoUrl, branch } = project;
     const snapshots = () => tasks.snapshots({ projectId: id });
-    const cwd = readRoster(project, this.deps).sessions[0]?.task?.cwd;
+    const roster = readRoster(project, this.deps);
+    const cwd = roster.sessions[0]?.task?.cwd;
     const turnsOf = (all: TaskSnapshot[]) =>
       all.reduce((sum, t) => sum + t.turnCount, 0);
     const before = snapshots();
-    if (!sandboxId || !branch || !cwd) return;
+    if (!sandboxId || !repoUrl || !branch || !cwd) return;
     if (before.some(isBusy) || this.isWorking(id)) return;
     const turns = turnsOf(before);
     const finished = inboxStore
       .open({ projectId: id })
       .find((item) => item.dedupeKey === resultKey(id));
+    const changed = changedRepos(roster);
     await this.shared.followPullRequest(project, {
       sandboxId,
-      cwd,
-      branch,
+      repos: async () => [
+        { repoUrl, cwd, branch },
+        ...roster.checkouts
+          .filter(({ url }) => changed.has(url))
+          .map(({ url, dir }) => ({ repoUrl: url, cwd: dir, branch })),
+      ],
+      changed: () =>
+        // On its own, the main repo is over with its pull request.
+        roster.checkouts.length === 0
+          ? []
+          : [...changed].map((url) => ({
+              repoUrl: url ?? repoUrl,
+              since: repoOf(roster, url).merged?.at ?? project.createdAt,
+            })),
       // Looked for again once a turn ended, and for the result.
       mark: `${turns}:${finished?.id}`,
       waiting: () => {
@@ -488,25 +505,6 @@ export class CoordinatedProjects {
 
 /** Also the key of the coordinator's answer, when that is all there is. */
 export const stalledKey = (projectId: string) => `stalled:${projectId}`;
-
-export function baseEvent(
-  projectId: string,
-  head: string,
-  /** It holds the commits of a solo session. */
-  adopted = false,
-) {
-  return {
-    kind: "integration",
-    actor: SUPERVISOR,
-    data: {
-      state: "base",
-      head,
-      ...(adopted && { adopted }),
-      text: "Created the project branch",
-    },
-    key: `base:${projectId}`,
-  } satisfies Partial<ProjectEvent>;
-}
 
 function unstarted({ taskId }: ProjectSession) {
   return { taskId, turnCount: 0 };

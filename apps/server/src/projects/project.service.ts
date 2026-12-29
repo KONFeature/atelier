@@ -18,7 +18,6 @@ import {
 } from "../shared/errors.ts";
 import { safeNanoid } from "../shared/lib/id.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
-import { baseEvent } from "./coordinated.ts";
 import type { RunCoordinator } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
@@ -42,12 +41,16 @@ import {
   transaction,
 } from "./project.store.ts";
 import { firstExplorePrompt } from "./prompts.ts";
+import { resolveChecks } from "./repos.ts";
 import {
   awaitsApproval,
+  baseEvent,
   checksOf,
   isGivenUp,
   type ProjectSession,
+  pullsOf,
   readRoster,
+  repoName,
   storeStop,
 } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
@@ -72,7 +75,7 @@ export interface ProjectServiceDeps {
   deliveries: Deliveries;
   sandboxes: Pick<ProjectSandboxes, "find" | "state" | "prepare" | "destroy">;
   supervisor: Pick<Supervisor, "wake" | "exclusive" | "coordinated">;
-  integration: Pick<Integration, "adoptCheckout">;
+  integration: Pick<Integration, "adoptCheckout" | "checkoutHead">;
   coordinator?: RunCoordinator;
   hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
@@ -174,6 +177,7 @@ export class ProjectService {
   ): ProjectSessionView {
     const { task, taskId, title, role, state, error, branch, createdAt } =
       session;
+    const { repo } = session;
     const integration = this.deps.supervisor.coordinated.integrationOf(
       project.id,
       session,
@@ -184,6 +188,7 @@ export class ProjectService {
       role,
       state,
       ...(branch && { branch }),
+      ...(repo && { repoUrl: repo }),
       ...(integration && { integration }),
       ...(isGivenUp(session) && { givenUp: true }),
       lastReply: task?.lastReply ?? "",
@@ -209,6 +214,8 @@ export class ProjectService {
     const coordinated = project.mode === "coordinated";
     const { supervisor } = this.deps;
     const over = isOverBudget(project, sessions);
+    const { others } = checksOf(project);
+    const pullRequests = pullsOf(project);
     return {
       id: project.id,
       title: project.title,
@@ -235,11 +242,12 @@ export class ProjectService {
       ownerId: project.ownerId,
       ownerName: this.deps.userName(project.ownerId),
       ...(project.repoUrl && { repoUrl: project.repoUrl }),
+      ...(others && { otherRepos: others.length }),
       ...(project.sandboxId && { sandboxId: project.sandboxId }),
       openItems,
       costUsd: spent(project, sessions),
       ...(project.budgetUsd !== null && { budgetUsd: project.budgetUsd }),
-      ...(project.prUrl && { prUrl: project.prUrl }),
+      ...(pullRequests.length > 0 && { pullRequests }),
       ...(project.error && { error: project.error }),
       createdAt: project.createdAt,
       updatedAt: project.updatedAt,
@@ -299,7 +307,7 @@ export class ProjectService {
       mission: null,
       nextRunAt: null,
       coordinatorCursor: 0,
-      prUrl: null,
+      pullRequests: null,
       error: null,
       createdAt: now,
       updatedAt: now,
@@ -328,11 +336,14 @@ export class ProjectService {
 
   update(project: Project, patch: UpdateProjectRequest, userId: string): void {
     const { projects, hints, inbox, inboxStore, supervisor } = this.deps;
-    const { title, budgetUsd, checks, mission } = patch;
+    const { title, budgetUsd, mission } = patch;
     const coordinated = project.mode === "coordinated";
-    if (!coordinated && (checks !== undefined || mission !== undefined)) {
+    if (!coordinated && (patch.checks || mission !== undefined)) {
       throw new ConflictError("Checks and missions need a coordinated project");
     }
+    const checks =
+      patch.checks &&
+      resolveChecks(project, readRoster(project, this.deps), patch.checks);
     if (mission) {
       if (!this.canCoordinate) {
         throw new ConflictError("This server has no coordinator model");
@@ -423,6 +434,7 @@ export class ProjectService {
       if (result.outcome === "environment") {
         throw new ConflictError(`${result.step}: ${result.detail}`);
       }
+      const left = await this.leftBehind(project, sandboxId);
       if (idle().turnCount !== turnCount) {
         throw new ConflictError("The session went on meanwhile: try again");
       }
@@ -433,13 +445,23 @@ export class ProjectService {
           phase: "explore",
           branch: branchName(id, "main"),
           // One opened from the session's own branch ends nothing any more.
-          prUrl: null,
+          pullRequests: null,
         });
-        projects.addEvent(id, baseEvent(id, result.head, true));
+        projects.addEvent(id, baseEvent(id, result.head, { adopted: true }));
         projects.addEvent(id, {
           kind: "lifecycle",
           actor: { kind: "user", userId },
-          data: { mode: "coordinated", text: "Gave it a coordinator" },
+          data: {
+            mode: "coordinated",
+            text: [
+              "Gave it a coordinator",
+              ...(left.length > 0
+                ? [
+                    `The first session changed ${left.join(", ")} as well: that work stays in its checkout there, outside the project`,
+                  ]
+                : []),
+            ].join(". "),
+          },
         });
         // A question still waits in its session.
         return inbox.closeOpen(
@@ -451,6 +473,21 @@ export class ProjectService {
     for (const item of closed) inbox.changed(item);
     hints.emit("projects", project);
     void supervisor.wake(id);
+  }
+
+  /** The other repos that aren't as they were at launch, by name. */
+  private async leftBehind(
+    project: Project,
+    sandboxId: string,
+  ): Promise<string[]> {
+    const roster = readRoster(project, this.deps);
+    const changed = roster.checkouts.map(async ({ url, dir, head }) => {
+      const repo = { sandboxId, projectId: project.id, repoDir: dir };
+      const now = await this.deps.integration.checkoutHead(repo);
+      const same = now.outcome === "ready" && now.head === head && !now.dirty;
+      return same ? [] : [repoName(project, roster, url)];
+    });
+    return (await Promise.all(changed)).flat();
   }
 
   message(

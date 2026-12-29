@@ -30,7 +30,17 @@ export function answerValues(
 export function checksLabel(
   details: InboxDetails,
 ): { text: string; variant: BadgeVariant } | undefined {
-  switch (details.pullRequest?.checks) {
+  const pulls = details.pullRequests ?? [];
+  const worst = (["failing", "pending", "unknown", "passing"] as const).find(
+    (state) => pulls.some((pull) => pull.checks === state),
+  );
+  const without =
+    pulls.some((pull) => pull.checks === "none") ||
+    details.missingPullRequests !== undefined;
+  if (without && (worst === "passing" || worst === "unknown")) {
+    return { text: "No CI in some repos", variant: "warning" };
+  }
+  switch (worst) {
     case "passing":
       return { text: "CI passed", variant: "success" };
     case "failing":
@@ -41,7 +51,7 @@ export function checksLabel(
       return { text: "CI checks not readable", variant: "warning" };
   }
   if (details.checksPassed === undefined) {
-    return details.pullRequest
+    return pulls.length > 0
       ? { text: "No checks ran", variant: "warning" }
       : undefined;
   }

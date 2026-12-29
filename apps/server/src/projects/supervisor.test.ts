@@ -812,8 +812,8 @@ describe("pull request", () => {
     await set({ state: "idle", result });
     const { mergedAt: _mergedAt, ...shown } = pull;
     expect(openItem().revision).toBe(1);
-    expect(openItem().details.pullRequest).toEqual(shown);
-    expect(detail(id).prUrl).toBe(url);
+    expect(openItem().details.pullRequests).toEqual([shown]);
+    expect(detail(id).pullRequests).toEqual([url]);
     Object.assign(pull, merged);
     await poll();
     expect(detail(id).status).toBe("done");
