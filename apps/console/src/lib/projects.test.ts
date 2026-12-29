@@ -30,6 +30,10 @@ describe("describeEvent", () => {
         }),
       ),
     ).toEqual({ who: "Atelier", what: "changed the checks" });
+    const mission = (mission: unknown) =>
+      describeEvent(event("decision", { mission })).what;
+    expect(mission({ maxAttempts: 3 })).toBe("set the mission");
+    expect(mission(null)).toBe("removed the mission");
   });
 
   test("names a started session without printing its prompt", () => {

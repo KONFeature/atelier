@@ -193,6 +193,9 @@ function eventLabel(event: ProjectEventView): string {
       return actor.kind === "coordinator" && !taskId ? "asked" : "wrote";
     case "decision":
       if (data.dismissed) return "closed a question without answering";
+      if (data.mission !== undefined) {
+        return data.mission ? "set the mission" : "removed the mission";
+      }
       return data.answer ? "answered" : "changed the checks";
     case "integration":
       return INTEGRATION_LABELS[String(data.state)] ?? "reported";
