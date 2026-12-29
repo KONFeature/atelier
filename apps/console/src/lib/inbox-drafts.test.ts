@@ -16,7 +16,12 @@ const item = (id: string, minute: number): InboxItemView => ({
   body: "",
   details: {
     fields: [
-      { key: "pick", label: "Pick", type: "select" },
+      {
+        key: "pick",
+        label: "Pick",
+        type: "select",
+        options: [{ value: "1", label: "One" }],
+      },
       { key: "note", label: "Note", type: "text" },
     ],
   },
@@ -41,6 +46,12 @@ test("an item that closed keeps its place until its text is discarded", () => {
 
   clearInboxDraft("b");
   expect(withUnsent([a, c], getInboxDrafts().values())).toEqual([a, c]);
+});
+
+test("an answer typed beside the options is unsent text", () => {
+  updateInboxDraft(b, { values: { pick: "neither" } });
+  expect(withUnsent([a, c], getInboxDrafts().values())).toHaveLength(3);
+  clearInboxDraft("b");
 });
 
 test("a picked option alone doesn't keep a closed item", () => {

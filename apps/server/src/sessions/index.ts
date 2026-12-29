@@ -18,4 +18,5 @@ export type {
 export { SessionService } from "./session.service.ts";
 export { AgentTaskService } from "./task.service.ts";
 export { DrizzleTaskStore } from "./task.store.ts";
+export { listedFields } from "./task-questions.ts";
 export { TerminalService } from "./terminal.service.ts";

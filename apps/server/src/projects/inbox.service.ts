@@ -27,7 +27,8 @@ import {
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
-import { storeStop } from "./roster.ts";
+import { answersMessage, readQuestions } from "./questions-block.ts";
+import { pullsOf, storeStop } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { assertCanWork, isBusy } from "./status.ts";
 
@@ -187,8 +188,11 @@ export class InboxService {
       const status = inbox.get(`itm_${q.questionId}`)?.status;
       return status !== "answered" && status !== "dismissed";
     });
-    const silent = asked && ended && { ...base, questionId: null, ...ended };
-    if (ended && !asked) wanted.push({ ...base, questionId: null, ...ended });
+    // A report's own questions are never silenced: nothing else holds them.
+    const silent = asked &&
+      ended &&
+      !ended.details.report && { ...base, questionId: null, ...ended };
+    if (ended && !silent) wanted.push({ ...base, questionId: null, ...ended });
     const keep = new Set([
       ...questions.map((q) => `itm_${q.questionId}`),
       ...(coordinated ? [] : [turnItemId(task, "result")]),
@@ -287,16 +291,27 @@ export class InboxService {
     | Pick<NewItem, "id" | "kind" | "dedupeKey" | "title" | "body" | "details">
     | undefined {
     const title = project?.title ?? task.title;
-    const { branch, headSha, diffStat } = task.result ?? {};
-    const details = { branch, headSha, diffStat, costUsd: task.costUsd };
+    const { branch, headSha, diffStat, commitsAhead = 0 } = task.result ?? {};
+    const git = { branch, headSha, diffStat, costUsd: task.costUsd };
     if (task.state === "idle" && task.turnCount > 0) {
+      const asked = readQuestions(task.lastReply);
+      const start = project?.startCommit;
+      // Work no pull request we know of carries.
+      const offerPullRequest =
+        (!!diffStat ||
+          commitsAhead > 0 ||
+          (!!start && !!headSha && headSha !== start)) &&
+        !(project && pullsOf(project).length > 0);
+      const details = { ...git, ...(offerPullRequest && { offerPullRequest }) };
       return {
         id: turnItemId(task, "result"),
-        kind: "result",
+        kind: asked ? "question" : "result",
         dedupeKey: `result:${project?.id ?? task.taskId}`,
         title,
-        body: task.lastReply,
-        details,
+        body: asked?.body ?? task.lastReply,
+        details: asked
+          ? { ...details, report: true, fields: asked.fields }
+          : details,
       };
     }
     if (task.state !== "failed" && task.state !== "incomplete") return;
@@ -309,7 +324,7 @@ export class InboxService {
         task.state === "failed"
           ? (task.lastError ?? "The session failed.")
           : `The session stopped before it was done.\n\n${task.lastReply}`,
-      details,
+      details: git,
     };
   }
 
@@ -381,6 +396,11 @@ export class InboxService {
       checkAnswer(question.fields, answer.values);
       fields = answeredFields(question.fields, answer.values);
       delivery = { ...base, questionId, values: answer.values };
+    } else if (answer.kind === "fields" && item.details.report) {
+      const asked = item.details.fields ?? [];
+      checkAnswer(asked, answer.values);
+      fields = answeredFields(asked, answer.values);
+      delivery = { ...base, text: answersMessage(asked, answer.values) };
     } else if (answer.kind === "message") {
       delivery = { ...base, text: answer.text };
     } else {

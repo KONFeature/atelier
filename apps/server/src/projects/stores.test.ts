@@ -49,6 +49,15 @@ describe("inbox store", () => {
     });
   });
 
+  test("an open result that turns out to ask something becomes a question", () => {
+    store.put(item());
+    store.put(item({ kind: "question", details: { report: true } }));
+    expect(store.get("itm_1")).toMatchObject({
+      kind: "question",
+      revision: 2,
+    });
+  });
+
   test("one open item per dedupe key, and a closed one stays closed", () => {
     store.put(item());
     store.put(item({ id: "itm_2" }));

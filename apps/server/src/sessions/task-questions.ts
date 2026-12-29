@@ -127,6 +127,26 @@ function parseDialog(
     : undefined;
 }
 
+/** The fields of questions an agent listed in its reply, capped like a
+ * dialog's; `undefined` when they can't be shown. */
+export function listedFields(
+  asked: { question: string; options: string[] }[],
+): QuestionField[] | undefined {
+  const fields: QuestionField[] = [];
+  for (const [index, { question, options }] of asked.entries()) {
+    const choices = optionsOf([...new Set(options)].map(plain));
+    if (options.length > 0 && !choices) return undefined;
+    fields.push({
+      key: `q${index + 1}`,
+      label: clip(question, MAX_TEXT_CHARS),
+      ...(choices ? { type: "select", options: choices } : { type: "text" }),
+    });
+  }
+  return Buffer.byteLength(JSON.stringify(fields)) <= MAX_QUESTION_BYTES
+    ? fields
+    : undefined;
+}
+
 /** Whether the form takes these values. False when a choice was typed instead
  * of picked; throws when they don't answer the question at all. */
 function fitsForm(fields: QuestionField[], values: QuestionAnswer): boolean {

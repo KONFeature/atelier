@@ -548,6 +548,77 @@ describe("answers", () => {
   });
 });
 
+describe("questions at the end of a turn", () => {
+  const lastReply =
+    'Done.\n\n```questions\n[{"question":"Push?","options":["Yes","No"]},{"question":"Name?"}]\n```';
+
+  test("are answered in one message, even after a restart", async () => {
+    const id = await launch();
+    await set({ state: "idle", lastReply });
+    const item = openItem();
+    expect(item).toMatchObject({
+      kind: "question",
+      questionId: null,
+      dedupeKey: `result:${id}`,
+      body: "Done.",
+      details: { report: true },
+    });
+    h.tasks.deliverError = new Error("crash");
+    const answer = { kind: "fields" as const, values: { q1: "Later" } };
+    server.inbox.answer(item, { revision: 1, answer }, "ann");
+    await server.supervisor.settled();
+    h.tasks.deliverError = undefined;
+    server = h.boot();
+    await server.supervisor.settled();
+    expect(h.tasks.delivered.map((m) => m.text)).toEqual([
+      "Answers to the questions at the end of your report:\n\nQuestion: Push?\nAnswer: Later\n\nNot answered, so not decided. Leave those as they are and don't ask again:\n- Name?",
+    ]);
+    const decision = detail(id).events.find((e) => e.kind === "decision");
+    expect(decision?.data.fields).toEqual([{ key: "q1", label: "Push?" }]);
+  });
+
+  test("show up after a dialog of the same turn timed out", async () => {
+    await launch();
+    h.tasks.ask(session(), "q1");
+    const question = h.tasks.questions.get("q1");
+    if (question) question.status = "released";
+    await set({ state: "idle", lastReply });
+    expect(server.inbox.open().map((i) => i.details.report)).toContain(true);
+  });
+});
+
+describe("open a pull request", () => {
+  const offer = () => openItem().details.offerPullRequest;
+  const done = { branch: "main", capturedAt: "" };
+
+  test("is offered for work no known pull request carries", async () => {
+    const id = await launch({ repoUrl: "https://github.com/a/b" });
+    await set({ state: "idle", result: { ...done, headSha: "start" } });
+    expect(offer()).toBeUndefined();
+    for (const work of [
+      { headSha: "committed" },
+      { commitsAhead: 1 },
+      { diffStat: "1 new file" },
+    ]) {
+      await set({ result: { ...done, ...work } });
+      expect(offer()).toBe(true);
+    }
+    const lastReply = '```questions\n[{"question":"Name?"}]\n```';
+    await set({ lastReply });
+    expect(openItem().details).toMatchObject({
+      report: true,
+      offerPullRequest: true,
+    });
+    const { revision } = openItem();
+    new ProjectStore().update(id, {
+      pullRequests: JSON.stringify(["https://github.com/a/b/pull/1"]),
+    });
+    await server.supervisor.tick();
+    expect(offer()).toBeUndefined();
+    expect(openItem().revision).toBe(revision);
+  });
+});
+
 describe("messages, stop, budget, delete", () => {
   test("a message reaches the session with who sent it", async () => {
     const id = await launch();

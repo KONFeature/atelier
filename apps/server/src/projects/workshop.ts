@@ -551,6 +551,7 @@ export class Workshop {
           prompt: sessionPrompt(
             firstPrompt(projects, current, roster, asked, prepared?.setupError),
             [],
+            true,
           ),
         });
         projects.addEvent(id, {

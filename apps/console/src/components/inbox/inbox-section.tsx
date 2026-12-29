@@ -10,6 +10,7 @@ import { InboxItem } from "@/components/inbox/inbox-item";
 import { Button } from "@/components/ui/button";
 import { SegmentedControl } from "@/components/ui/segmented-control";
 import { Skeleton } from "@/components/ui/skeleton";
+import { answerValues } from "@/lib/inbox";
 import { useInboxDrafts, withUnsent } from "@/lib/inbox-drafts";
 
 const rowSelector = "[data-inbox-id]";
@@ -87,11 +88,12 @@ export function InboxSection({
         );
   const list = useInboxKeys((id) => {
     const item = items?.find((candidate) => candidate.id === id);
-    if (
-      item?.kind !== "result" ||
-      item.status !== "open" ||
-      item.ownerId !== user?.id
-    ) {
+    // Answers begun on a report's questions aren't dropped by a key.
+    const done =
+      item?.kind === "result" ||
+      (item?.details.report &&
+        !answerValues(item.details.fields ?? [], drafts.get(id)?.values ?? {}));
+    if (!done || item?.status !== "open" || item.ownerId !== user?.id) {
       return false;
     }
     dismiss.mutate(id);

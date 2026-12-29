@@ -13,7 +13,13 @@ import {
   type LucideIcon,
   X,
 } from "lucide-react";
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import {
+  type KeyboardEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { currentUserQuery } from "@/api/queries/auth";
 import { ApiError } from "@/api/queries/error";
 import {
@@ -33,7 +39,12 @@ import { Button } from "@/components/ui/button";
 import { OverflowMenu } from "@/components/ui/overflow-menu";
 import { useSandboxDomain } from "@/hooks/use-sandbox-domain";
 import { formatRelativeTime } from "@/lib/formatters";
-import { answerValues, checksLabel, costLabel } from "@/lib/inbox";
+import {
+  answerValues,
+  checksLabel,
+  costLabel,
+  OPEN_PULL_REQUEST,
+} from "@/lib/inbox";
 import {
   clearInboxDraft,
   hasUnsentText,
@@ -175,8 +186,9 @@ export function InboxItem({
   const [frozen, setFrozen] = useState<InboxItemView | undefined>(
     draft?.item ?? (defaultExpanded ? latest : undefined),
   );
+  // A report stays folded, so its questions are in sight.
   const [expanded, setExpanded] = useState(
-    defaultExpanded || draft !== undefined,
+    !latest.details.report && (defaultExpanded || draft !== undefined),
   );
   const [writing, setWriting] = useState(!!draft?.text);
   const [dismissOpen, setDismissOpen] = useState(false);
@@ -193,8 +205,9 @@ export function InboxItem({
   const body = shown(item.body);
   // A question's title is its first line, cut short: a one-line question
   // reads better whole.
+  const report = item.details.report === true;
   const heading =
-    item.kind === "question" && body && !body.includes("\n")
+    item.kind === "question" && !report && body && !body.includes("\n")
       ? body
       : shown(item.title);
   const overBudget =
@@ -204,19 +217,39 @@ export function InboxItem({
   const fields = item.kind === "question" ? (item.details.fields ?? []) : [];
   const readyValues = answerValues(fields, values);
   const review = item.kind === "review";
+  const answered = Object.keys(readyValues ?? {}).length;
+  const several = report && fields.length > 1;
   // Without checks to approve, a review is the coordinator asking something.
-  const label =
-    review && !item.details.proposedChecks ? "Question" : kind.label;
+  const label = several
+    ? `${fields.length} questions`
+    : review && !item.details.proposedChecks
+      ? "Question"
+      : kind.label;
   const long = item.body.length > LONG_BODY || item.body.split("\n").length > 6;
-  // A question is read in full: it asks for a decision.
-  const folded = !expanded && (review || (long && item.kind !== "question"));
+  // A question is read in full: it asks for a decision. A report isn't one.
+  const folded =
+    !expanded && (review || (long && (item.kind !== "question" || report)));
   const pending = answerItem.isPending;
+  const offerPullRequest =
+    item.details.offerPullRequest && !item.details.pullRequests?.length;
   // The list can drop the item before its own answer comes back.
   const closed = latest.status !== "open" && !pending;
   // A launch that failed has no session to talk to.
   const canRetry = project?.status !== "failed";
 
+  // A row that leaves while focused hands the focus on, so j and k go on.
+  useLayoutEffect(() => {
+    const row = root.current;
+    return () => {
+      if (row !== document.activeElement) return;
+      const next = row?.nextElementSibling ?? row?.previousElementSibling;
+      if (next instanceof HTMLElement) next.focus();
+    };
+  }, []);
+
   const answer = (value: InboxAnswer) => {
+    // The button pressed is disabled while sending, which drops the focus.
+    if (root.current?.contains(document.activeElement)) root.current.focus();
     setRefused(false);
     answerItem.mutate(
       { id: item.id, revision: item.revision, answer: value },
@@ -225,6 +258,12 @@ export function InboxItem({
           setRefused(error instanceof ApiError && error.status === 409),
       },
     );
+  };
+
+  const sendFields = () => {
+    if (readyValues && !pending && !closed) {
+      answer({ kind: "fields", values: readyValues });
+    }
   };
 
   const showLatest = () => {
@@ -260,7 +299,21 @@ export function InboxItem({
     }
   }
 
+  const openPullRequest = () =>
+    answer({ kind: "message", text: OPEN_PULL_REQUEST });
+
   const goTo = [
+    // The questions stay unanswered: not while there are answers to send.
+    ...(report && offerPullRequest && !readyValues && !pending && !closed
+      ? [
+          {
+            key: "pull-request",
+            label: "Open a pull request",
+            icon: <GitPullRequest />,
+            onSelect: openPullRequest,
+          },
+        ]
+      : []),
     ...(item.projectId && showProject
       ? [
           {
@@ -289,7 +342,7 @@ export function InboxItem({
           },
         ]
       : []),
-    ...(item.kind === "result" || closed
+    ...(item.kind === "result" || report || closed
       ? []
       : [
           {
@@ -430,7 +483,10 @@ export function InboxItem({
       ) : null}
 
       {!closed || unsent ? (
-        <div data-actions className="space-y-3">
+        <div
+          data-actions
+          className={cn("space-y-3", report && body && "border-t pt-3")}
+        >
           {otherOwner && !closed && !(review && !expanded) ? (
             <p className="text-xs text-warning">
               What you send runs with {otherOwner}'s git credentials.
@@ -463,8 +519,10 @@ export function InboxItem({
                 <QuestionFields
                   fields={fields}
                   values={values}
-                  asked={item.body || item.title}
+                  asked={report ? "" : item.body || item.title}
+                  numbered={several}
                   locked={pending || closed}
+                  onSend={sendFields}
                   onChange={(next) => {
                     updateInboxDraft(item, { values: next });
                     setFrozen((current) => current ?? latest);
@@ -505,7 +563,31 @@ export function InboxItem({
                       Claim
                     </Button>
                   )}
-                  {item.kind === "question" ? (
+                  {report ? (
+                    <>
+                      {answered > 0 && answered < fields.length ? (
+                        <p className="w-full text-right text-xs text-muted-foreground">
+                          The others are left as they are.
+                        </p>
+                      ) : null}
+                      <Button
+                        variant="ghost"
+                        size="touch"
+                        loading={dismiss.isPending}
+                        onClick={() => dismiss.mutate(item.id)}
+                      >
+                        Done
+                      </Button>
+                      <Button
+                        size="touch"
+                        loading={pending}
+                        disabled={!readyValues}
+                        onClick={sendFields}
+                      >
+                        {several ? "Send answers" : "Send answer"}
+                      </Button>
+                    </>
+                  ) : item.kind === "question" ? (
                     <>
                       <Button
                         variant={fields.length > 0 ? "ghost" : "default"}
@@ -519,11 +601,7 @@ export function InboxItem({
                           size="touch"
                           loading={pending}
                           disabled={!readyValues}
-                          onClick={() => {
-                            if (readyValues) {
-                              answer({ kind: "fields", values: readyValues });
-                            }
-                          }}
+                          onClick={sendFields}
                         >
                           Send answer
                         </Button>
@@ -536,15 +614,25 @@ export function InboxItem({
                         size="touch"
                         onClick={() => setWriting(true)}
                       >
-                        Follow up
+                        Reply
                       </Button>
                       <Button
+                        variant={offerPullRequest ? "ghost" : "default"}
                         size="touch"
                         loading={dismiss.isPending}
                         onClick={() => dismiss.mutate(item.id)}
                       >
                         Done
                       </Button>
+                      {offerPullRequest ? (
+                        <Button
+                          size="touch"
+                          loading={pending}
+                          onClick={openPullRequest}
+                        >
+                          Open a pull request
+                        </Button>
+                      ) : null}
                     </>
                   ) : item.kind === "failure" ? (
                     canRetry ? (

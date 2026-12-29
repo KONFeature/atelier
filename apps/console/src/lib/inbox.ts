@@ -25,6 +25,9 @@ export function answerValues(
   return Object.keys(answer).length > 0 ? answer : undefined;
 }
 
+export const OPEN_PULL_REQUEST =
+  "Commit your work on a new branch, push it and open a pull request.";
+
 /** What is known about the checks. CI wins over the sandbox, whose result the
  * agent could have made up, so that case says where they ran. */
 export function checksLabel(

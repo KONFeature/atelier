@@ -316,6 +316,7 @@ export class ProjectService {
     const { length } = sessionPrompt(
       plan ? firstExplorePrompt(project.prompt) : project.prompt,
       attachments,
+      plan,
     );
     if (length > PROJECT_LIMITS.promptChars) {
       throw new ValidationError("The prompt is too long");
@@ -463,11 +464,8 @@ export class ProjectService {
             ].join(". "),
           },
         });
-        // A question still waits in its session.
-        return inbox.closeOpen(
-          { projectId: id },
-          (item) => item.kind !== "question",
-        );
+        // A question still waits in its session; a report's turn is over.
+        return inbox.closeOpen({ projectId: id }, (item) => !item.questionId);
       });
     });
     for (const item of closed) inbox.changed(item);

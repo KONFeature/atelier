@@ -61,7 +61,11 @@ export function hasUnsentText({
   if (text?.trim() || comments?.some((c) => c.text.trim())) return true;
   return (item.details.fields ?? []).some((field) => {
     const value = values?.[field.key];
-    return field.type === "text" && typeof value === "string" && !!value.trim();
+    if (typeof value !== "string" || !value.trim()) return false;
+    // Beside options, only a value none of them holds was typed.
+    return (
+      field.type === "text" || !field.options?.some((o) => o.value === value)
+    );
   });
 }
 

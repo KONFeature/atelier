@@ -1,8 +1,10 @@
 import type { QuestionAnswer, QuestionField } from "@atelier/spec";
 import { Check } from "lucide-react";
-import { useId } from "react";
+import { type KeyboardEvent, useId, useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { cn } from "@/lib/utils";
 
 function Choice({
   selected,
@@ -36,13 +38,17 @@ function FieldInput({
   value,
   locked,
   onChange,
+  onKeyDown,
 }: {
   id: string;
   field: QuestionField;
   value: QuestionAnswer[string] | undefined;
   locked: boolean;
   onChange: (value: QuestionAnswer[string]) => void;
+  onKeyDown: (event: KeyboardEvent) => void;
 }) {
+  // Typing an option's own words must not empty the line being typed in.
+  const [typed, setTyped] = useState(false);
   if (field.type === "text") {
     return (
       <Textarea
@@ -51,12 +57,17 @@ function FieldInput({
         value={typeof value === "string" ? value : ""}
         readOnly={locked}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={onKeyDown}
         className="font-sans text-[16px] pointer-fine:text-sm"
       />
     );
   }
   const list = Array.isArray(value) ? value : [];
-  return (
+  const text = typeof value === "string" ? value : "";
+  const own =
+    field.type === "select" &&
+    (typed || !field.options?.some((o) => o.value === text));
+  const choices = (
     <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
       {field.type === "boolean" ? (
         <>
@@ -80,8 +91,13 @@ function FieldInput({
               key={option.value}
               label={option.label}
               disabled={locked}
-              selected={value === option.value}
-              onClick={() => onChange(option.value)}
+              selected={!own && value === option.value}
+              onClick={() => {
+                setTyped(false);
+                // Tapped again, a question that may be skipped is.
+                const undo = !field.required && !own && value === option.value;
+                onChange(undo ? "" : option.value);
+              }}
             />
           ) : (
             <Choice
@@ -102,6 +118,28 @@ function FieldInput({
       )}
     </div>
   );
+  if (field.type !== "select") return choices;
+  return (
+    <div className="space-y-2">
+      {choices}
+      <Input
+        aria-label="Or write your own answer"
+        placeholder="Or write your own answer"
+        value={own ? text : ""}
+        readOnly={locked}
+        onChange={(e) => {
+          setTyped(true);
+          onChange(e.target.value);
+        }}
+        onKeyDown={onKeyDown}
+        // Marked like a picked option once it holds the answer.
+        className={cn(
+          "h-11 pointer-fine:h-9",
+          own && text && "border-foreground",
+        )}
+      />
+    </div>
+  );
 }
 
 /** The inputs of one question. Options are buttons, so a phone answers in two
@@ -111,7 +149,9 @@ export function QuestionFields({
   values,
   asked,
   locked,
+  numbered = false,
   onChange,
+  onSend,
 }: {
   fields: readonly QuestionField[];
   values: QuestionAnswer;
@@ -119,13 +159,24 @@ export function QuestionFields({
   asked: string;
   /** Being sent, or closed: nothing can change. */
   locked: boolean;
+  /** The questions of a report: numbered, and none of them is required. */
+  numbered?: boolean;
   onChange: (values: QuestionAnswer) => void;
+  /** Cmd/Ctrl+Enter in a text field, as in the reply box. */
+  onSend: () => void;
 }) {
   const id = useId();
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+      event.preventDefault();
+      onSend();
+    }
+  };
   return (
-    <div className="space-y-3">
+    <div className={numbered ? "space-y-5" : "space-y-3"}>
       {fields.map((field, index) => {
-        const optional = !field.required && fields.length > 1;
+        const optional = !numbered && !field.required && fields.length > 1;
+        const number = numbered ? `${index + 1}. ` : "";
         const repeated = field.label.trim() === asked.trim();
         return (
           <fieldset key={field.key} className="min-w-0 space-y-1.5">
@@ -137,9 +188,12 @@ export function QuestionFields({
               }
             >
               {field.type === "text" ? (
-                <label htmlFor={`${id}-${index}`}>{field.label}</label>
+                <label htmlFor={`${id}-${index}`}>
+                  {number}
+                  {field.label}
+                </label>
               ) : (
-                field.label
+                `${number}${field.label}`
               )}
               {optional ? (
                 <span className="font-normal text-muted-foreground">
@@ -159,6 +213,7 @@ export function QuestionFields({
               value={values[field.key]}
               locked={locked}
               onChange={(value) => onChange({ ...values, [field.key]: value })}
+              onKeyDown={onKeyDown}
             />
           </fieldset>
         );

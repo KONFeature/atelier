@@ -9,6 +9,7 @@ import { ConflictError, SandboxError } from "../shared/errors.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
 import type { InboxStore } from "./inbox.store.ts";
 import type { ProjectStore } from "./project.store.ts";
+import { answersMessage } from "./questions-block.ts";
 
 const log = createChildLogger("project-deliveries");
 
@@ -100,6 +101,9 @@ export class Deliveries {
           questionId,
           values: answer.values,
         });
+      } else if (answer.kind === "fields" && item.details.report) {
+        const text = answersMessage(item.details.fields ?? [], answer.values);
+        this.pending.set(base.id, { ...base, text });
       }
     }
   }

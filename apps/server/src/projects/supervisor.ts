@@ -394,6 +394,7 @@ export class Supervisor {
             )
           : project.prompt,
         attachments,
+        coordinated,
       ),
     });
     // The next step sees the session, and cancels it if someone stopped the

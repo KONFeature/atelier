@@ -53,6 +53,7 @@ function decisive(item: Pick<InboxItem, "title" | "body" | "details">) {
     costUsd: _cost,
     pullRequests: _prs,
     missingPullRequests: _missing,
+    offerPullRequest: _offer,
     ...details
   } = item.details;
   return JSON.stringify([item.title, item.body, details]);
@@ -155,6 +156,7 @@ export class InboxStore {
     getDatabase()
       .update(inboxItems)
       .set({
+        kind: item.kind,
         title: item.title,
         body: item.body,
         details: JSON.stringify(details),

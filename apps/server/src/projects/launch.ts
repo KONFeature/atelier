@@ -16,7 +16,14 @@ const ATTACHMENTS_DIR = `${VM.HOME}/.atelier/attachments`;
 const REPORT =
   "End each turn with a short report on the whole session so far, not only " +
   "this turn: what you changed, what you did not test or commit, any " +
-  "assumption you made, and anything still waiting for an answer.";
+  "assumption you made";
+/** Nothing reads a block from a coordinated session. */
+const COORDINATED_REPORT = `${REPORT}, and anything still waiting for an answer.`;
+const SOLO_REPORT = `${REPORT}. When the person has something to decide, end with one fenced block marked questions, a JSON list, the recommended option first and marked so:
+\`\`\`questions
+[{"question": "Which database should the tests use?", "options": ["SQLite, as the app does (recommended)", "Postgres"]}]
+\`\`\`
+They see each question with its options as buttons on a phone and can write another answer. So ask one decision per question, make it clear without the report, and keep each option under 40 characters, with the why in the question. Leave \`options\` out for an open question. Ask only what changes what you do next: an extra nobody asked for is not a question.`;
 
 /** The first line of `text` that says something, without Markdown markers. */
 export function titleOf(text: string, fallback: string): string {
@@ -65,6 +72,7 @@ export function attachmentPath({ id, name }: Attachment): string {
 export function sessionPrompt(
   prompt: string,
   attachments: Attachment[],
+  coordinated = false,
 ): string {
   const files = attachments.map(
     (a) => `- ${attachmentPath(a)} (${JSON.stringify(a.name)})`,
@@ -72,7 +80,7 @@ export function sessionPrompt(
   return [
     prompt.trimEnd(),
     ...(files.length > 0 ? [`Attached files:\n${files.join("\n")}`] : []),
-    REPORT,
+    coordinated ? COORDINATED_REPORT : SOLO_REPORT,
   ].join("\n\n");
 }
 

@@ -153,6 +153,8 @@ export interface PullRequestView {
 export interface InboxDetails {
   /** `question`: what to fill in. */
   fields?: QuestionField[];
+  /** `question`: the turn is over, and the body is its report. */
+  report?: true;
   /** `review`: the proposals to pick from. */
   options?: { id: string; label: string; recommended?: boolean }[];
   /** `review` of a brief: the commands approving it puts in force. */
@@ -162,6 +164,8 @@ export interface InboxDetails {
   branch?: string;
   headSha?: string;
   diffStat?: string;
+  /** The turn is over, with work that no known pull request carries. */
+  offerPullRequest?: true;
   /** One per repo. */
   pullRequests?: PullRequestView[];
   /** URLs of the repos with work and no pull request found, when the project
