@@ -269,6 +269,8 @@ export class AgentClient {
         },
         body: options.body ? JSON.stringify(options.body) : undefined,
         signal,
+        // Bun gives up after 5 minutes by itself, and an exec may take longer.
+        timeout: false,
       });
 
       if (!response.ok) {
@@ -289,7 +291,8 @@ export class AgentClient {
         throw new AgentUnavailableError(sandboxId, message);
       }
 
-      return response.json() as Promise<T>;
+      // Awaited, so that the timeout covers the body too.
+      return (await response.json()) as T;
     } catch (err) {
       if (err instanceof AgentRequestError) throw err;
       if (err instanceof AgentUnavailableError) throw err;

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { AgentClient } from "./agent.client.ts";
 import {
   BUILD_TIMEOUT_MS,
   EXEC_DEFAULT_TIMEOUT_MS,
+  EXEC_MARGIN_MS,
   hookPhaseTimeoutMs,
   MATERIALIZE_TIMEOUT_MS,
 } from "./agent.contract.ts";
@@ -103,6 +104,35 @@ describe("AgentClient timeouts", () => {
     });
     await client().exec("sb1", "true");
     expect(seen[0]?.body).toMatchObject({ timeout: EXEC_DEFAULT_TIMEOUT_MS });
+  });
+
+  test("a call may outlast the 5 minutes that Bun's fetch allows", async () => {
+    const { client } = fakeAgent();
+    const fetched = spyOn(globalThis, "fetch");
+    await client().exec("sb1", "true", { timeout: 600_000 });
+    expect(fetched.mock.calls[0]?.[1]).toMatchObject({ timeout: false });
+    fetched.mockRestore();
+  });
+
+  test("an answer that stops halfway ends at the timeout", async () => {
+    const server = Bun.serve({
+      port: 0,
+      fetch: () =>
+        new Response(
+          new ReadableStream({
+            start: (c) => c.enqueue(new TextEncoder().encode("{")),
+          }),
+        ),
+    });
+    servers.push(server);
+    const agent = new AgentClient(async () => ({
+      host: "127.0.0.1",
+      agentPort: server.port as number,
+      attachPort: 9997,
+    }));
+    await expect(
+      agent.exec("sb1", "true", { timeout: 200 - EXEC_MARGIN_MS }),
+    ).rejects.toThrow("is unavailable");
   });
 
   test("runHook sizes its abort from the phase's command count", async () => {
