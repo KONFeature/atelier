@@ -42,14 +42,14 @@ export interface CoordinatorContext {
   spentUsd: number | null;
 }
 
-export interface CoordinatorSession {
+interface CoordinatorSession {
   sessionId: string;
   role: TaskRole;
   title: string;
   state: TaskState;
   /** Builders: where their work stands. */
   integration?: string;
-  /** Untrusted agent text: the end of its last report. */
+  /** Untrusted agent text: its last report. */
   lastReply: string;
 }
 
@@ -64,7 +64,8 @@ export interface CoordinatorActions {
   startSession(input: {
     role: "explore" | "build" | "review";
     title: string;
-    prompt: string;
+    /** Not for a review: code writes it. */
+    prompt?: string;
   }): Promise<ActionResult>;
   messageSession(input: {
     sessionId: string;
@@ -90,6 +91,8 @@ export interface CoordinatorActions {
 export interface CoordinatorRun {
   outcome: "ended" | "stopped" | "turn_cap" | "aborted" | "error";
   costUsd: number | null;
+  /** Its closing words, when it `stopped`: a person who asked reads them. */
+  said?: string;
   error?: string;
 }
 

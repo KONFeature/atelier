@@ -99,6 +99,8 @@ export interface SandboxOpsDeps {
   /** Prebuild warm pools: a spawn claims a warm sandbox when one matches.
    * Absent: every spawn boots. */
   warmPools?: WarmPools;
+  /** Someone asked for a pause, which the idle reaper never goes through. */
+  onPause?: (id: string, userId?: string) => void;
   /** The clock of the wake retry cooldown (tests drive it). */
   now?: () => number;
 }
@@ -276,7 +278,7 @@ export class SandboxOps {
   private readonly pendingNamed = new Map<string, Promise<JobRecord>>();
   private readonly now: () => number;
 
-  constructor(deps: SandboxOpsDeps) {
+  constructor(private readonly deps: SandboxOpsDeps) {
     this.runtime = deps.runtime;
     this.control = deps.control;
     this.jobs = deps.jobs;
@@ -1014,6 +1016,7 @@ export class SandboxOps {
   // `owner` is the user who asked, recorded on the job so it stays in their
   // feed (the sandbox access rule scopes the rest).
   pause(id: string, owner?: string): Promise<SnapshotRef> {
+    this.deps.onPause?.(id, owner);
     return this.jobs.track(
       {
         kind: "sandbox-pause",
@@ -1076,6 +1079,7 @@ export class SandboxOps {
     if (this.runtime.getStatus(id) === undefined) {
       throw new NotFoundError("Sandbox", id);
     }
+    if (action === "pause") this.deps.onPause?.(id, owner);
     let done: Promise<unknown> = Promise.resolve();
     const job = this.jobs.dispatch(
       {

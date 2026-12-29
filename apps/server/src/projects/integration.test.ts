@@ -1,4 +1,12 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  setDefaultTimeout,
+  spyOn,
+  test,
+} from "bun:test";
 import {
   existsSync,
   mkdirSync,
@@ -12,6 +20,8 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { type IntegrationExec, ProjectIntegration } from "./integration.ts";
+
+setDefaultTimeout(30_000);
 
 let home: string;
 let repoDir: string;
@@ -139,7 +149,50 @@ test("builderState needs commits, a clean tree and its own branch", async () => 
   });
 });
 
+test("adoptCheckout points the project branch at the checkout", async () => {
+  git("commit -q --allow-empty -m solo");
+  const head = git("rev-parse HEAD");
+  expect(await integration.checkoutHead(repo)).toEqual({
+    outcome: "ready",
+    head,
+  });
+  expect(await integration.adoptCheckout(repo)).toEqual({
+    outcome: "ready",
+    head,
+  });
+  expect(await integration.createProjectBranch(repo, "HEAD^")).toEqual({
+    outcome: "ready",
+    head,
+  });
+});
+
 describe("integrate", () => {
+  test("a merge is found again once its builder and the branch moved on", async () => {
+    commit(1, { "a.txt": "a\n" });
+    const first = await integration.integrate(repo, 1, NO_CHECKS);
+    if (first.outcome !== "merged") throw new Error(first.outcome);
+    await integration.fastForward(repo, 1);
+    commit(2, { "b.txt": "b\n" });
+    await integration.integrate(repo, 2, NO_CHECKS);
+    expect(await integration.builderState(repo, 1)).toMatchObject({
+      outcome: "no_commits",
+      merge: first.head,
+    });
+    expect(await integration.integrate(repo, 1, NO_CHECKS)).toEqual(first);
+  });
+
+  test("long file names stay short enough to be sent", async () => {
+    const dir = Array(4).fill("d".repeat(150)).join("/");
+    commit(1, { [`${dir}/a.txt`]: "one\n" });
+    commit(2, { [`${dir}/a.txt`]: "two\n" });
+    await integration.integrate(repo, 1, NO_CHECKS);
+    const result = await integration.integrate(repo, 2, NO_CHECKS);
+    if (result.outcome !== "conflict") throw new Error(result.outcome);
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0]).toHaveLength(200);
+    expect(result.files[0]).toEndWith("/a.txt");
+  });
+
   test("moves the branch to a checked merge, then updates idle builders", async () => {
     commit(1, { "a.txt": "a\n" });
     const result = await integration.integrate(repo, 1, {
@@ -227,6 +280,19 @@ describe("integrate", () => {
       }),
     ).toMatchObject({ outcome: "environment", step: "move project branch" });
     expect(git(`rev-parse ${MAIN}`)).toBe(moved);
+  });
+
+  test("a commit made on the checked out branch during the checks stays", async () => {
+    commit(1, { "a.txt": "a\n" });
+    git(`checkout -q ${MAIN}`);
+    const inCheckout = `git -C "${repoDir}"`;
+    expect(
+      await integration.integrate(repo, 1, {
+        commands: [`${inCheckout} commit -q --allow-empty -m mine`],
+      }),
+    ).toMatchObject({ outcome: "environment", step: "move project branch" });
+    expect(git("symbolic-ref HEAD")).toBe(`refs/heads/${MAIN}`);
+    expect(git("log -1 --format=%s")).toBe("mine");
   });
 
   test("a sandbox lost at any step leaves a state the next call finishes", async () => {

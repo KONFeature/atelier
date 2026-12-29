@@ -6,6 +6,8 @@ import type {
   AnswerInboxItemRequest,
   InboxItemView,
   InboxKind,
+  QuestionAnswer,
+  QuestionField,
 } from "@atelier/spec";
 import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
 import {
@@ -17,12 +19,14 @@ import { createChildLogger } from "../shared/lib/logger.ts";
 import { answerId, type Deliveries, type Delivery } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
+import { isBrief } from "./items.ts";
 import { checkAnswer, titleOf } from "./launch.ts";
 import {
   type Project,
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
+import { storeStop } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { assertCanWork, isBusy } from "./status.ts";
 
@@ -48,6 +52,19 @@ export function turnItemId(
   return `itm_${task.taskId}_${task.turnCount}_${kind}`;
 }
 
+/** What an answer was about: events are kept for ever, a question is long. */
+function answeredFields(fields: QuestionField[], values: QuestionAnswer) {
+  return fields
+    .filter(({ key }) => Object.hasOwn(values, key))
+    .map(({ key, label, options = [] }) => {
+      const picked = [values[key]].flat();
+      const chosen = options
+        .filter(({ value }) => picked.includes(value))
+        .map(({ value, label }) => ({ value, label }));
+      return { key, label, ...(chosen.length > 0 && { options: chosen }) };
+    });
+}
+
 export interface InboxServiceDeps {
   tasks: ProjectTasks;
   projects: ProjectStore;
@@ -57,6 +74,10 @@ export interface InboxServiceDeps {
   hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
   userName: (userId: string) => string;
+  /** Step the project now: its coordinator has an answer. */
+  wake: (projectId: string) => void;
+  /** The coordinator runs, or code merges or checks. */
+  isWorking: (projectId: string) => boolean;
   notify: (
     userIds: string[],
     payload: { title: string; path: string; tag: string },
@@ -155,7 +176,9 @@ export class InboxService {
       body: q.text,
       details: { fields: q.fields },
     }));
-    const ended = this.turnItem(task, project);
+    // How a turn ended is for the coordinator, when there is one.
+    const coordinated = project?.mode === "coordinated";
+    const ended = coordinated ? undefined : this.turnItem(task, project);
     // A turn that ended to wait for an answer has nothing else to say, not
     // even once the answer is on its way: its item is stored closed.
     const asked = questions.some((q) => {
@@ -167,7 +190,7 @@ export class InboxService {
     if (ended && !asked) wanted.push({ ...base, questionId: null, ...ended });
     const keep = new Set([
       ...questions.map((q) => `itm_${q.questionId}`),
-      turnItemId(task, "result"),
+      ...(coordinated ? [] : [turnItemId(task, "result")]),
       turnItemId(task, "failure"),
     ]);
     const { stale, created, touched } = transaction(() => {
@@ -184,7 +207,14 @@ export class InboxService {
           kind: "session_ended",
           actor: { kind: "agent", taskId: task.taskId },
           taskId: task.taskId,
-          data: { state: task.state, costUsd: task.costUsd },
+          data: {
+            state: task.state,
+            costUsd: task.costUsd,
+            ...(coordinated &&
+              task.role === "build" &&
+              task.state === "idle" &&
+              questions.length === 0 && { mergeFollows: true }),
+          },
           key: `ended:${task.taskId}:${task.turnCount}`,
         });
       }
@@ -314,6 +344,10 @@ export class InboxService {
     );
     if (item.status !== "open" || item.revision !== revision) throw stale;
     const project = item.projectId ? projects.get(item.projectId) : undefined;
+    if (project?.mode === "coordinated" && !item.taskId) {
+      this.answerCoordinator(item, project, { revision, answer }, userId);
+      return;
+    }
     const task = item.taskId ? tasks.snapshot(item.taskId) : undefined;
     if (!task) throw new ConflictError("There is no session to answer");
     if (project) assertCanWork(project, tasks, inOrg);
@@ -332,6 +366,7 @@ export class InboxService {
       actor,
     };
     let delivery: Parameters<Deliveries["send"]>[0];
+    let fields: ReturnType<typeof answeredFields> | undefined;
     if (answer.kind === "fields" && questionId) {
       const question = tasks
         .openQuestions({ sandboxId: task.sandboxId })
@@ -341,6 +376,7 @@ export class InboxService {
         throw stale;
       }
       checkAnswer(question.fields, answer.values);
+      fields = answeredFields(question.fields, answer.values);
       delivery = { ...base, questionId, values: answer.values };
     } else if (answer.kind === "message") {
       delivery = { ...base, text: answer.text };
@@ -356,7 +392,12 @@ export class InboxService {
         kind: "decision",
         actor,
         taskId: task.taskId,
-        data: { itemId: item.id, title: item.title, answer },
+        data: {
+          itemId: item.id,
+          title: item.title,
+          answer,
+          ...(fields && { fields }),
+        },
         key: base.id,
       });
       projects.update(project.id, { lifecycle: "active" });
@@ -364,6 +405,60 @@ export class InboxService {
     this.changed(item);
     if (project) this.deps.hints.emit("projects", project);
     void deliveries.send(delivery);
+  }
+
+  /** An item of the project itself: the answer is stored, and wakes the
+   * coordinator. Approving a brief puts what the item showed in force. */
+  private answerCoordinator(
+    item: InboxItem,
+    project: Project,
+    { revision, answer }: AnswerInboxItemRequest,
+    userId: string,
+  ): void {
+    const { inbox, projects, tasks, inOrg, hints, wake } = this.deps;
+    assertCanWork(project, tasks, inOrg);
+    const review = item.kind === "review";
+    if (answer.kind !== "message" && (!review || answer.kind === "fields")) {
+      throw new ValidationError(`A ${item.kind} doesn't take this answer`);
+    }
+    const { options = [], proposedChecks } = item.details;
+    const optionId = answer.kind === "approve" ? answer.optionId : undefined;
+    const choice = options.find((o) => o.id === optionId)?.label;
+    if (answer.kind === "approve" && !choice) {
+      if (optionId !== undefined) throw new ValidationError("Unknown option");
+      if (options.length > 0) throw new ValidationError("Pick an option");
+    }
+    const approved = answer.kind === "approve" && isBrief(item);
+    transaction(() => {
+      if (!inbox.close(item.id, "answered", { userId, answer, revision })) {
+        throw new ConflictError(
+          "This item was answered, closed or changed since you opened it",
+        );
+      }
+      projects.addEvent(project.id, {
+        kind: approved ? "approved" : "decision",
+        actor: { kind: "user", userId },
+        data: {
+          itemId: item.id,
+          title: item.title,
+          answer,
+          ...(choice && { choice }),
+          ...(approved && { checks: proposedChecks }),
+        },
+        key: answerId(item.id),
+      });
+      projects.update(project.id, {
+        lifecycle: "active",
+        ...(approved && {
+          approvedAt: new Date().toISOString(),
+          checks: JSON.stringify(proposedChecks),
+          phase: "build",
+        }),
+      });
+    });
+    this.changed(item);
+    hints.emit("projects", project);
+    wake(project.id);
   }
 
   /** Take over an item nobody claimed. Its owner may take it back. */
@@ -381,9 +476,43 @@ export class InboxService {
     return claimed;
   }
 
+  /** A coordinator hears that its question gets no answer. A project that has
+   * nothing else going on than what is dismissed stops. */
   dismiss(item: InboxItem, userId: string): void {
-    if (this.deps.inbox.close(item.id, "dismissed", { userId })) {
-      this.changed(item);
+    const { inbox, projects, tasks, hints, wake, isWorking } = this.deps;
+    const found = item.projectId ? projects.get(item.projectId) : undefined;
+    const project = found?.mode === "coordinated" ? found : undefined;
+    const closed = transaction(() => {
+      if (!inbox.close(item.id, "dismissed", { userId })) return false;
+      if (!project) return true;
+      const { id } = project;
+      if (item.kind === "review" || item.kind === "question") {
+        projects.addEvent(id, {
+          kind: "decision",
+          actor: { kind: "user", userId },
+          ...(item.taskId && { taskId: item.taskId }),
+          data: { itemId: item.id, title: item.title, dismissed: true },
+        });
+      } else if (
+        item.kind === "failure" &&
+        !item.taskId &&
+        !tasks.snapshots({ projectId: id }).some(isBusy) &&
+        !isWorking(id)
+      ) {
+        storeStop(project, userId, this.deps);
+      }
+      return true;
+    });
+    if (!closed) return;
+    this.changed(item);
+    if (!project) return;
+    if (projects.get(project.id)?.lifecycle === "stopped") {
+      // As with Stop: a word to the coordinator must not send what waits.
+      for (const { taskId } of tasks.snapshots({ projectId: project.id })) {
+        void tasks.cancelTurn(taskId, "hold");
+      }
     }
+    hints.emit("projects", project);
+    wake(project.id);
   }
 }

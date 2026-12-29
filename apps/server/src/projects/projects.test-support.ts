@@ -17,7 +17,9 @@ import type {
 import { ConflictError, NotFoundError } from "../shared/errors.ts";
 import { setDatabase } from "../shared/lib/db.ts";
 import { createProjectsContainer, type ProjectsDeps } from "./container.ts";
+import type { BuilderState, Integration } from "./integration.ts";
 import type { ProjectSandboxes, ProjectSandboxState } from "./sandboxes.ts";
+import { isBusy } from "./status.ts";
 
 export function useProjectsDatabase(): void {
   const db = drizzle(new Database(":memory:"));
@@ -156,7 +158,8 @@ class FakeTasks implements ProjectTasks {
   }
 
   async cancelTurn(taskId: string) {
-    this.set(taskId, { state: "cancelled" });
+    const task = this.tasks.get(taskId);
+    if (task && isBusy(task)) this.set(taskId, { state: "cancelled" });
   }
 
   async forget(taskId: string) {
@@ -221,6 +224,93 @@ class FakeSandboxes implements ProjectSandboxes {
   }
 }
 
+type Outcome<K extends keyof Integration> = Awaited<ReturnType<Integration[K]>>;
+
+/** Merges that work unless a test says otherwise. */
+class FakeIntegration implements Integration {
+  /** The commit the project branch is at: one more per merge. */
+  head = 0;
+  readonly calls: string[] = [];
+  /** What a builder's worktree looks like; `ready` by default. */
+  readonly builders = new Map<number, BuilderState>();
+  /** Taken one at a time, before the default. */
+  readonly merges: (
+    | Outcome<"integrate">
+    | (() => Promise<Outcome<"integrate">>)
+  )[] = [];
+  failing: string[] = [];
+  prepare?: () => Promise<Outcome<"prepareBuilder">>;
+  checkout: Outcome<"adoptCheckout"> = { outcome: "ready", head: "c0" };
+  start: Outcome<"checkoutHead"> = { outcome: "ready", head: "start" };
+
+  async createProjectBranch() {
+    return { outcome: "ready" as const, head: `c${this.head}` };
+  }
+
+  async adoptCheckout() {
+    return this.checkout;
+  }
+
+  async checkoutHead() {
+    return this.start;
+  }
+
+  async prepareBuilder(
+    { projectId }: { projectId: string },
+    n: number,
+    setup?: string,
+  ) {
+    this.calls.push(`prepare ${n}${setup ? ` ${setup}` : ""}`);
+    if (this.prepare) return this.prepare();
+    return {
+      outcome: "prepared" as const,
+      branch: `atelier/${projectId}/${n}`,
+      worktree: `/worktrees/${n}`,
+    };
+  }
+
+  async builderState(_repo: unknown, n: number): Promise<BuilderState> {
+    return (
+      this.builders.get(n) ?? { outcome: "ready", head: `b${n}`, commits: 1 }
+    );
+  }
+
+  async checkProjectBranch(_repo: unknown, checks: { commands: string[] }) {
+    this.calls.push(`check c${this.head}: ${checks.commands.join(", ")}`);
+    return {
+      outcome: "checked" as const,
+      head: `c${this.head}`,
+      failures: checks.commands
+        .filter((command) => this.failing.includes(command))
+        .map((command) => ({ command, exitCode: 1, output: "it broke" })),
+    };
+  }
+
+  async integrate(
+    _repo: unknown,
+    n: number,
+    checks: { commands: string[] },
+  ): Promise<Outcome<"integrate">> {
+    this.calls.push(`merge ${n}: ${checks.commands.join(", ")}`);
+    const next = this.merges.shift();
+    const result = typeof next === "function" ? await next() : next;
+    if (result && result.outcome !== "merged") return result;
+    this.head++;
+    return (
+      result ?? { outcome: "merged", head: `c${this.head}`, foreignTests: [] }
+    );
+  }
+
+  async fastForward(_repo: unknown, n: number) {
+    this.calls.push(`fast-forward ${n}`);
+    return { outcome: "updated" as const, head: `c${this.head}` };
+  }
+
+  async cleanUp() {
+    return { outcome: "removed" as const };
+  }
+}
+
 export function createHarness(overrides: Partial<ProjectsDeps> = {}) {
   const tasks = new FakeTasks();
   const sandboxes = new FakeSandboxes();
@@ -228,9 +318,11 @@ export function createHarness(overrides: Partial<ProjectsDeps> = {}) {
   const formerMembers = new Set<string>();
   const pushes: { userIds: string[]; payload: PushPayload }[] = [];
   const clock = { now: Date.now() };
+  const integration = new FakeIntegration();
   const deps: ProjectsDeps = {
     tasks,
     sandboxes,
+    integration,
     pullRequests: { find: async () => undefined, read: async () => undefined },
     inOrg: (_orgId, userId) => !formerMembers.has(userId),
     userName: (id) => id,
@@ -246,5 +338,13 @@ export function createHarness(overrides: Partial<ProjectsDeps> = {}) {
     container.supervisor.start();
     return container;
   };
-  return { tasks, sandboxes, formerMembers, pushes, clock, boot };
+  return {
+    tasks,
+    sandboxes,
+    integration,
+    formerMembers,
+    pushes,
+    clock,
+    boot,
+  };
 }

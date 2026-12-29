@@ -49,7 +49,7 @@ export function createSessionsRoutes(container: ServerContainer) {
       ok: await sessions.deleteSession(params.id, params.sessionId),
     }))
     .post("/sessions/:sessionId/abort", async ({ params }) => {
-      container.tasks.holdSession(params.id, params.sessionId);
+      container.tasks.holdRunning(params.id, params.sessionId);
       return { ok: await sessions.abortSession(params.id, params.sessionId) };
     })
     .get("/sessions/:sessionId/todos", ({ params }) =>

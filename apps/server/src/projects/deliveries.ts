@@ -53,6 +53,11 @@ export class Deliveries {
     return run;
   }
 
+  /** Whether something for this session isn't handed over yet. */
+  isPending(taskId: string): boolean {
+    return [...this.pending.values()].some((d) => d.taskId === taskId);
+  }
+
   retry(): void {
     for (const delivery of this.pending.values()) void this.send(delivery);
   }
@@ -62,7 +67,10 @@ export class Deliveries {
     const since = new Date(Date.now() - LOOKBACK_MS).toISOString();
     for (const event of this.deps.projects.messagesSince(since)) {
       const project = this.deps.projects.get(event.projectId);
-      if (!project || !event.taskId || !event.key) continue;
+      // Under another key it is the first prompt of a session.
+      if (!project || !event.taskId || !event.key?.startsWith("message:")) {
+        continue;
+      }
       this.pending.set(event.key, {
         id: event.key,
         taskId: event.taskId,
@@ -94,6 +102,10 @@ export class Deliveries {
         });
       }
     }
+  }
+
+  get isBusy(): boolean {
+    return this.inFlight.size > 0;
   }
 
   async settled(): Promise<void> {

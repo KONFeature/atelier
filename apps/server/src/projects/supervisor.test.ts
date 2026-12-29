@@ -442,6 +442,10 @@ describe("answers", () => {
       },
     ]);
     expect(detail(id).status).toBe("running");
+    const decision = detail(id).events.find((e) => e.kind === "decision");
+    expect(decision?.data.fields).toEqual([
+      { key: "pick", label: "Pick", options: [{ value: "a", label: "A" }] },
+    ]);
   });
 
   test("an invalid answer leaves the item open", async () => {
@@ -770,6 +774,20 @@ describe("pull request", () => {
       body: "Docs: I need X.",
     });
     expect(detail(id).status).toBe("waiting");
+  });
+
+  test("a merge during a turn leaves the result of that turn open", async () => {
+    const id = await start();
+    await set({ state: "idle", result });
+    server.projects.message(project(id), { text: "now the docs" }, "owner");
+    await server.supervisor.settled();
+    await Bun.sleep(5);
+    Object.assign(pull, merged, { mergedAt: new Date().toISOString() });
+    await Bun.sleep(5);
+    await set({ state: "idle", lastReply: "Docs: I need X." });
+    await poll();
+    expect(openItem().body).toBe("Docs: I need X.");
+    expect(detail(id).status).toBe("done");
   });
 
   test("a merge older than the project ends nothing", async () => {

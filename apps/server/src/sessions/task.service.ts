@@ -613,16 +613,20 @@ export class AgentTaskService implements ProjectTasks {
       );
     }
     task.held = true;
+    this.persist(task);
     await this.stopTurn(task);
     return this.view(task, {});
   }
 
-  /** A person aborts the session itself: its queue must not restart it. */
-  holdSession(sandboxId: string, sessionId: string): void {
+  /** A person aborts a session, or pauses the whole sandbox: its queue must
+   * not restart it. */
+  holdRunning(sandboxId: string, sessionId?: string): void {
     for (const task of this.tasks.values()) {
-      if (task.sandboxId !== sandboxId || task.sessionId !== sessionId)
-        continue;
-      if (this.statusOf(task) === "running") task.held = true;
+      if (task.sandboxId !== sandboxId) continue;
+      if (sessionId !== undefined && task.sessionId !== sessionId) continue;
+      if (this.statusOf(task) !== "running") continue;
+      task.held = true;
+      this.persist(task);
     }
   }
 
@@ -748,9 +752,22 @@ export class AgentTaskService implements ProjectTasks {
     this.questions.withdraw(questionId);
   }
 
-  async cancelTurn(taskId: string): Promise<void> {
-    const task = this.tasks.get(taskId);
-    if (task && this.statusOf(task) === "running") await this.stopTurn(task);
+  async cancelTurn(taskId: string, queue?: "hold" | "drop"): Promise<void> {
+    const { store } = this.deps;
+    const task = queue ? this.load(taskId) : this.tasks.get(taskId);
+    if (!task) return;
+    // Without a session yet, it has no queue and isn't stored.
+    if (queue && task.sessionId) {
+      task.held = true;
+      this.persist(task);
+    }
+    if (this.statusOf(task) === "running") await this.stopTurn(task);
+    if (queue !== "drop") return;
+    // After the cancel, which queues again what the agent may not have read.
+    for (const { messageId, actor } of store.queuedMessages(taskId)) {
+      if (actor.kind !== "user") store.markDelivered(messageId, -1);
+    }
+    this.changed(taskId);
   }
 
   async forget(taskId: string): Promise<void> {
@@ -792,6 +809,7 @@ export class AgentTaskService implements ProjectTasks {
         stored.lastError && { lastError: stored.lastError }),
       ...(stored.result && { result: stored.result }),
       queuedMessages: this.deps.store.queuedMessages(stored.id).length,
+      ...(stored.held && { held: true }),
       costUsd: stored.costUsd ?? null,
       lastActivityAt: stored.lastActivityAt ?? stored.createdAt,
       createdAt: stored.createdAt,
@@ -1174,7 +1192,12 @@ export class AgentTaskService implements ProjectTasks {
     turn.recovering = false;
     turn.endedAt = Date.now();
     task.updatedAt = turn.endedAt;
-    task.lastReply = this.turnReply(turn).slice(-STORED_REPLY_CHARS);
+    const reply = this.turnReply(turn);
+    // A review says the worst first, the others conclude.
+    task.lastReply =
+      task.role === "review"
+        ? reply.slice(0, STORED_REPLY_CHARS)
+        : reply.slice(-STORED_REPLY_CHARS);
     task.lastError = turn.error;
     task.pendingTurn = undefined;
     // The agent drops what it was sent but hadn't read, and doesn't say what.
@@ -1257,7 +1280,15 @@ export class AgentTaskService implements ProjectTasks {
     { update }: SessionNotification,
   ): void {
     if (update.sessionUpdate === "usage_update") {
-      if (update.cost?.currency === "USD") task.costUsd = update.cost.amount;
+      const { amount, currency } = update.cost ?? {};
+      // The sandbox reports it: a lower or negative total would undo a budget.
+      if (
+        currency === "USD" &&
+        Number.isFinite(amount) &&
+        Number(amount) >= (task.costUsd ?? 0)
+      ) {
+        task.costUsd = amount;
+      }
       return;
     }
     const turn = task.turns.at(-1);

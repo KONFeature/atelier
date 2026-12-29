@@ -4,6 +4,8 @@ import {
   PROJECT_LIMITS,
   type ProjectDetail,
   type ProjectMessageRequest,
+  type ProjectPhase,
+  type ProjectSessionView,
   type ProjectSummary,
   type UpdateProjectRequest,
 } from "@atelier/spec";
@@ -14,15 +16,30 @@ import {
   ValidationError,
 } from "../shared/errors.ts";
 import { safeNanoid } from "../shared/lib/id.ts";
+import { createChildLogger } from "../shared/lib/logger.ts";
+import { baseEvent } from "./coordinated.ts";
+import type { RunCoordinator } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import type { InboxService } from "./inbox.service.ts";
+import type { InboxStore } from "./inbox.store.ts";
+import { branchName, type Integration } from "./integration.ts";
+import { briefItem, isBrief, openReview } from "./items.ts";
 import { decodeAttachments, sessionPrompt, titleOf } from "./launch.ts";
 import {
   type Project,
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
+import { firstExplorePrompt } from "./prompts.ts";
+import {
+  awaitsApproval,
+  checksOf,
+  isGivenUp,
+  type ProjectSession,
+  readRoster,
+  storeStop,
+} from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import {
   assertCanWork,
@@ -33,15 +50,20 @@ import {
 } from "./status.ts";
 import type { Supervisor } from "./supervisor.ts";
 
+const log = createChildLogger("projects");
+
 const DETAIL_EVENTS = 200;
 
 export interface ProjectServiceDeps {
   tasks: ProjectTasks;
   projects: ProjectStore;
   inbox: InboxService;
+  inboxStore: InboxStore;
   deliveries: Deliveries;
-  sandboxes: Pick<ProjectSandboxes, "find" | "state" | "destroy">;
-  supervisor: Pick<Supervisor, "wake" | "exclusive">;
+  sandboxes: Pick<ProjectSandboxes, "find" | "state" | "prepare" | "destroy">;
+  supervisor: Pick<Supervisor, "wake" | "exclusive" | "coordinated">;
+  integration: Pick<Integration, "adoptCheckout">;
+  coordinator?: RunCoordinator;
   hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
   userName: (userId: string) => string;
@@ -49,6 +71,11 @@ export interface ProjectServiceDeps {
 
 export class ProjectService {
   constructor(private readonly deps: ProjectServiceDeps) {}
+
+  /** Whether projects can have a coordinator here. */
+  get canCoordinate(): boolean {
+    return this.deps.coordinator !== undefined;
+  }
 
   // ── reads ────────────────────────────────────────────────────────────────
 
@@ -85,19 +112,27 @@ export class ProjectService {
       prompt: project.prompt,
       brief: project.brief,
       plan: project.plan,
-      sessions: sessions.map((s) => ({
-        taskId: s.taskId,
-        title: s.title,
-        role: s.role ?? "solo",
-        state: s.state,
-        ...(s.branch && { branch: s.branch }),
-        lastReply: s.lastReply,
-        ...(s.lastError && { error: s.lastError }),
-        queuedMessages: s.queuedMessages,
-        costUsd: s.costUsd,
-        lastActivityAt: s.lastActivityAt,
-        createdAt: s.createdAt,
-      })),
+      ...(project.checks && { checks: checksOf(project) }),
+      ...(project.approvedAt && { approvedAt: project.approvedAt }),
+      ...(project.branch && { branch: project.branch }),
+      sessions:
+        project.mode === "coordinated"
+          ? readRoster(project, this.deps).sessions.map((s) =>
+              this.sessionView(project, s),
+            )
+          : sessions.map((s) => ({
+              taskId: s.taskId,
+              title: s.title,
+              role: s.role ?? "solo",
+              state: s.state,
+              ...(s.branch && { branch: s.branch }),
+              lastReply: s.lastReply,
+              ...(s.lastError && { error: s.lastError }),
+              queuedMessages: s.queuedMessages,
+              costUsd: s.costUsd,
+              lastActivityAt: s.lastActivityAt,
+              createdAt: s.createdAt,
+            })),
       items: inbox
         .open({ projectId: project.id })
         .map((item) => inbox.view(item)),
@@ -115,6 +150,33 @@ export class ProjectService {
     };
   }
 
+  private sessionView(
+    project: Project,
+    session: ProjectSession,
+  ): ProjectSessionView {
+    const { task, taskId, title, role, state, error, branch, createdAt } =
+      session;
+    const integration = this.deps.supervisor.coordinated.integrationOf(
+      project.id,
+      session,
+    );
+    return {
+      taskId,
+      title,
+      role,
+      state,
+      ...(branch && { branch }),
+      ...(integration && { integration }),
+      ...(isGivenUp(session) && { givenUp: true }),
+      lastReply: task?.lastReply ?? "",
+      ...(error && { error }),
+      queuedMessages: task?.queuedMessages ?? 0,
+      costUsd: task?.costUsd ?? null,
+      lastActivityAt: task?.lastActivityAt ?? createdAt,
+      createdAt,
+    };
+  }
+
   private sessions(projectId: string): TaskSnapshot[] {
     return this.deps.tasks.snapshots({ projectId });
   }
@@ -124,11 +186,27 @@ export class ProjectService {
     sessions: TaskSnapshot[],
   ): ProjectSummary {
     const openItems = this.deps.inbox.open({ projectId: project.id }).length;
+    const coordinated = project.mode === "coordinated";
+    const { supervisor } = this.deps;
+    const over = isOverBudget(project, sessions);
     return {
       id: project.id,
       title: project.title,
       mode: project.mode,
-      status: projectStatus(project, sessions, openItems),
+      status: coordinated
+        ? projectStatus(
+            project,
+            sessions.length > 0
+              ? readRoster(project, this.deps).sessions.filter(
+                  // One that waits for a person isn't at work.
+                  (s) => !(s.pending && (over || awaitsApproval(project, s))),
+                )
+              : [],
+            openItems,
+            supervisor.coordinated.isWorking(project.id),
+          )
+        : projectStatus(project, sessions, openItems),
+      ...(project.phase && { phase: project.phase as ProjectPhase }),
       orgId: project.orgId,
       ownerId: project.ownerId,
       ownerName: this.deps.userName(project.ownerId),
@@ -151,7 +229,8 @@ export class ProjectService {
     input: CreateProjectRequest,
     { ownerId, orgId }: { ownerId: string; orgId: string },
   ): Project {
-    if (input.start === "plan") {
+    const plan = input.start === "plan";
+    if (plan && !this.canCoordinate) {
       throw new ConflictError("Planning first isn't available on this server");
     }
     if (!input.prompt.trim()) throw new ValidationError("The prompt is empty");
@@ -159,6 +238,9 @@ export class ProjectService {
       throw new ValidationError("A branch needs a repository");
     }
     const repoUrl = input.repoUrl?.trim() || null;
+    if (plan && !repoUrl) {
+      throw new ValidationError("Planning first needs a repository");
+    }
     if (repoUrl && /^https?:/i.test(repoUrl)) {
       const url = URL.parse(repoUrl);
       if (!url || url.username || url.password) {
@@ -176,13 +258,14 @@ export class ProjectService {
       ownerId,
       title: input.title?.trim() || titleOf(input.prompt, "Untitled project"),
       prompt: input.prompt,
-      mode: "solo",
+      mode: plan ? "coordinated" : "solo",
       lifecycle: "active",
-      phase: null,
+      phase: plan ? "explore" : null,
       sandboxId: null,
       repoUrl,
       baseBranch: input.branch?.trim() || null,
       branch: null,
+      startCommit: null,
       brief: "",
       plan: "",
       checks: null,
@@ -198,7 +281,10 @@ export class ProjectService {
       updatedAt: now,
     };
     const attachments = decodeAttachments(id, input.attachments ?? []);
-    const { length } = sessionPrompt(project.prompt, attachments);
+    const { length } = sessionPrompt(
+      plan ? firstExplorePrompt(project.prompt) : project.prompt,
+      attachments,
+    );
     if (length > PROJECT_LIMITS.promptChars) {
       throw new ValidationError("The prompt is too long");
     }
@@ -217,15 +303,20 @@ export class ProjectService {
   }
 
   update(project: Project, patch: UpdateProjectRequest, userId: string): void {
-    const { projects, hints } = this.deps;
-    if (patch.checks !== undefined || patch.mission !== undefined) {
+    const { projects, hints, inbox, inboxStore, supervisor } = this.deps;
+    const { title, budgetUsd, checks, mission } = patch;
+    const coordinated = project.mode === "coordinated";
+    if (!coordinated && (checks !== undefined || mission !== undefined)) {
       throw new ConflictError("Checks and missions need a coordinated project");
     }
-    const { title, budgetUsd } = patch;
-    transaction(() => {
+    if (mission !== undefined) {
+      throw new ConflictError("Missions aren't available on this server");
+    }
+    const review = transaction(() => {
       projects.update(project.id, {
         ...(title !== undefined && { title }),
         ...(budgetUsd !== undefined && { budgetUsd }),
+        ...(checks !== undefined && { checks: JSON.stringify(checks) }),
       });
       if (budgetUsd !== undefined) {
         projects.addEvent(project.id, {
@@ -234,8 +325,89 @@ export class ProjectService {
           data: { budgetUsd },
         });
       }
+      if (checks === undefined) return undefined;
+      projects.addEvent(project.id, {
+        kind: "decision",
+        actor: { kind: "user", userId },
+        data: { title: "Changed the checks", checks },
+      });
+      // Else approving the brief would bring the coordinator's checks back.
+      const open = openReview(inboxStore, project.id);
+      if (!open || !isBrief(open)) return undefined;
+      const roster = readRoster(project, this.deps);
+      const item = briefItem(project, open.id, checks, roster);
+      return inboxStore.put(item) === "unchanged" ? undefined : item;
     });
+    if (review) inbox.changed(review);
     hints.emit("projects", project);
+    if (coordinated) void supervisor.wake(project.id);
+  }
+
+  /** Give a solo project a coordinator, from what its session committed. */
+  async promote(project: Project, userId: string): Promise<void> {
+    const { projects, tasks, inbox, inOrg, supervisor, hints } = this.deps;
+    const { sandboxes, integration } = this.deps;
+    if (!this.canCoordinate) {
+      throw new ConflictError("This server has no coordinator model");
+    }
+    const { id } = project;
+    const closed = await supervisor.exclusive(id, async () => {
+      const idle = () => {
+        const current = projects.get(id);
+        if (!current) throw new NotFoundError("Project", id);
+        if (current.mode !== "solo") {
+          throw new ConflictError("This project has a coordinator already");
+        }
+        if (!current.repoUrl) {
+          throw new ConflictError("A coordinator needs a repository");
+        }
+        assertCanWork(current, tasks, inOrg);
+        const task = tasks.snapshot(projects.soloTaskId(id));
+        if (task?.state !== "idle" || task.queuedMessages > 0) {
+          throw new ConflictError("Wait until the session has ended its turn");
+        }
+        return task;
+      };
+      const { sandboxId, cwd, turnCount } = idle();
+      await sandboxes.prepare(sandboxId, []);
+      const repo = { sandboxId, projectId: id, repoDir: cwd };
+      const result = await integration.adoptCheckout(repo);
+      if (result.outcome === "dirty") {
+        throw new ConflictError(
+          `Commit or drop the changes in ${result.files.join(", ")} first`,
+        );
+      }
+      if (result.outcome === "environment") {
+        throw new ConflictError(`${result.step}: ${result.detail}`);
+      }
+      if (idle().turnCount !== turnCount) {
+        throw new ConflictError("The session went on meanwhile: try again");
+      }
+      return transaction(() => {
+        projects.update(id, {
+          mode: "coordinated",
+          lifecycle: "active",
+          phase: "explore",
+          branch: branchName(id, "main"),
+          // One opened from the session's own branch ends nothing any more.
+          prUrl: null,
+        });
+        projects.addEvent(id, baseEvent(id, result.head, true));
+        projects.addEvent(id, {
+          kind: "lifecycle",
+          actor: { kind: "user", userId },
+          data: { mode: "coordinated", text: "Gave it a coordinator" },
+        });
+        // A question still waits in its session.
+        return inbox.closeOpen(
+          { projectId: id },
+          (item) => item.kind !== "question",
+        );
+      });
+    });
+    for (const item of closed) inbox.changed(item);
+    hints.emit("projects", project);
+    void supervisor.wake(id);
   }
 
   message(
@@ -244,6 +416,10 @@ export class ProjectService {
     userId: string,
   ): void {
     const { tasks, projects, deliveries, hints, inOrg } = this.deps;
+    if (project.mode === "coordinated" && !taskId) {
+      this.tellCoordinator(project, text, userId);
+      return;
+    }
     const target = tasks.snapshot(taskId ?? projects.soloTaskId(project.id));
     if (taskId && target?.projectId !== project.id) {
       throw new NotFoundError("Session", taskId);
@@ -279,22 +455,53 @@ export class ProjectService {
     });
   }
 
-  async stop(project: Project, userId: string): Promise<void> {
-    const { projects, tasks, hints } = this.deps;
+  private tellCoordinator(
+    project: Project,
+    text: string,
+    userId: string,
+  ): void {
+    const { tasks, projects, hints, inOrg, supervisor } = this.deps;
+    if (!this.canCoordinate) {
+      throw new ConflictError("This server has no coordinator model");
+    }
+    assertCanWork(project, tasks, inOrg);
     transaction(() => {
-      if (!projects.update(project.id, { lifecycle: "stopped" }, ["active"]))
-        return;
       projects.addEvent(project.id, {
-        kind: "lifecycle",
+        kind: "message",
         actor: { kind: "user", userId },
-        data: { lifecycle: "stopped" },
+        data: { text },
       });
+      projects.update(project.id, { lifecycle: "active" });
     });
     hints.emit("projects", project);
+    void supervisor.wake(project.id);
+  }
+
+  /** Someone pauses its sandbox while it works: the coordinator would wake it
+   * again, so the project stops. */
+  sandboxPaused(sandboxId: string, userId?: string): void {
+    const project = this.deps.projects
+      .list({ lifecycle: "active" })
+      .find((p) => p.sandboxId === sandboxId && p.mode === "coordinated");
+    if (!project || this.summary(project).status !== "running") return;
+    this.stop(project, userId ?? project.ownerId).catch((err) =>
+      log.warn({ projectId: project.id, err }, "Stop on pause failed"),
+    );
+  }
+
+  async stop(project: Project, userId: string): Promise<void> {
+    const { tasks, hints, supervisor } = this.deps;
+    transaction(() => storeStop(project, userId, this.deps));
+    supervisor.coordinated.abort(project.id);
+    hints.emit("projects", project);
+    // A word to the coordinator starts the project again, not its sessions.
+    const coordinated = project.mode === "coordinated";
     await Promise.all(
       this.sessions(project.id)
-        .filter(isBusy)
-        .map((s) => tasks.cancelTurn(s.taskId)),
+        .filter((s) => coordinated || isBusy(s))
+        .map((s) =>
+          tasks.cancelTurn(s.taskId, coordinated ? "hold" : undefined),
+        ),
     );
   }
 

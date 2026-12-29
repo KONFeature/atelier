@@ -20,6 +20,8 @@
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.4.0",
     "@atelier/spec": "workspace:*",
+    "@earendil-works/pi-agent-core": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
     "@elysiajs/cors": "^1.4.2",
     "@elysiajs/openapi": "^1.4.16",
     "@modelcontextprotocol/server": "^2.5.0",

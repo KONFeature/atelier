@@ -41,6 +41,8 @@ export interface TaskSnapshot {
   result?: TaskResult;
   /** Messages the agent hasn't got yet. */
   queuedMessages: number;
+  /** Stopped: they wait for a new one. */
+  held?: boolean;
   /** null = the agent didn't report one. */
   costUsd: number | null;
   /** Last update from the agent, of any kind; reads never move it. */
@@ -123,7 +125,10 @@ export interface ProjectTasks {
   /** Nobody will answer it: it no longer counts as open. */
   withdrawQuestion(questionId: string): void;
 
-  cancelTurn(taskId: string): Promise<void>;
+  /** What is queued, or was sent and not read, is sent next. With `hold` it
+   * waits for the next message to the session; `drop` also forgets what no
+   * person wrote. */
+  cancelTurn(taskId: string, queue?: "hold" | "drop"): Promise<void>;
   /** The only way a project's task is deleted. */
   forget(taskId: string): Promise<void>;
 

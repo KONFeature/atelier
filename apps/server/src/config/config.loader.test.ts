@@ -50,6 +50,44 @@ describe("validateConfig", () => {
   });
 });
 
+describe("coordinator", () => {
+  const env = {
+    ATELIER_COORDINATOR_BASE_URL: "https://llm.example.com",
+    ATELIER_COORDINATOR_API: "anthropic-messages",
+    ATELIER_COORDINATOR_MODEL: "some-model",
+    ATELIER_COORDINATOR_API_KEY: "the-secret-key",
+  };
+  const load = (vars: Record<string, string>) => {
+    Object.assign(process.env, vars);
+    try {
+      return loadConfig({ skipFile: true }).coordinator;
+    } finally {
+      for (const key of Object.keys(vars)) delete process.env[key];
+    }
+  };
+
+  test("unset means none, complete is read", () => {
+    expect(load({})).toBeUndefined();
+    expect(load(env)).toEqual({
+      baseUrl: "https://llm.example.com",
+      api: "anthropic-messages",
+      model: "some-model",
+      apiKey: "the-secret-key",
+    });
+  });
+
+  test("a partial or invalid setting throws, without quoting the key", () => {
+    const { ATELIER_COORDINATOR_MODEL: _, ...partial } = env;
+    expect(() => load(partial)).toThrow("ATELIER_COORDINATOR_MODEL");
+    expect(() =>
+      load({ ...env, ATELIER_COORDINATOR_PRICE_INPUT: "2" }),
+    ).toThrow("ATELIER_COORDINATOR_PRICE_OUTPUT");
+    expect(() => load({ ...env, ATELIER_COORDINATOR_API: "grpc" })).toThrow(
+      /^Invalid coordinator setting: ATELIER_COORDINATOR_API$/,
+    );
+  });
+});
+
 describe("kubernetes security keys", () => {
   test("defaults: toolsets follow registryUrl, the stock egress policy", () => {
     const { kubernetes } = schemaDefaults();

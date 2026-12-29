@@ -1,0 +1,623 @@
+/**
+ * What the coordinator's model can do, bound to one project and one run. The
+ * model reads what agents write, so take every input for hostile: each rule is
+ * checked here, against what is stored now, and a refusal says why. Nothing
+ * here approves, or touches the checks in force, the budget or the owner.
+ */
+import {
+  PROJECT_LIMITS,
+  type ProjectChecks,
+  ProjectChecksSchema,
+} from "@atelier/spec";
+import { Value } from "@sinclair/typebox/value";
+import type { ProjectTasks } from "../sessions/index.ts";
+import {
+  ConflictError,
+  NotFoundError,
+  ValidationError,
+} from "../shared/errors.ts";
+import { safeNanoid } from "../shared/lib/id.ts";
+import type {
+  ActionResult,
+  CoordinatorActions,
+} from "./coordinator/contract.ts";
+import type { Deliveries } from "./deliveries.ts";
+import type { Hints } from "./hints.ts";
+import type { InboxService } from "./inbox.service.ts";
+import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
+import { branchName, type Integration } from "./integration.ts";
+import {
+  briefItem,
+  commandList,
+  isBrief,
+  openReview,
+  projectItem,
+  resultKey,
+} from "./items.ts";
+import { titleOf } from "./launch.ts";
+import {
+  type Project,
+  type ProjectStore,
+  transaction,
+} from "./project.store.ts";
+import {
+  brokenOnBase,
+  checksOf,
+  hasPassed,
+  isSettled,
+  neverStartedKey,
+  type ProjectSession,
+  type Roster,
+  readRoster,
+  requestKey,
+  type SessionRequest,
+  sameChecks,
+} from "./roster.ts";
+import type { ProjectSandboxes } from "./sandboxes.ts";
+import { isBusy, isOverBudget, spent } from "./status.ts";
+
+const COORDINATOR = { kind: "coordinator" } as const;
+const TEXT_CHARS = 50_000;
+const LABEL_CHARS = 200;
+const MAX_OPTIONS = 10;
+const MAX_GAP_LINES = 10;
+
+export interface ActionsDeps {
+  tasks: ProjectTasks;
+  projects: ProjectStore;
+  inboxStore: InboxStore;
+  inbox: InboxService;
+  deliveries: Deliveries;
+  sandboxes: Pick<ProjectSandboxes, "prepare" | "cwd">;
+  integration: Integration;
+  hints: Hints;
+  inOrg: (orgId: string, userId: string) => boolean;
+  wake: (projectId: string) => Promise<void>;
+}
+
+function required(name: string, text: string, max = TEXT_CHARS): string {
+  const trimmed = text.trim();
+  if (!trimmed) throw new ValidationError(`The ${name} is empty`);
+  if (trimmed.length > max) {
+    throw new ValidationError(`The ${name} is over ${max} characters`);
+  }
+  return trimmed;
+}
+
+/** What follows a long blank gap is easily missed by who approves it. */
+function assertNoGap(brief = ""): void {
+  let empty = 0;
+  for (const line of brief.split("\n")) {
+    empty = /[\p{L}\p{N}]/u.test(line.replaceAll("&nbsp;", "")) ? 0 : empty + 1;
+    if (empty > MAX_GAP_LINES) {
+      throw new ValidationError(
+        `The brief has more than ${MAX_GAP_LINES} lines in a row without a word: close the gap`,
+      );
+    }
+  }
+}
+
+/** A person approves what they see: nothing in it may be invisible. */
+function assertVisible(name: string, text = ""): void {
+  // U+FE0F makes ordinary emoji; U+2800 and U+FFFC are blanks that count as
+  // symbols.
+  const hidden =
+    /(?!\n|\t|(?<=\p{Emoji})\uFE0F)[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\uFFFC]/u
+      .exec(text)?.[0]
+      .codePointAt(0);
+  if (hidden === undefined) return;
+  const code = hidden.toString(16).toUpperCase().padStart(4, "0");
+  throw new ValidationError(
+    `The ${name} has an invisible character, U+${code}: write it with visible characters only`,
+  );
+}
+
+export function createActions(
+  deps: ActionsDeps,
+  projectId: string,
+  since: number,
+  signal: AbortSignal,
+): CoordinatorActions {
+  const { tasks, projects, inboxStore, inbox, deliveries, integration } = deps;
+  let ended = false;
+
+  /** The project as it is now, if this run may still act on it. */
+  function current(): { project: Project; roster: Roster } {
+    if (ended || signal.aborted) throw new ConflictError("The run has ended");
+    const project = projects.get(projectId);
+    if (project?.lifecycle !== "active" || project.mode !== "coordinated") {
+      throw new ConflictError("The project was stopped");
+    }
+    if (!deps.inOrg(project.orgId, project.ownerId)) {
+      throw new ConflictError(
+        "The project's owner is no longer in the organization",
+      );
+    }
+    return { project, roster: readRoster(project, deps) };
+  }
+
+  function sessionOf({ sessions }: Roster, id: string): ProjectSession {
+    const session = sessions.find((s) => s.taskId === id);
+    if (!session) throw new NotFoundError("Session", id.slice(0, 100));
+    return session;
+  }
+
+  /** It works, or will once a message reaches it. */
+  const isAtWork = (session: ProjectSession) =>
+    isBusy(session) ||
+    (session.task?.queuedMessages ?? 0) > 0 ||
+    deliveries.isPending(session.taskId);
+
+  /** Room for one more turn, in dollars and in sessions. */
+  function assertRoom(project: Project, { sessions }: Roster): void {
+    if (isOverBudget(project, tasks.snapshots({ projectId }))) {
+      throw new ConflictError(
+        "The budget is spent: only a person can raise it",
+      );
+    }
+    const busy = sessions.filter(isAtWork).length;
+    if (busy >= PROJECT_LIMITS.parallelSessions) {
+      throw new ConflictError(
+        `${busy} sessions are working already: wait for one to end its turn`,
+      );
+    }
+  }
+
+  /** The person's result no longer holds once work goes on. */
+  const closeResult = () =>
+    inbox.closeOpen(
+      { projectId },
+      (item) => item.dedupeKey === resultKey(projectId),
+    );
+
+  function done(project: Project, closed: InboxItem[] = []): void {
+    for (const item of closed) inbox.changed(item);
+    deps.hints.emit("projects", project);
+    void deps.wake(projectId);
+  }
+
+  /** After the transaction that wrote it. */
+  function show(item: NewItem, was: ReturnType<InboxStore["put"]>): void {
+    if (was === "created") inbox.announce(item);
+    else if (was === "updated") inbox.changed(item);
+  }
+
+  return {
+    async startSession({ role, title, prompt }): Promise<ActionResult> {
+      const { project, roster } = current();
+      if (!["explore", "build", "review"].includes(role)) {
+        throw new ValidationError("The role is explore, build or review");
+      }
+      if (roster.sessions.length >= PROJECT_LIMITS.sessions) {
+        throw new ConflictError(
+          `The project has had ${PROJECT_LIMITS.sessions} sessions, the most it can have: message one of them instead`,
+        );
+      }
+      assertRoom(project, roster);
+      if (role !== "explore" && !project.approvedAt) {
+        throw new ConflictError(
+          `A ${role} session needs a brief approved by a person: use update_brief`,
+        );
+      }
+      const name = titleOf(required("title", title), "Session");
+      const builder =
+        role === "explore"
+          ? undefined
+          : 1 + Math.max(0, ...roster.sessions.map((s) => s.builder ?? 0));
+      const taskId = `tsk_${safeNanoid()}`;
+      const data: SessionRequest = {
+        role,
+        title: name,
+        text: role === "review" ? "" : required("prompt", prompt ?? ""),
+        ...(builder && { builder }),
+      };
+      const closed = transaction(() => {
+        projects.addEvent(projectId, {
+          kind: "message",
+          actor: COORDINATOR,
+          taskId,
+          data,
+          key: requestKey(taskId),
+        });
+        if (role !== "explore") projects.update(projectId, { phase: role });
+        return closeResult();
+      });
+      done(project, closed);
+      return {
+        text:
+          role === "review"
+            ? `Starting review ${taskId}. Its prompt is written from the brief and what the person said since.`
+            : `Starting ${role} session ${taskId}.`,
+      };
+    },
+
+    async messageSession({ sessionId, text }): Promise<ActionResult> {
+      const { project, roster } = current();
+      const session = sessionOf(roster, sessionId);
+      // It can only wake a reviewer for a person's message, in our words.
+      const reviewer = session.role === "review";
+      const message = reviewer
+        ? "Go on with the review."
+        : required("text", text);
+      if (reviewer && !session.task?.queuedMessages) {
+        throw new ConflictError(
+          "A reviewer hears nothing from you: start another review instead",
+        );
+      }
+      if (session.role === "build" && !project.approvedAt) {
+        throw new ConflictError(
+          "The brief waits for a person's approval: no new work before it",
+        );
+      }
+      if (!session.task) {
+        throw new ConflictError(
+          session.pending
+            ? "The session hasn't started yet"
+            : "The session is gone: start another one",
+        );
+      }
+      const spokenTo = projects
+        .eventsOf(projectId, { kinds: ["message", "decision"], after: since })
+        .some((e) => e.actor.kind === "user" && e.taskId === sessionId);
+      if (spokenTo) {
+        throw new ConflictError(
+          "A person has just written to this session: let it answer first",
+        );
+      }
+      if (!isAtWork(session)) assertRoom(project, roster);
+      const id = `message:${safeNanoid()}`;
+      const closed = transaction(() => {
+        projects.addEvent(projectId, {
+          kind: "message",
+          actor: COORDINATOR,
+          taskId: sessionId,
+          data: { text: message },
+          key: id,
+        });
+        return closeResult();
+      });
+      void deliveries.send({
+        id,
+        taskId: sessionId,
+        projectId,
+        orgId: project.orgId,
+        actor: COORDINATOR,
+        text: message,
+      });
+      done(project, closed);
+      return {
+        text: reviewer
+          ? "It goes on with the person's message, without your text: a reviewer hears nothing from you. You are run again when its turn ends."
+          : "Sent. You are run again when its turn ends.",
+      };
+    },
+
+    async stopSession({ sessionId }): Promise<ActionResult> {
+      const { project, roster } = current();
+      const session = sessionOf(roster, sessionId);
+      const { task, pending, role } = session;
+      transaction(() => {
+        if (pending) {
+          projects.addEvent(projectId, {
+            kind: "session_ended",
+            actor: COORDINATOR,
+            taskId: sessionId,
+            data: { state: "cancelled" },
+            key: neverStartedKey(sessionId),
+          });
+        } else if (role === "build" && task && !isSettled(session)) {
+          projects.addEvent(projectId, {
+            kind: "integration",
+            actor: COORDINATOR,
+            taskId: sessionId,
+            data: {
+              state: "dropped",
+              turn: task.turnCount,
+              givenUp: true,
+              text: `Stopped "${session.title}": its last work is not merged`,
+            },
+          });
+        }
+      });
+      if (task) await tasks.cancelTurn(sessionId, "drop");
+      done(project);
+      const unread = (tasks.snapshot(sessionId)?.queuedMessages ?? 0) > 0;
+      return {
+        text: [
+          role === "build" && !isSettled(session)
+            ? "Stopped. What it did since its last merge is left out, unless you message it again."
+            : "Stopped.",
+          ...(unread
+            ? [
+                "A person's message to it is still unread, so it counts as working: message it to have both read.",
+              ]
+            : []),
+        ].join(" "),
+      };
+    },
+
+    async readSession({ sessionId }): Promise<ActionResult> {
+      const { roster } = current();
+      const { title, role, state, error, branch, task, integrations } =
+        sessionOf(roster, sessionId);
+      const { diffStat } = task?.result ?? {};
+      const merge = integrations.at(-1);
+      return {
+        text: [
+          `${role} "${title}", ${state}${branch ? `, on ${branch}` : ""}`,
+          ...(error ? [`Error: ${error}`] : []),
+          ...(merge ? [`Merge: ${merge.text}`] : []),
+          ...(diffStat ? [`Not committed: ${diffStat}`] : []),
+          `Its last report:\n${task?.lastReply || "(none)"}`,
+        ].join("\n"),
+      };
+    },
+
+    async askHuman({ question, document, options = [] }) {
+      const { project } = current();
+      const open = openReview(inboxStore, projectId);
+      if (open && isBrief(open)) {
+        throw new ConflictError(
+          "The brief waits for a person: one question at a time",
+        );
+      }
+      const asked = required("question", question);
+      if (options.length > MAX_OPTIONS) {
+        throw new ValidationError(`${MAX_OPTIONS} options at most`);
+      }
+      const item = projectItem(project, {
+        id: open?.id ?? `itm_${safeNanoid()}`,
+        kind: "review",
+        dedupeKey: `review:${projectId}`,
+        title: titleOf(asked, "Question"),
+        body: [
+          asked,
+          ...(document ? [required("document", document)] : []),
+        ].join("\n\n"),
+        details: {
+          options: options.map(({ label, recommended }, i) => ({
+            id: String(i + 1),
+            label: required("label of an option", label, LABEL_CHARS),
+            ...(recommended && { recommended }),
+          })),
+        },
+      });
+      const was = transaction(() => {
+        projects.addEvent(projectId, {
+          kind: "message",
+          actor: COORDINATOR,
+          data: { text: asked },
+        });
+        return inboxStore.put(item);
+      });
+      ended = true;
+      show(item, was);
+      done(project);
+      return { text: "Asked. You are run again with the answer.", ends: true };
+    },
+
+    async updateBrief({ brief, plan, proposedChecks }) {
+      const { project, roster } = current();
+      const open = openReview(inboxStore, projectId);
+      const text =
+        brief === undefined ? project.brief : required("brief", brief);
+      if (plan !== undefined && plan.length > TEXT_CHARS) {
+        throw new ValidationError(`The plan is over ${TEXT_CHARS} characters`);
+      }
+      if (
+        proposedChecks !== undefined &&
+        !Value.Check(ProjectChecksSchema, proposedChecks)
+      ) {
+        throw new ValidationError(
+          `The checks are ${PROJECT_LIMITS.checks} commands at most, of ${PROJECT_LIMITS.commandChars} characters`,
+        );
+      }
+      assertVisible("brief", brief);
+      assertNoGap(brief);
+      assertVisible("setup command", proposedChecks?.setup);
+      for (const command of proposedChecks?.commands ?? []) {
+        assertVisible(`check "${command}"`, command);
+      }
+      const checks: ProjectChecks = proposedChecks
+        ? {
+            ...(proposedChecks.setup && { setup: proposedChecks.setup }),
+            commands: proposedChecks.commands,
+          }
+        : (open?.details.proposedChecks ?? checksOf(project));
+      const same =
+        text === project.brief && sameChecks(checks, checksOf(project));
+      const approval =
+        (brief !== undefined || proposedChecks !== undefined) &&
+        !(project.approvedAt && same);
+      if (!approval) {
+        if (plan === undefined) return { text: "Nothing changed." };
+        projects.update(projectId, { plan });
+        done(project);
+        return { text: "The plan is saved. The brief is unchanged." };
+      }
+      if (open && !isBrief(open)) {
+        throw new ConflictError(
+          "Your question waits for a person: one question at a time",
+        );
+      }
+      if (!text) throw new ValidationError("Write the brief first");
+      const answered = projects
+        .eventsOf(projectId, { kinds: ["approved", "decision"], after: since })
+        .some((e) => e.actor.kind === "user" && !e.taskId);
+      if (answered) {
+        throw new ConflictError(
+          "A person has just answered: end your run, you are run again with it",
+        );
+      }
+      const item = briefItem(
+        { ...project, brief: text },
+        open?.id ?? `itm_${safeNanoid()}`,
+        checks,
+        roster,
+      );
+      const was = transaction(() => {
+        projects.update(projectId, {
+          brief: text,
+          ...(plan !== undefined && { plan }),
+          approvedAt: null,
+          phase: "decide",
+        });
+        projects.addEvent(projectId, {
+          kind: "brief",
+          actor: COORDINATOR,
+          data: {
+            title: item.title,
+            proposedChecks: checks,
+            rewritten: text !== project.brief,
+          },
+        });
+        return inboxStore.put(item);
+      });
+      ended = true;
+      show(item, was);
+      done(project);
+      return {
+        text: "Sent for approval. You are run again with the answer.",
+        ends: true,
+      };
+    },
+
+    async finish({ summary }): Promise<ActionResult> {
+      const said = required("summary", summary);
+      const assertReady = () => {
+        const { project, roster } = current();
+        if (openReview(inboxStore, projectId)) {
+          throw new ConflictError("A question still waits for a person");
+        }
+        const busy = roster.sessions.find(isAtWork);
+        if (busy) {
+          throw new ConflictError(
+            isBusy(busy) || deliveries.isPending(busy.taskId)
+              ? `Session ${busy.taskId} is still working`
+              : `Session ${busy.taskId} has an unread message: message it to have that read, or stop it to drop what you wrote`,
+          );
+        }
+        const loose = roster.sessions.find(
+          (s) => s.role === "build" && !isSettled(s),
+        );
+        if (loose) {
+          throw new ConflictError(
+            `The work of session ${loose.taskId} isn't merged: wait for the merge, message it, or stop it to leave its work out`,
+          );
+        }
+        return { project, roster };
+      };
+      const { project: before } = assertReady();
+      const { sandboxId } = before;
+      if (!sandboxId) throw new ConflictError("There is no sandbox");
+      await deps.sandboxes.prepare(sandboxId, []);
+      const repoDir = await deps.sandboxes.cwd(sandboxId, before);
+      // The branch exists: this only reads where it is.
+      const branch = await integration.createProjectBranch(
+        { sandboxId, projectId, repoDir },
+        "HEAD",
+      );
+      if (branch.outcome === "environment") {
+        throw new ConflictError(
+          `The project branch can't be read: ${branch.detail}`,
+        );
+      }
+      const { project, roster } = assertReady();
+      const checks = checksOf(project);
+      if (!hasPassed(roster, checks, branch.head)) {
+        // A word from a person is worth another try.
+        const person = projects.lastPersonSeq(projectId);
+        const failed = roster.checkRuns.find(
+          (run) =>
+            run.reason === "requested" &&
+            run.seq > person &&
+            (run.error !== undefined || run.head === branch.head) &&
+            sameChecks(run.checks, checks),
+        );
+        if (failed) {
+          throw new ConflictError(
+            failed.error
+              ? `The checks can't run, and the person was told: wait for their answer. ${failed.error}`
+              : `The project branch fails: ${failed.failing.join("; ")}. Have it fixed first`,
+          );
+        }
+        projects.addEvent(projectId, {
+          kind: "integration",
+          actor: COORDINATOR,
+          data: {
+            state: "check_requested",
+            text: "Asked to check the project branch",
+          },
+        });
+        ended = true;
+        done(project);
+        return {
+          text: "The project branch changed since its checks passed. They run now, and you are run again with the result.",
+          ends: true,
+        };
+      }
+      const skipped = brokenOnBase(roster, checks);
+      // What the coordinator dropped, it replaced or explains itself.
+      const leftOut = roster.sessions.filter((s) => {
+        const last = s.integrations.at(-1);
+        return last?.givenUp && last.state !== "dropped";
+      });
+      const foreignTests = [
+        ...new Set(
+          roster.sessions.flatMap((s) =>
+            s.integrations.flatMap((i) => i.foreignTests ?? []),
+          ),
+        ),
+      ];
+      const item = projectItem(project, {
+        id:
+          inboxStore
+            .open({ projectId })
+            .find((i) => i.dedupeKey === resultKey(projectId))?.id ??
+          `itm_${safeNanoid()}`,
+        kind: "result",
+        dedupeKey: resultKey(projectId),
+        title: project.title,
+        body: [
+          said,
+          ...(skipped.length > 0
+            ? [
+                `**These checks failed before the work began and were left out:**\n\n${commandList(skipped)}`,
+              ]
+            : []),
+          ...(leftOut.length > 0
+            ? [`**Work left out:** ${leftOut.map((s) => s.title).join(", ")}`]
+            : []),
+        ].join("\n\n"),
+        details: {
+          branch: branchName(projectId, "main"),
+          headSha: branch.head,
+          ...(checks.commands.length > 0 && {
+            checksPassed: skipped.length === 0,
+          }),
+          costUsd: spent(project, tasks.snapshots({ projectId })),
+          ...(foreignTests.length > 0 && { editedOthersTests: foreignTests }),
+        },
+      });
+      const { was, closed } = transaction(() => {
+        projects.addEvent(projectId, {
+          kind: "message",
+          actor: COORDINATOR,
+          data: { text: said, finished: true },
+        });
+        return {
+          was: inboxStore.put(item),
+          // They ran since.
+          closed: inbox.closeOpen(
+            { projectId },
+            (i) => i.dedupeKey === `checks:${projectId}`,
+          ),
+        };
+      });
+      ended = true;
+      show(item, was);
+      done(project, closed);
+      return { text: "Finished. The person has the result.", ends: true };
+    },
+  };
+}

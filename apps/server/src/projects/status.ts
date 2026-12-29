@@ -56,12 +56,14 @@ export function assertCanWork(
 
 export function projectStatus(
   project: Project,
-  sessions: TaskSnapshot[],
+  sessions: Pick<TaskSnapshot, "state">[],
   openItems: number,
+  /** The coordinator runs, or code merges or checks. */
+  working = false,
 ): ProjectStatus {
   if (project.lifecycle !== "active") return project.lifecycle;
   if (sessions.length === 0) return "starting";
-  if (sessions.some((s) => isBusy(s) && s.state !== "blocked")) {
+  if (working || sessions.some((s) => isBusy(s) && s.state !== "blocked")) {
     return "running";
   }
   return openItems > 0 || sessions.some((s) => s.state === "blocked")

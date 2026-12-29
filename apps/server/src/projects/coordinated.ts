@@ -1,0 +1,429 @@
+/**
+ * The step of a coordinated project. Quick: it follows the sessions and the
+ * budget, then lets the workshop (worktrees, checks, merges) and the
+ * coordinator go on beside it. The launch, failures and the pull request are
+ * those of a solo project.
+ */
+import type { TaskSnapshot } from "../sessions/index.ts";
+import { createActions } from "./actions.ts";
+import type { RunCoordinator } from "./coordinator/contract.ts";
+import {
+  branchName,
+  type Integration,
+  type ProjectRepo,
+} from "./integration.ts";
+import { projectItem, resultKey } from "./items.ts";
+import {
+  type Project,
+  type ProjectEvent,
+  transaction,
+} from "./project.store.ts";
+import {
+  integrationView,
+  type ProjectSession,
+  readRoster,
+  startedKey,
+} from "./roster.ts";
+import { isBusy, isOverBudget, spent } from "./status.ts";
+import type { Supervisor, SupervisorDeps } from "./supervisor.ts";
+import { Wakes } from "./wakes.ts";
+import { Workshop } from "./workshop.ts";
+
+const SUPERVISOR = { kind: "supervisor" } as const;
+const SILENCE_MS = 15 * 60_000;
+/** The events in which a person says something. */
+const SPOKEN: ProjectEvent["kind"][] = ["message", "decision", "approved"];
+
+export interface CoordinatedDeps extends SupervisorDeps {
+  integration: Integration;
+  coordinator?: RunCoordinator;
+}
+
+type Shared = Pick<
+  Supervisor,
+  "announce" | "exclusive" | "fail" | "followPullRequest" | "launch" | "wake"
+>;
+
+export class CoordinatedProjects {
+  private readonly workshop: Workshop;
+  private readonly wakes: Wakes;
+  private readonly now: () => number;
+  private readonly startedAt: number;
+
+  constructor(
+    private readonly deps: CoordinatedDeps,
+    private readonly shared: Shared,
+  ) {
+    this.now = deps.now ?? Date.now;
+    this.startedAt = this.now();
+    const beside = {
+      ...deps,
+      now: this.now,
+      wake: (id: string) => shared.wake(id),
+      exclusive: <T>(id: string, fn: () => Promise<T>) =>
+        shared.exclusive(id, fn),
+    };
+    this.workshop = new Workshop(beside);
+    this.wakes = new Wakes({
+      ...beside,
+      merging: (id) => this.workshop.merging(id),
+      actions: (id, since, signal) => createActions(beside, id, since, signal),
+    });
+  }
+
+  /** Whether something other than a session is at work. */
+  isWorking(projectId: string): boolean {
+    return (
+      this.workshop.isWorking(projectId) || this.wakes.isRunning(projectId)
+    );
+  }
+
+  /** End the coordinator's run. A merge under way ends by itself. */
+  abort(projectId: string): void {
+    this.wakes.abort(projectId);
+  }
+
+  integrationOf(projectId: string, session: ProjectSession) {
+    return integrationView(session, this.workshop.merging(projectId));
+  }
+
+  async settled(): Promise<void> {
+    await Promise.all([this.workshop.settled(), this.wakes.settled()]);
+  }
+
+  /** The project branch, before the first session starts. */
+  async openBranch(project: Project, repo: ProjectRepo): Promise<void> {
+    const { integration, projects } = this.deps;
+    const { id } = project;
+    const result = await integration.createProjectBranch(repo, "HEAD");
+    if (result.outcome === "environment") {
+      throw new Error(`${result.step}: ${result.detail}`);
+    }
+    transaction(() => {
+      projects.update(id, { branch: branchName(id, "main") });
+      projects.addEvent(id, baseEvent(id, result.head));
+    });
+  }
+
+  async step(project: Project): Promise<void> {
+    const { tasks, projects, inbox, sandboxes, inOrg } = this.deps;
+    const { id, ownerId, sandboxId } = project;
+    const active = project.lifecycle === "active";
+    const { sessions } = readRoster(project, this.deps);
+    const [first] = sessions;
+    if (!first) return;
+    const deleted = sessions.find((s) => s.deleted);
+    if (deleted) {
+      inbox.resolve({ taskId: deleted.taskId });
+      // What it spent is gone with it, so the budget no longer holds.
+      if (active)
+        this.shared.fail(
+          project,
+          first.task ?? unstarted(first),
+          deleted.error ?? "",
+        );
+    } else if (first.pending) {
+      if (active) await this.shared.launch(project, first.taskId);
+      return;
+    } else if (
+      active &&
+      sandboxId &&
+      sandboxes.state(ownerId, sandboxId).kind === "gone"
+    ) {
+      const error = "The sandbox was deleted.";
+      this.shared.fail(project, first.task ?? unstarted(first), error);
+    }
+    for (const { task, taskId, title, role } of sessions) {
+      if (!task) continue;
+      projects.addEvent(id, {
+        kind: "session_started",
+        actor: SUPERVISOR,
+        taskId,
+        data: { title, role },
+        key: startedKey(taskId),
+      });
+    }
+    const running = projects.get(id)?.lifecycle === "active";
+    const over = running && this.checkBudget(project);
+    if (!running || over) {
+      this.wakes.abort(id);
+      await Promise.all(
+        sessions
+          .filter((s) => s.task && isBusy(s))
+          .map((s) => tasks.cancelTurn(s.taskId, running ? undefined : "hold")),
+      );
+    }
+    const snapshots = tasks.snapshots({ projectId: id });
+    for (const task of snapshots) inbox.sync(task, project);
+    this.followSilence(project, snapshots);
+    // Stop, a deletion or an answer may have come during the cancels.
+    const current = projects.get(id);
+    if (!current) return;
+    const mayWork =
+      current.lifecycle === "active" && !over && inOrg(current.orgId, ownerId);
+    if (mayWork) {
+      this.workshop.kick(current);
+      this.wakes.kick(current);
+    }
+    this.followStall(current, snapshots, { mayWork, over });
+    this.shared.announce(current, [
+      this.workshop.merging(id),
+      this.isWorking(id),
+      ...snapshots.map((t) => [
+        t.taskId,
+        t.state,
+        t.turnCount,
+        t.costUsd,
+        t.queuedMessages,
+      ]),
+    ]);
+    if (mayWork) await this.followPullRequest(current);
+  }
+
+  /** Whether the budget is spent; the person is asked each time they set it. */
+  private checkBudget(project: Project): boolean {
+    const { tasks, projects, inbox, inboxStore } = this.deps;
+    const { id, budgetUsd } = project;
+    const snapshots = tasks.snapshots({ projectId: id });
+    const dedupeKey = `budget:${id}`;
+    if (!isOverBudget(project, snapshots)) {
+      this.close(project, (item) => item.dedupeKey === dedupeKey);
+      return false;
+    }
+    const costUsd = spent(project, snapshots);
+    const set = projects.lastPersonSeq(id, ["budget"]);
+    const item = projectItem(project, {
+      id: `itm_${id}_budget_${set}`,
+      kind: "failure",
+      dedupeKey,
+      title: `Budget reached: ${project.title}`,
+      body:
+        `The work was stopped: it spent $${costUsd?.toFixed(2)} of ` +
+        `$${budgetUsd?.toFixed(2)}. Raise the budget to continue.`,
+      details: { costUsd },
+    });
+    const created = transaction(() => {
+      projects.addEvent(id, {
+        kind: "budget",
+        actor: SUPERVISOR,
+        data: { costUsd, budgetUsd },
+        key: `budget:${id}:${set}`,
+      });
+      return inboxStore.put(item) === "created";
+    });
+    if (created) inbox.announce(item);
+    return true;
+  }
+
+  /** Nothing is cancelled: a long command is silent too. */
+  private followSilence(project: Project, tasks: TaskSnapshot[]): void {
+    const { inbox, inboxStore } = this.deps;
+    const silent = tasks.filter(
+      (t) =>
+        t.state === "running" &&
+        this.now() - Date.parse(t.lastActivityAt) >= SILENCE_MS,
+    );
+    const keyOf = (t: TaskSnapshot) => `silence:${t.taskId}`;
+    this.close(
+      project,
+      (item) =>
+        item.dedupeKey.startsWith("silence:") &&
+        !silent.some((t) => keyOf(t) === item.dedupeKey),
+    );
+    for (const task of silent) {
+      const item = projectItem(project, {
+        id: `itm_${task.taskId}_${Date.parse(task.lastActivityAt)}_silence`,
+        kind: "failure",
+        dedupeKey: keyOf(task),
+        title: `Silent for 15 minutes: ${task.title}`,
+        body: "This session is still running but has said nothing for 15 minutes. It may be on a long command, or stuck. Answer to tell the coordinator what to do.",
+      });
+      if (transaction(() => inboxStore.put(item)) === "created") {
+        inbox.announce(item);
+      }
+    }
+  }
+
+  /** Whatever left the project with nothing to do and nobody asked, the person
+   * hears of it. */
+  private followStall(
+    project: Project,
+    tasks: TaskSnapshot[],
+    { mayWork, over }: { mayWork: boolean; over: boolean },
+  ): void {
+    const { projects, inbox, inboxStore, sandboxes, deliveries } = this.deps;
+    const { id, ownerId, sandboxId } = project;
+    const dedupeKey = stalledKey(id);
+    const last = projects.events(id, 1)[0];
+    const sandbox = sandboxId ? sandboxes.state(ownerId, sandboxId) : undefined;
+    const failed = sandbox?.kind === "failed" ? sandbox.error : undefined;
+    const unread = tasks.filter(
+      (t) => t.queuedMessages > 0 || deliveries.isPending(t.taskId),
+    );
+    // One that may still arrive counts before one that waits for the person.
+    const undelivered = unread.find((t) => !t.held) ?? unread[0];
+    const quietSince = Math.max(this.startedAt, Date.parse(last?.at ?? ""));
+    const mayArrive =
+      undelivered &&
+      !undelivered.held &&
+      !failed &&
+      this.now() - quietSince < SILENCE_MS;
+    const goesOn =
+      tasks.some(isBusy) ||
+      this.isWorking(id) ||
+      (mayWork &&
+        (mayArrive ||
+          this.workshop.hasWork(project) ||
+          this.wakes.willRun(project)));
+    const open = inboxStore.open({ projectId: id });
+    // A restart or a failed retry looks like work for a moment, and an item
+    // closed for it could not come back.
+    if (
+      undelivered &&
+      !tasks.some((t) => t.state === "running" || t.state === "blocked") &&
+      (mayWork || over) &&
+      open.some((item) => item.id === `itm_${id}_stalled_${last?.seq}`)
+    ) {
+      return;
+    }
+    if (
+      !last ||
+      !(mayWork || over) ||
+      goesOn ||
+      open.some((item) => item.dedupeKey !== dedupeKey) ||
+      this.hasFinished(id)
+    ) {
+      this.close(project, (item) => item.dedupeKey === dedupeKey);
+      return;
+    }
+    if (open.length > 0) return;
+    const run = projects.eventsOf(id, { kinds: ["attempt"] }).at(-1);
+    const said = run?.data.said;
+    const why = over
+      ? "The budget is spent: raise it to continue."
+      : failed
+        ? `The sandbox doesn't work: ${failed}`
+        : undelivered?.held
+          ? `"${undelivered.title}" was stopped before it read a message. Write to it to have it go on.`
+          : undelivered
+            ? `A message to "${undelivered.title}" can't be delivered.`
+            : undefined;
+    const answered =
+      !why && run?.data.replied && run.seq > projects.lastPersonSeq(id, SPOKEN);
+    const item = projectItem(
+      project,
+      answered
+        ? {
+            id: `itm_${id}_answer_${run.seq}`,
+            kind: "result",
+            dedupeKey,
+            title: `The coordinator answered: ${project.title}`,
+            body: `${said}\n\nNothing is running now.`,
+          }
+        : {
+            id: `itm_${id}_stalled_${last.seq}`,
+            kind: "failure",
+            dedupeKey,
+            title: `Nothing is happening: ${project.title}`,
+            body: [
+              "No session is working and the coordinator isn't waiting for anything.",
+              ...(why ? [why] : []),
+              "Answer to say what to do next, or dismiss this to stop the project.",
+              ...(typeof said === "string"
+                ? [
+                    `The coordinator's last words:\n\n> ${said.replaceAll("\n", "\n> ")}`,
+                  ]
+                : []),
+            ].join("\n\n"),
+          },
+    );
+    if (transaction(() => inboxStore.put(item)) === "created") {
+      inbox.announce(item);
+    }
+  }
+
+  /** The person got a result, and nothing was said or started since. */
+  private hasFinished(projectId: string): boolean {
+    const { projects } = this.deps;
+    const spoke = projects.lastPersonSeq(projectId, SPOKEN);
+    const last = projects
+      .eventsOf(projectId, { kinds: ["message"], after: spoke })
+      .at(-1);
+    return last?.data.finished === true;
+  }
+
+  private close(
+    project: Project,
+    which: Parameters<SupervisorDeps["inbox"]["closeOpen"]>[1],
+  ): void {
+    const { inbox } = this.deps;
+    const closed = transaction(() =>
+      inbox.closeOpen({ projectId: project.id }, which),
+    );
+    for (const item of closed) inbox.changed(item);
+  }
+
+  private async followPullRequest(project: Project): Promise<void> {
+    const { tasks, inboxStore, projects } = this.deps;
+    const { id, sandboxId, branch } = project;
+    const snapshots = () => tasks.snapshots({ projectId: id });
+    const cwd = readRoster(project, this.deps).sessions[0]?.task?.cwd;
+    const turnsOf = (all: TaskSnapshot[]) =>
+      all.reduce((sum, t) => sum + t.turnCount, 0);
+    const before = snapshots();
+    if (!sandboxId || !branch || !cwd) return;
+    if (before.some(isBusy) || this.isWorking(id)) return;
+    const turns = turnsOf(before);
+    const finished = inboxStore
+      .open({ projectId: id })
+      .find((item) => item.dedupeKey === resultKey(id));
+    await this.shared.followPullRequest(project, {
+      sandboxId,
+      cwd,
+      branch,
+      // Looked for again once a turn ended, and for the result.
+      mark: `${turns}:${finished?.id}`,
+      waiting: () => {
+        const all = snapshots();
+        const current = projects.get(id);
+        if (!current || all.some(isBusy) || turnsOf(all) !== turns) return;
+        if (this.isWorking(id)) return;
+        const queued = all.reduce((sum, t) => sum + t.queuedMessages, 0);
+        const pending = readRoster(current, this.deps).sessions.some(
+          (s) => s.pending,
+        );
+        const due =
+          pending ||
+          this.workshop.hasWork(current) ||
+          this.wakes.isDue(current);
+        return queued + Number(due);
+      },
+    });
+  }
+}
+
+/** Also the key of the coordinator's answer, when that is all there is. */
+export const stalledKey = (projectId: string) => `stalled:${projectId}`;
+
+export function baseEvent(
+  projectId: string,
+  head: string,
+  /** It holds the commits of a solo session. */
+  adopted = false,
+) {
+  return {
+    kind: "integration",
+    actor: SUPERVISOR,
+    data: {
+      state: "base",
+      head,
+      ...(adopted && { adopted }),
+      text: "Created the project branch",
+    },
+    key: `base:${projectId}`,
+  } satisfies Partial<ProjectEvent>;
+}
+
+function unstarted({ taskId }: ProjectSession) {
+  return { taskId, turnCount: 0 };
+}

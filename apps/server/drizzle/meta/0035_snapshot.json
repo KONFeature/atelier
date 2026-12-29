@@ -1,7 +1,7 @@
 {
   "version": "6",
   "dialect": "sqlite",
-  "id": "60f04967-fd1b-4c66-8115-07208196f938",
+  "id": "fb1dd777-3aa9-45dc-871a-794cc0e4eaa6",
   "prevId": "ab7adf78-7d07-47de-a176-8b425c6f9442",
   "tables": {
     "api_keys": {
@@ -2505,6 +2505,13 @@
         },
         "branch": {
           "name": "branch",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false,
+          "autoincrement": false
+        },
+        "start_commit": {
+          "name": "start_commit",
           "type": "text",
           "primaryKey": false,
           "notNull": false,

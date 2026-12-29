@@ -33,6 +33,8 @@ export const projects = sqliteTable(
     baseBranch: text("base_branch"),
     /** The project branch, `atelier/<id>/main`; null until coordinated. */
     branch: text("branch"),
+    /** The commit a solo project's session began at; null if unknown. */
+    startCommit: text("start_commit"),
     /** Written by the coordinator, Markdown. */
     brief: text("brief").notNull().default(""),
     plan: text("plan").notNull().default(""),

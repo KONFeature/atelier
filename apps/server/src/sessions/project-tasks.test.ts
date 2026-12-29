@@ -35,6 +35,15 @@ function makeService(
 
 const settle = (ms = 5) => Bun.sleep(ms);
 
+/** For what a timer does: a busy machine is late. */
+async function until(
+  condition: () => boolean | Promise<boolean>,
+  everyMs?: number,
+) {
+  const end = Date.now() + 3_000;
+  while (!(await condition()) && Date.now() < end) await settle(everyMs);
+}
+
 const startInput = (over: Partial<StartTaskInput> = {}): StartTaskInput => ({
   taskId: TASK,
   projectId: "p1",
@@ -219,11 +228,11 @@ describe("recovery", () => {
     expect(after.snapshot(TASK)?.state).toBe("recovering");
 
     fake.state.recovery = "running";
-    await settle(20);
+    await until(() => after.snapshot(TASK)?.state === "running");
     expect(after.snapshot(TASK)?.state).toBe("running");
 
     fake.endRecovered({ lost: true });
-    await settle(20);
+    await until(() => fake.recovered.length === 2);
     expect(fake.recovered).toHaveLength(2);
     fake.endRecovered({ stopReason: "end_turn" });
     await settle();
@@ -239,7 +248,7 @@ describe("recovery", () => {
       fake.toolCallDone("tc");
     }
     expect(after.snapshot(TASK)?.state).toBe("running");
-    await settle(150);
+    await until(() => after.snapshot(TASK)?.state === "failed");
     expect(after.snapshot(TASK)).toMatchObject({
       state: "failed",
       lastError: expect.stringContaining("heard nothing"),
@@ -329,6 +338,21 @@ describe("activity and cost", () => {
     expect(at() > first).toBe(true);
   });
 
+  test.each([
+    ["review", "WORST"],
+    ["build", "LAST"],
+  ] as const)("a long %s report keeps its %s", async (role, kept) => {
+    const fake = makeFake();
+    const service = makeService(fake);
+    await service.start(startInput({ role }));
+    fake.update(chunk(`WORST${"x".repeat(9_000)}LAST`));
+    fake.finish();
+    await settle();
+    const reply = service.snapshot(TASK)?.lastReply ?? "";
+    expect(reply).toHaveLength(8_000);
+    expect(reply.match(/WORST|LAST/g)).toEqual([kept]);
+  });
+
   test("cost is the agent's running total in dollars, else unknown", async () => {
     const { fake, service } = await started();
     const usage = (cost?: { amount: number; currency: string }) =>
@@ -338,6 +362,10 @@ describe("activity and cost", () => {
     expect(service.snapshot(TASK)?.costUsd).toBeNull();
     usage({ amount: 0.5, currency: "USD" });
     usage({ amount: 0.75, currency: "USD" });
+    // The sandbox can't take back what was spent.
+    for (const amount of [0.1, -1000, Number.POSITIVE_INFINITY]) {
+      usage({ amount, currency: "USD" });
+    }
     fake.finish();
     await settle();
     expect(fake.store.get(TASK)?.costUsd).toBe(0.75);
@@ -712,11 +740,28 @@ describe("deliver", () => {
     const { fake, service } = await started();
     await settle();
     await service.deliver(message());
-    service.holdSession(SANDBOX, SESSION);
+    service.holdRunning(SANDBOX, SESSION);
+    // A restart may come before the turn ends.
+    expect(fake.store.get(TASK)?.held).toBe(true);
     fake.finish("cancelled");
     await settle();
     expect(service.snapshot(TASK)).toMatchObject({
       state: "cancelled",
+      queuedMessages: 1,
+    });
+  });
+
+  test("a paused sandbox isn't woken by the queue of the turn it cut", async () => {
+    const { fake, service } = await started();
+    await settle();
+    await service.deliver(message());
+    const [first] = fake.prompts.splice(0);
+    service.holdRunning(SANDBOX);
+    first?.reject(new Error("sandbox paused"));
+    await settle();
+    expect(fake.prompts).toEqual([]);
+    expect(service.snapshot(TASK)).toMatchObject({
+      state: "failed",
       queuedMessages: 1,
     });
   });
@@ -867,7 +912,11 @@ describe("lifetime", () => {
     });
     fake.say("done");
     fake.finish();
-    await settle(60);
+    // Each `get` keeps it in memory for `retainMs` more: leave it time.
+    await until(
+      async () => (await service.get(OWNER, TASK)).turns.length === 0,
+      100,
+    );
     const view = await service.get(OWNER, TASK);
     expect(view.turns).toEqual([]);
     expect(view.turn.reply).toBe("done");

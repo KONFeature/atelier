@@ -145,6 +145,14 @@ Deployment is Recreate: deploy infra-core before applying a
 env changes, then run `deploy.sh`. Both values are read at startup: after a
 rotation in infra-core, roll the server (`deploy.sh rollout`).
 
+### Coordinator model (optional)
+
+The variables of
+[Coordinator model](../../docs/advanced-configuration.md#coordinator-model), as
+keys of a Secret named `atelier-v2-coordinator`. Without it, projects run with a
+single session and no coordinator. Apply `50-deployment.yaml` by hand once, and
+roll the server after a change.
+
 ## Config rule
 
 `30-config.yaml` holds infrastructure keys only: domains, namespaces, auth

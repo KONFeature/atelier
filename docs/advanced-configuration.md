@@ -164,9 +164,26 @@ A config file that still sets a removed key fails at startup. Delete it. Removed
 | `MIGRATIONS_DIR` | Drizzle migrations folder (set in the image) |
 | `ATELIER_SEEDS_DIR` | Base-image seed contexts (set in the image) |
 | `LOG_LEVEL` | Pino log level |
+| `ATELIER_COORDINATOR_*` | The model of coordinated projects, see [Coordinator model](#coordinator-model) |
 
 In production the server also writes `DATA_DIR/logs/server.log`, rotated at
 20 MiB with two older files kept.
+
+## Coordinator model
+
+Coordinated projects need a model that the server calls itself. It is set by
+environment variables only: not in the config file, not in the console, and
+not as an org secret (any member's sandbox could read one). With none of them
+set, coordinated mode is off. Setting only some of the first four fails at
+startup.
+
+| Variable | Value |
+|----------|-------|
+| `ATELIER_COORDINATOR_BASE_URL` | API base URL. Without `/v1` for `anthropic-messages`, with it for the OpenAI types |
+| `ATELIER_COORDINATOR_API` | `anthropic-messages`, `openai-completions` or `openai-responses` |
+| `ATELIER_COORDINATOR_MODEL` | Model id |
+| `ATELIER_COORDINATOR_API_KEY` | API key |
+| `ATELIER_COORDINATOR_PRICE_INPUT`, `_OUTPUT`, `_CACHE_READ`, `_CACHE_WRITE` | Optional, all four or none: dollars per million tokens. Without them the cost of a run is unknown and doesn't count towards a budget |
 
 ## MCP access
 

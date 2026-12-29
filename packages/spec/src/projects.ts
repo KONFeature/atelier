@@ -13,6 +13,8 @@ export const PROJECT_LIMITS = {
   checks: 10,
   commandChars: 1_000,
   parallelSessions: 3,
+  /** Over the life of a project. */
+  sessions: 50,
   /** Shortest time between two runs of a mission. */
   missionMinMinutes: 15,
   missionMaxAttempts: 100,
@@ -133,6 +135,8 @@ export interface InboxDetails {
   options?: { id: string; label: string; recommended?: boolean }[];
   /** `review` of a brief: the commands approving it puts in force. */
   proposedChecks?: ProjectChecks;
+  /** `review` of a brief: a person approved an earlier one. */
+  replacesApproved?: boolean;
   branch?: string;
   headSha?: string;
   diffStat?: string;
@@ -271,7 +275,11 @@ export interface ProjectSessionView {
     | "merged"
     | "conflict"
     | "check_failed"
+    /** Nothing to merge: no commits, uncommitted changes, or another branch. */
+    | "uncommitted"
     | "environment";
+  /** Its work isn't merged, and won't be by itself. */
+  givenUp?: boolean;
   lastReply: string;
   error?: string;
   /** Messages the agent hasn't got yet. */

@@ -8,7 +8,7 @@ import type {
   ProjectLifecycle,
   ProjectMode,
 } from "@atelier/spec";
-import { and, desc, eq, gt, inArray, isNotNull } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNotNull, max, sql } from "drizzle-orm";
 import { getDatabase } from "../shared/lib/db.ts";
 import {
   inboxItems,
@@ -200,6 +200,42 @@ export class ProjectStore {
       .map(toEvent);
   }
 
+  /** Oldest first. */
+  eventsOf(
+    projectId: string,
+    { kinds, after = 0 }: { kinds?: ProjectEventKind[]; after?: number },
+  ): ProjectEvent[] {
+    return getDatabase()
+      .select()
+      .from(projectEvents)
+      .where(
+        and(
+          eq(projectEvents.projectId, projectId),
+          gt(projectEvents.seq, after),
+          kinds ? inArray(projectEvents.kind, kinds) : undefined,
+        ),
+      )
+      .orderBy(projectEvents.seq)
+      .all()
+      .map(toEvent);
+  }
+
+  /** The last event a person caused, of any kind or of `kinds`. */
+  lastPersonSeq(projectId: string, kinds?: ProjectEventKind[]): number {
+    const row = getDatabase()
+      .select({ seq: max(projectEvents.seq) })
+      .from(projectEvents)
+      .where(
+        and(
+          eq(projectEvents.projectId, projectId),
+          sql`json_extract(${projectEvents.actor}, '$.kind') = 'user'`,
+          kinds ? inArray(projectEvents.kind, kinds) : undefined,
+        ),
+      )
+      .get();
+    return row?.seq ?? 0;
+  }
+
   messagesSince(since: string): ProjectEvent[] {
     return getDatabase()
       .select()
@@ -220,7 +256,8 @@ export class ProjectStore {
       .where(
         and(
           eq(projectEvents.projectId, projectId),
-          inArray(projectEvents.kind, ["message", "decision"]),
+          inArray(projectEvents.kind, ["message", "decision", "approved"]),
+          sql`json_extract(${projectEvents.actor}, '$.kind') = 'user'`,
           gt(projectEvents.at, since),
         ),
       )

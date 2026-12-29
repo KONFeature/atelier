@@ -11,7 +11,9 @@ import {
   encryptSecretValueSync,
 } from "../control/modules/secret/crypto.ts";
 import {
+  createCoordinator,
   createProjectsContainer,
+  ProjectIntegration,
   type ProjectsContainer,
   PullRequests,
   PushService,
@@ -37,7 +39,7 @@ import {
   SessionService,
   TerminalService,
 } from "../sessions/index.ts";
-import { isAuthBypassed } from "../shared/lib/config.ts";
+import { config, isAuthBypassed } from "../shared/lib/config.ts";
 import {
   bindRuntimeConfig,
   registryUrl,
@@ -48,6 +50,9 @@ import { ToolboxOps } from "./app/toolbox-ops.ts";
 import { WarmPools } from "./app/warm-pools.ts";
 import { GitCredentialRefresher } from "./git-credential-refresh.ts";
 import { IdleReaper } from "./idle-reaper.ts";
+
+/** How often a command says that its sandbox is in use. */
+const EXEC_TOUCH_MS = 60_000;
 
 export function createServerContainer() {
   const control = createControlContainer();
@@ -154,6 +159,10 @@ export function createServerContainer() {
     toolboxes: toolboxOps,
     idle,
     warmPools,
+    onPause: (id, userId) => {
+      tasks.holdRunning(id);
+      projects.projects.sandboxPaused(id, userId);
+    },
   });
   const images = new ImageBuilderService({
     store: imageStore,
@@ -203,6 +212,16 @@ export function createServerContainer() {
       (id, request) => runtime.exec(id, request),
       new GitHubPullRequests(control.gitCredentials),
     ),
+    integration: new ProjectIntegration(async (id, request) => {
+      // Checks can outlast the idle delay.
+      const touch = setInterval(() => runtime.touch(id, "api"), EXEC_TOUCH_MS);
+      try {
+        return await runtime.exec(id, request);
+      } finally {
+        clearInterval(touch);
+      }
+    }),
+    coordinator: config.coordinator && createCoordinator(config.coordinator),
     inOrg,
     userName: (id) => control.userService.getById(id)?.username ?? id,
     notify: (userIds, payload) => push.notify(userIds, payload),

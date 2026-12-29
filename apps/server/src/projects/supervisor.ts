@@ -7,10 +7,16 @@
 import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
 import { SandboxError } from "../shared/errors.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
+import {
+  type CoordinatedDeps,
+  CoordinatedProjects,
+  stalledKey,
+} from "./coordinated.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import { type InboxService, turnItemId } from "./inbox.service.ts";
 import type { InboxStore, NewItem } from "./inbox.store.ts";
+import { resultKey } from "./items.ts";
 import { KeyedRunner } from "./keyed-runner.ts";
 import { attachmentPath, sessionPrompt } from "./launch.ts";
 import {
@@ -18,6 +24,7 @@ import {
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
+import { firstExplorePrompt } from "./prompts.ts";
 import type { PullRequests } from "./pull-requests.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
@@ -47,18 +54,32 @@ export interface SupervisorDeps {
   now?: () => number;
 }
 
+/** The work a pull request is followed for. */
+interface PullRequestSource {
+  taskId?: string;
+  sandboxId: string;
+  cwd: string;
+  branch?: string;
+  /** Looked for again when it changes: a command keeps the sandbox awake. */
+  mark: string;
+  /** What it still has to hear; undefined while it works or once it went on. */
+  waiting: () => number | undefined;
+}
+
 export class Supervisor {
+  readonly coordinated: CoordinatedProjects;
   private readonly runner = new KeyedRunner();
   private readonly now: () => number;
   /** When a project's launch began to fail. */
   private readonly failingSince = new Map<string, number>();
-  /** The last pull request read, and the turn it was last looked for. */
-  private readonly polled = new Map<string, { at: number; turn: number }>();
+  /** The last pull request read, and what it was last looked for after. */
+  private readonly polled = new Map<string, { at: number; mark: string }>();
   /** The session state last announced, so a stream of updates isn't. */
   private readonly announced = new Map<string, string>();
 
-  constructor(private readonly deps: SupervisorDeps) {
+  constructor(private readonly deps: CoordinatedDeps) {
     this.now = deps.now ?? Date.now;
+    this.coordinated = new CoordinatedProjects(deps, this);
   }
 
   /** Call once, when the sandboxes are reconciled. */
@@ -114,10 +135,14 @@ export class Supervisor {
     return this.runner.exclusive(projectId, fn);
   }
 
-  /** Resolves once every step and delivery under way is done. */
+  /** Resolves once every step, delivery, merge and run under way is done. */
   async settled(): Promise<void> {
-    await this.deps.deliveries.settled();
-    await this.runner.settled();
+    do {
+      await this.deps.deliveries.settled();
+      await this.runner.settled();
+      await this.coordinated.settled();
+      // What just ended may have started a step or a delivery.
+    } while (this.runner.isBusy || this.deps.deliveries.isBusy);
   }
 
   private taskChanged(taskId: string): void {
@@ -145,6 +170,7 @@ export class Supervisor {
       this.announced.delete(projectId);
       return;
     }
+    if (project.mode === "coordinated") return this.coordinated.step(project);
     const taskId = projects.soloTaskId(projectId);
     const task = tasks.snapshot(taskId);
     const active = project.lifecycle === "active";
@@ -181,15 +207,28 @@ export class Supervisor {
     }
     const current = tasks.snapshot(taskId) ?? task;
     inbox.sync(current, project);
-    this.announce(project, current);
+    const { state, turnCount, costUsd, queuedMessages } = current;
+    this.announce(project, [state, turnCount, costUsd, queuedMessages]);
     if (active && !isBusy(current)) {
-      await this.followPullRequest(project, current);
+      const { sandboxId, cwd, result } = current;
+      await this.followPullRequest(project, {
+        taskId,
+        sandboxId,
+        cwd,
+        branch: result?.branch,
+        mark: String(turnCount),
+        waiting: () => {
+          const now = tasks.snapshot(taskId);
+          if (!now || isBusy(now) || now.turnCount !== turnCount) return;
+          return now.queuedMessages;
+        },
+      });
     }
   }
 
   // ── launch ───────────────────────────────────────────────────────────────
 
-  private async launch(project: Project, taskId: string): Promise<void> {
+  async launch(project: Project, taskId: string): Promise<void> {
     try {
       await this.tryLaunch(project, taskId);
       this.failingSince.delete(project.id);
@@ -251,6 +290,18 @@ export class Supervisor {
     );
     projects.dropAttachmentContent(id);
     const cwd = await sandboxes.cwd(sandboxId, project);
+    const coordinated = project.mode === "coordinated";
+    const repo = { sandboxId, projectId: id, repoDir: cwd };
+    if (coordinated && !project.branch) {
+      await this.coordinated.openBranch(project, repo);
+    }
+    if (!coordinated && project.repoUrl && !project.startCommit) {
+      // Once an agent works there, its git can say anything.
+      const read = await this.deps.integration.checkoutHead(repo);
+      if (read.outcome === "ready") {
+        projects.update(id, { startCommit: read.head });
+      }
+    }
     // Both may have changed while the sandbox came up.
     if (projects.get(id)?.lifecycle !== "active" || !checkOwner()) return;
     await tasks.start({
@@ -258,10 +309,13 @@ export class Supervisor {
       projectId: id,
       ownerId,
       sandboxId,
-      role: "solo",
+      role: coordinated ? "explore" : "solo",
       cwd,
       title: project.title,
-      prompt: sessionPrompt(project.prompt, attachments),
+      prompt: sessionPrompt(
+        coordinated ? firstExplorePrompt(project.prompt) : project.prompt,
+        attachments,
+      ),
     });
     // The next step sees the session, and cancels it if someone stopped the
     // project meanwhile.
@@ -269,13 +323,14 @@ export class Supervisor {
   }
 
   /** The project can't go on. `task` names the item it leaves. */
-  private fail(
+  fail(
     project: Project,
     task: Pick<TaskSnapshot, "taskId" | "turnCount">,
     error: string,
   ): void {
     const { projects, inboxStore, inbox, hints } = this.deps;
     this.failingSince.delete(project.id);
+    this.coordinated.abort(project.id);
     const item = this.failureItem(project, task, project.title, error);
     const { closed, created } = transaction(() => {
       if (
@@ -349,25 +404,25 @@ export class Supervisor {
 
   // ── pull request ─────────────────────────────────────────────────────────
 
-  private async followPullRequest(
+  async followPullRequest(
     project: Project,
-    task: TaskSnapshot,
+    source: PullRequestSource,
   ): Promise<void> {
-    const { tasks, projects, inboxStore, inbox, sandboxes } = this.deps;
+    const { projects, inboxStore, inbox, sandboxes } = this.deps;
     const { pullRequests, hints, inOrg } = this.deps;
     const { id, ownerId, repoUrl } = project;
-    const branch = task.result?.branch;
+    const { taskId, sandboxId, cwd, branch, mark } = source;
     if (!repoUrl || !inOrg(project.orgId, ownerId)) return;
     const last = this.polled.get(id);
-    const newTurn = last?.turn !== task.turnCount;
+    const newTurn = last?.mark !== mark;
     if (last && !newTurn && this.now() - last.at < PULL_REQUEST_POLL_MS) return;
-    this.polled.set(id, { at: this.now(), turn: task.turnCount });
+    this.polled.set(id, { at: this.now(), mark });
     let url = project.prUrl;
     // Once per turn: a command in the sandbox keeps it awake.
-    if (newTurn && branch && sandboxes.isRunning(task.sandboxId)) {
+    if (newTurn && branch && sandboxes.isRunning(sandboxId)) {
       const found = await pullRequests.find({
-        sandboxId: task.sandboxId,
-        cwd: task.cwd,
+        sandboxId,
+        cwd,
         repoUrl,
         branch,
       });
@@ -378,7 +433,7 @@ export class Supervisor {
           projects.addEvent(id, {
             kind: "pull_request",
             actor: SUPERVISOR,
-            taskId: task.taskId,
+            taskId,
             data: { url: found.url, state: "open" },
             key: `pr:${id}:${found.url}`,
           });
@@ -390,12 +445,11 @@ export class Supervisor {
     if (!read) return;
     const { mergedAt, ...pull } = read;
     // A message may have started a turn during these calls.
-    const current = tasks.snapshot(task.taskId);
-    if (!current || isBusy(current) || current.turnCount !== task.turnCount) {
-      return;
-    }
-    const item = inboxStore.get(turnItemId(task, "result"));
-    if (item?.status === "open") {
+    const waiting = source.waiting();
+    if (waiting === undefined) return;
+    const open = inboxStore.open({ projectId: id });
+    const item = open.find((i) => i.dedupeKey === resultKey(id));
+    if (item) {
       const details = { ...item.details, pullRequest: pull };
       if (inboxStore.put({ ...item, details }) !== "unchanged") {
         inbox.changed(item);
@@ -406,21 +460,19 @@ export class Supervisor {
       pull.state === "merged" &&
       mergedAt !== null &&
       Date.parse(mergedAt) > Date.parse(project.createdAt);
-    const asking = inboxStore
-      .open({ projectId: id })
-      .some((open) => open.kind === "question");
-    if (!counts || asking || current.queuedMessages > 0) return;
-    const wentOn = projects.instructedSince(
-      id,
-      new Date(mergedAt).toISOString(),
+    const asking = open.some(
+      (i) => i.kind === "question" || i.kind === "review",
     );
+    if (!counts || asking || waiting > 0) return;
+    const at = new Date(mergedAt).toISOString();
+    const wentOn = projects.instructedSince(id, at);
     // Once per pull request: a project may go on after its merge.
     const closed = transaction(() => {
       const merged =
         projects.addEvent(id, {
           kind: "pull_request",
           actor: SUPERVISOR,
-          taskId: task.taskId,
+          taskId,
           data: { url: pull.url, state: "merged" },
           key: `merged:${id}:${pull.url}`,
         }) &&
@@ -429,7 +481,11 @@ export class Supervisor {
       if (!merged) return undefined;
       return inbox.closeOpen(
         { projectId: id },
-        (open) => open.kind === "result",
+        // One made after the merge hasn't been seen.
+        (open) =>
+          open.kind === "result"
+            ? open.createdAt <= at
+            : open.dedupeKey === stalledKey(id),
       );
     });
     if (!closed) return;
@@ -437,13 +493,8 @@ export class Supervisor {
     hints.emit("projects", project);
   }
 
-  private announce(project: Project, task: TaskSnapshot): void {
-    const now = JSON.stringify([
-      task.state,
-      task.turnCount,
-      task.costUsd,
-      task.queuedMessages,
-    ]);
+  announce(project: Project, state: unknown[]): void {
+    const now = JSON.stringify(state);
     if (this.announced.get(project.id) === now) return;
     this.announced.set(project.id, now);
     this.deps.hints.emit("projects", project);

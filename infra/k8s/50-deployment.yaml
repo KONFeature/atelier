@@ -68,6 +68,11 @@ spec:
             # NodePort Service (60-service.yaml).
             - name: ssh
               containerPort: 2222
+          envFrom:
+            # ATELIER_COORDINATOR_*: without it, projects have no coordinator.
+            - secretRef:
+                name: atelier-v2-coordinator
+                optional: true
           env:
             - name: ATELIER_SERVER_MODE
               value: production

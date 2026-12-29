@@ -30,6 +30,10 @@ export class KeyedRunner {
     return run;
   }
 
+  get isBusy(): boolean {
+    return this.tails.size > 0;
+  }
+
   /** Resolves once nothing runs. */
   async settled(): Promise<void> {
     while (this.tails.size > 0) await Promise.all(this.tails.values());

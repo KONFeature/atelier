@@ -15,6 +15,7 @@ const COMMAND_TIMEOUT_MS = 600_000;
 const GIT_OUTPUT_BYTES = 256 * 1024;
 const OUTPUT_CHARS = 4_000;
 const MAX_FILES = 50;
+const FILE_NAME_CHARS = 200;
 const OID = /^[0-9a-f]{40,64}$/;
 
 /** What counts as a test file, as git pathspecs. */
@@ -86,7 +87,8 @@ export interface CheckFailure {
 
 export type BuilderState =
   | { outcome: "ready"; head: string; commits: number }
-  | { outcome: "no_commits"; head: string }
+  /** `merge`: the last merge of its work on the project branch. */
+  | { outcome: "no_commits"; head: string; merge?: string }
   | { outcome: "dirty"; files: string[] }
   /** The agent left its branch, or is in the middle of a rebase. */
   | { outcome: "wrong_branch" };
@@ -125,8 +127,13 @@ function tail(text: string): string {
   );
 }
 
+/** For people and agents to read: a long name keeps only its end. */
+function fileName(name: string): string {
+  return tail(name).slice(-FILE_NAME_CHARS);
+}
+
 function fileList(names: string[]): string[] {
-  return names.filter(Boolean).slice(0, MAX_FILES).map(tail);
+  return names.filter(Boolean).slice(0, MAX_FILES).map(fileName);
 }
 
 function oid(value: string | undefined, step: string): string {
@@ -152,6 +159,9 @@ async function attempt<T>(
   }
 }
 
+/** `ProjectIntegration` without its private parts, for test doubles. */
+export type Integration = Pick<ProjectIntegration, keyof ProjectIntegration>;
+
 /** One call at a time per project: the caller serialises. */
 export class ProjectIntegration {
   constructor(
@@ -174,6 +184,46 @@ fi
 git rev-parse --verify ${ref}`,
       );
       return { outcome: "ready" as const, head: oid(stdout.trim(), step) };
+    });
+  }
+
+  /** The commit the main checkout is at. */
+  checkoutHead(repo: ProjectRepo) {
+    return attempt(async () => {
+      const step = "read checkout";
+      const { stdout } = await this.git(
+        repo,
+        step,
+        "git rev-parse --verify 'HEAD^{commit}'",
+      );
+      return { outcome: "ready" as const, head: oid(stdout.trim(), step) };
+    });
+  }
+
+  /** Points the project branch at the main checkout's `HEAD`, for a project
+   * nobody has built on yet. Refused while it has uncommitted changes. */
+  adoptCheckout(repo: ProjectRepo) {
+    return attempt(async () => {
+      const step = "adopt checkout";
+      const { stdout } = await this.git(
+        repo,
+        step,
+        `head=$(git rev-parse --verify 'HEAD^{commit}')
+printf '%s\\0' "$head"
+git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
+      );
+      const [headLine, ...changes] = stdout.split("\0");
+      const head = oid(headLine, step);
+      if (changes.some(Boolean)) {
+        const files = fileList(changes.map((line) => line.slice(3)));
+        return { outcome: "dirty" as const, files };
+      }
+      await this.git(
+        repo,
+        step,
+        `git update-ref ${quote(projectRef(repo))} ${head}`,
+      );
+      return { outcome: "ready" as const, head };
     });
   }
 
@@ -223,11 +273,13 @@ git worktree add -f -f -- ${dir} ${quote(branch)}`,
         `at=$(git symbolic-ref -q HEAD || true)
 head=$(git rev-parse --verify ${quote(ref)})
 ahead=$(git rev-list --count ${quote(`${projectRef(repo)}..${ref}`)})
-printf '%s\\0' "$at" "$head" "$ahead"
+merge=
+[ "$ahead" != 0 ] || merge=$(${lastMerge(repo, builder)})
+printf '%s\\0' "$at" "$head" "$ahead" "$merge"
 git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
         this.worktree(repo, builder),
       );
-      const [at, head, ahead, ...changes] = stdout.split("\0");
+      const [at, head, ahead, merge, ...changes] = stdout.split("\0");
       if (at !== ref) return { outcome: "wrong_branch" };
       if (changes.some(Boolean)) {
         const files = fileList(changes.map((line) => line.slice(3)));
@@ -236,7 +288,11 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
       const commits = Number(ahead);
       return commits > 0
         ? { outcome: "ready", head: oid(head, step), commits }
-        : { outcome: "no_commits", head: oid(head, step) };
+        : {
+            outcome: "no_commits",
+            head: oid(head, step),
+            ...(merge && { merge: oid(merge, step) }),
+          };
     });
   }
 
@@ -257,7 +313,8 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
   }
 
   /** Merges the builder's commits, checks the result, then moves the project
-   * branch. Work that is already in answers `merged` again. */
+   * branch. Work that is already in answers `merged` again, with the merge
+   * that brought it. */
   integrate(
     repo: ProjectRepo,
     builder: number,
@@ -273,8 +330,11 @@ head=$(git rev-parse --verify ${quote(builderRef(repo, builder))})
 before=
 if git merge-base --is-ancestor "$head" "$main"; then
   before=$main
-  if [ "$(git rev-parse --verify --quiet "$main^2" || true)" = "$head" ]; then
-    before=$(git rev-parse --verify "$main^1")
+  merge=$(${lastMerge(repo, builder)})
+  if [ -n "$merge" ]; then
+    main=$merge
+    before=$(git rev-parse --verify "$merge^1")
+    head=$(git rev-parse --verify "$merge^2")
   fi
 fi
 printf '%s\\n' "$main" "$head" "$before"`,
@@ -328,7 +388,10 @@ printf '%s\\n' "$main" "$head" "$before"`,
       await this.git(
         repo,
         "move project branch",
-        `git update-ref -m ${quote(mergeSubject(repo, builder))} ${project} ${merged} ${main}`,
+        // A session may have checked it out: its files stay where they are.
+        // The old value, or HEAD would leave a commit made meanwhile.
+        `[ "$(git symbolic-ref -q HEAD || true)" != ${project} ] || git update-ref --no-deref HEAD ${main} ${main}
+git update-ref -m ${quote(mergeSubject(repo, builder))} ${project} ${merged} ${main}`,
       );
       return { outcome: "merged", head: merged, foreignTests };
     });
@@ -462,7 +525,7 @@ git log --first-parent --diff-merges=first-parent --no-show-signature --no-color
     }
     return [...found]
       .slice(0, MAX_FILES)
-      .map(([file, owner]) => ({ file: tail(file), builder: owner }));
+      .map(([file, owner]) => ({ file: fileName(file), builder: owner }));
   }
 
   private async setup(repo: ProjectRepo, cwd: string, command: string) {
@@ -556,18 +619,29 @@ function projectId(repo: ProjectRepo): string {
   return repo.projectId;
 }
 
+/** The branches of a project: `main`, and one per builder number. */
+export function branchName(projectId: string, name: number | "main"): string {
+  return `atelier/${projectId}/${name}`;
+}
+
 function projectRef(repo: ProjectRepo): string {
-  return `refs/heads/atelier/${projectId(repo)}/main`;
+  return `refs/heads/${branchName(projectId(repo), "main")}`;
 }
 
 function builderRef(repo: ProjectRepo, builder: number): string {
   if (!Number.isSafeInteger(builder) || builder < 1) {
     throw new Error("Invalid builder number");
   }
-  return `refs/heads/atelier/${projectId(repo)}/${builder}`;
+  return `refs/heads/${branchName(projectId(repo), builder)}`;
 }
 
 /** Also how a merge is found again in the history of the project branch. */
 function mergeSubject(repo: ProjectRepo, builder: number | ""): string {
   return `Merge atelier/${projectId(repo)}/${builder}`;
+}
+
+/** The command that prints the last merge of a builder, or nothing. */
+function lastMerge(repo: ProjectRepo, builder: number): string {
+  const subject = quote(`^${mergeSubject(repo, builder)}$`);
+  return `git log -1 --first-parent --merges --no-show-signature --no-color --format=%H -E --grep=${subject} ${quote(projectRef(repo))} --`;
 }

@@ -85,6 +85,7 @@ CREATE TABLE `projects` (
 	`repo_url` text,
 	`base_branch` text,
 	`branch` text,
+	`start_commit` text,
 	`brief` text DEFAULT '' NOT NULL,
 	`plan` text DEFAULT '' NOT NULL,
 	`checks` text,

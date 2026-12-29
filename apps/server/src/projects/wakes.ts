@@ -1,0 +1,314 @@
+/**
+ * Runs the coordinator: when something it has not seen happened, one run at a
+ * time per project. A run a crash cut short moved no cursor, so it starts
+ * again with the same events.
+ */
+import type { ProjectTasks } from "../sessions/index.ts";
+import { createChildLogger } from "../shared/lib/logger.ts";
+import type {
+  CoordinatorActions,
+  CoordinatorContext,
+  CoordinatorRun,
+  RunCoordinator,
+} from "./coordinator/contract.ts";
+import type { InboxService } from "./inbox.service.ts";
+import type { InboxStore } from "./inbox.store.ts";
+import { brokenChecksId, projectItem } from "./items.ts";
+import {
+  type Project,
+  type ProjectEvent,
+  type ProjectStore,
+  transaction,
+} from "./project.store.ts";
+import { checksOf, integrationView, readRoster } from "./roster.ts";
+import { spent } from "./status.ts";
+
+const log = createChildLogger("coordinator-wakes");
+
+/** Runs in a row without a word from a person. */
+const MAX_RUNS = 40;
+const MAX_ERRORS = 3;
+const RETRY_MS = 30_000;
+const CONTEXT_EVENTS = 400;
+const ERROR_CHARS = 1_000;
+const SAID_CHARS = 4_000;
+
+export interface WakesDeps {
+  tasks: ProjectTasks;
+  projects: ProjectStore;
+  inboxStore: InboxStore;
+  inbox: InboxService;
+  coordinator?: RunCoordinator;
+  /** Bound to one project, and to what the run saw: `since`. */
+  actions: (
+    projectId: string,
+    since: number,
+    signal: AbortSignal,
+  ) => CoordinatorActions;
+  merging: (projectId: string) => string | undefined;
+  wake: (projectId: string) => Promise<void>;
+  now: () => number;
+}
+
+/** Whether the coordinator has to hear of it. */
+function wakes({ kind, actor, taskId, data }: ProjectEvent): boolean {
+  if (actor.kind === "coordinator") return false;
+  // The merge of a build wakes it, with more to say.
+  if (kind === "session_ended") return !data.mergeFollows;
+  if (kind === "integration") {
+    return (
+      data.state === "merged" ||
+      data.givenUp === true ||
+      (data.state === "checked" && data.reason === "requested")
+    );
+  }
+  return (
+    actor.kind === "user" &&
+    (kind === "decision" ||
+      kind === "approved" ||
+      (kind === "message" && taskId === null))
+  );
+}
+
+export class Wakes {
+  private readonly runs = new Map<
+    string,
+    { abort: AbortController; done: Promise<void> }
+  >();
+  /** After an error, until when nothing is tried, unless a person speaks. */
+  private readonly paused = new Map<
+    string,
+    { until: number; person: number }
+  >();
+
+  constructor(private readonly deps: WakesDeps) {}
+
+  isRunning(projectId: string): boolean {
+    return this.runs.has(projectId);
+  }
+
+  /** Something it has not seen waits for it. */
+  isDue(project: Project): boolean {
+    return this.deps.projects
+      .eventsOf(project.id, { after: project.coordinatorCursor })
+      .some(wakes);
+  }
+
+  /** It is due and will run, now or after a pause. */
+  willRun(project: Project): boolean {
+    if (!this.deps.coordinator || !this.isDue(project)) return false;
+    const person = this.deps.projects.lastPersonSeq(project.id);
+    const attempts = this.attemptsSince(project.id, person);
+    return attempts.length < MAX_RUNS && errorsAtEnd(attempts) < MAX_ERRORS;
+  }
+
+  abort(projectId: string): void {
+    this.runs.get(projectId)?.abort.abort();
+  }
+
+  async settled(): Promise<void> {
+    await Promise.all([...this.runs.values()].map((run) => run.done));
+  }
+
+  /** The caller checked that the project may work. */
+  kick(project: Project): void {
+    const { projects, coordinator } = this.deps;
+    const { id } = project;
+    if (!coordinator || this.runs.has(id) || !this.isDue(project)) return;
+    const person = projects.lastPersonSeq(id);
+    const paused = this.paused.get(id);
+    if (paused?.person === person && paused.until > this.deps.now()) return;
+    const attempts = this.attemptsSince(id, person);
+    if (errorsAtEnd(attempts) >= MAX_ERRORS) return;
+    if (attempts.length >= MAX_RUNS) {
+      this.askToGoOn(project, person);
+      return;
+    }
+    const abort = new AbortController();
+    // Not before it is in `runs`, where Stop finds it.
+    const done = Promise.resolve()
+      .then(() => this.run(id, coordinator, abort.signal))
+      .catch((err) => {
+        log.error({ projectId: id, err }, "Coordinator run not recorded");
+        this.pause(id, person, 1);
+      })
+      .then(() => {
+        this.runs.delete(id);
+        void this.deps.wake(id);
+      });
+    this.runs.set(id, { abort, done });
+  }
+
+  private attemptsSince(projectId: string, seq: number): ProjectEvent[] {
+    return this.deps.projects.eventsOf(projectId, {
+      kinds: ["attempt"],
+      after: seq,
+    });
+  }
+
+  private pause(id: string, person: number, errors: number): void {
+    const until = this.deps.now() + RETRY_MS * 4 ** (errors - 1);
+    this.paused.set(id, { until, person });
+  }
+
+  private async run(
+    id: string,
+    coordinator: RunCoordinator,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const { projects, actions } = this.deps;
+    const project = projects.get(id);
+    if (!project || signal.aborted) return;
+    const events = projects.events(id, CONTEXT_EVENTS);
+    const seen = events.at(-1)?.seq ?? project.coordinatorCursor;
+    const context = this.context(
+      project,
+      events.filter((e) => e.kind !== "attempt"),
+    );
+    this.closeOwnItems(id);
+    let result: CoordinatorRun;
+    try {
+      result = await coordinator(context, actions(id, seen, signal), signal);
+    } catch (err) {
+      result = { outcome: "error", costUsd: null, error: String(err) };
+    }
+    // What it returned after Stop doesn't count as having dealt with events.
+    const outcome = signal.aborted ? "aborted" : result.outcome;
+    const failed = outcome === "error" || outcome === "turn_cap";
+    const error = failed
+      ? (result.error ?? "The run took too many turns.").slice(0, ERROR_CHARS)
+      : undefined;
+    const said =
+      outcome === "stopped" ? result.said?.trim().slice(0, SAID_CHARS) : "";
+    const replied =
+      Boolean(said) &&
+      events.some(
+        (e) =>
+          e.seq > project.coordinatorCursor &&
+          e.actor.kind === "user" &&
+          wakes(e),
+      );
+    const item = transaction(() => {
+      const current = projects.get(id);
+      if (!current) return undefined;
+      projects.update(id, {
+        coordinatorCostUsd: current.coordinatorCostUsd + (result.costUsd ?? 0),
+        ...((outcome === "ended" || outcome === "stopped") && {
+          coordinatorCursor: seen,
+        }),
+      });
+      if (replied) {
+        projects.addEvent(id, {
+          kind: "message",
+          actor: { kind: "coordinator" },
+          data: { text: said, reply: true },
+        });
+      }
+      projects.addEvent(id, {
+        kind: "attempt",
+        actor: { kind: "coordinator" },
+        data: {
+          outcome,
+          costUsd: result.costUsd,
+          ...(error && { error }),
+          ...(said && { said }),
+          ...(replied && { replied }),
+        },
+      });
+      if (!failed) return undefined;
+      const person = projects.lastPersonSeq(id);
+      const errors = errorsAtEnd(this.attemptsSince(id, person));
+      this.pause(id, person, errors);
+      if (errors < MAX_ERRORS) return undefined;
+      const failure = projectItem(current, {
+        id: `itm_${id}_errors_${person}`,
+        kind: "failure",
+        dedupeKey: `errors:${id}`,
+        title: `The coordinator failed: ${current.title}`,
+        body: `It failed ${errors} times in a row and stopped. Answer to try again.\n\n${error}`,
+      });
+      return this.deps.inboxStore.put(failure) === "created"
+        ? failure
+        : undefined;
+    });
+    if (item) this.deps.inbox.announce(item);
+  }
+
+  private context(
+    project: Project,
+    events: ProjectEvent[],
+  ): CoordinatorContext {
+    const { tasks, inboxStore, merging } = this.deps;
+    const { id } = project;
+    const { sessions } = readRoster(project, this.deps);
+    return {
+      prompt: project.prompt,
+      brief: project.brief,
+      plan: project.plan,
+      phase: (project.phase ?? "explore") as CoordinatorContext["phase"],
+      approved: project.approvedAt !== null,
+      ...(project.checks && { checks: checksOf(project) }),
+      events,
+      cursor: project.coordinatorCursor,
+      sessions: sessions.map((s) => {
+        const integration = integrationView(s, merging(id));
+        const last = s.integrations.at(-1);
+        return {
+          sessionId: s.taskId,
+          role: s.role,
+          title: s.title,
+          state: s.state,
+          ...(integration && {
+            integration:
+              last?.givenUp && last.state === integration
+                ? `${integration}, given up`
+                : integration,
+          }),
+          lastReply: s.task?.lastReply ?? s.error ?? "",
+        };
+      }),
+      waitingOn: inboxStore
+        .open({ projectId: id })
+        .filter((item) => item.kind !== "result")
+        .map((item) => item.title),
+      budgetUsd: project.budgetUsd,
+      spentUsd: spent(project, tasks.snapshots({ projectId: id })),
+    };
+  }
+
+  private askToGoOn(project: Project, person: number): void {
+    const item = projectItem(project, {
+      id: `itm_${project.id}_runs_${person}`,
+      kind: "failure",
+      dedupeKey: `runs:${project.id}`,
+      title: `Still going: ${project.title}`,
+      body: `The coordinator ran ${MAX_RUNS} times without a word from you, so it stopped. Answer to let it go on, or tell it what to change.`,
+    });
+    if (transaction(() => this.deps.inboxStore.put(item)) === "created") {
+      this.deps.inbox.announce(item);
+    }
+  }
+
+  /** It runs again, so nothing is left to say about why it had stopped. */
+  private closeOwnItems(projectId: string): void {
+    const { inbox, projects } = this.deps;
+    const checks = brokenChecksId(projectId, projects.lastPersonSeq(projectId));
+    const closed = transaction(() =>
+      inbox.closeOpen(
+        { projectId },
+        (item) =>
+          /^(errors|runs):/.test(item.dedupeKey) ||
+          // A person spoke since: `finish` may ask for the checks again.
+          (item.dedupeKey === `checks:${projectId}` && item.id !== checks),
+      ),
+    );
+    for (const item of closed) inbox.changed(item);
+  }
+}
+
+function errorsAtEnd(attempts: ProjectEvent[]): number {
+  const worked = ({ data }: ProjectEvent) =>
+    data.outcome !== "error" && data.outcome !== "turn_cap";
+  const index = [...attempts].reverse().findIndex(worked);
+  return index === -1 ? attempts.length : index;
+}

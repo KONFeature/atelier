@@ -1,6 +1,6 @@
 /**
  * `/api/projects`. A project the caller can't reach reads as unknown. Changing
- * settings needs a browser session.
+ * settings needs a browser session, and so does speaking to a coordinated one.
  */
 import {
   CreateProjectSchema,
@@ -10,7 +10,7 @@ import {
 } from "@atelier/spec";
 import { Elysia, t } from "elysia";
 import type { Project } from "../projects/index.ts";
-import { ConflictError, NotFoundError } from "../shared/errors.ts";
+import { NotFoundError } from "../shared/errors.ts";
 import { config } from "../shared/lib/config.ts";
 import { resolveOrgId } from "./app/sandbox-ops.ts";
 import { browserSession, createAuthPlugin } from "./auth.plugin.ts";
@@ -62,7 +62,7 @@ export function createProjectsRoutes(
       .get(
         "/capabilities",
         (): ProjectCapabilities => ({
-          coordinated: false,
+          coordinated: container.projects.projects.canCoordinate,
           push: true,
           sandboxDomain: config.domain.baseDomain,
         }),
@@ -99,8 +99,12 @@ export function createProjectsRoutes(
       )
       .post(
         "/:id/messages",
-        ({ user, params, body, set }) => {
+        async ({ user, params, body, set, request, cookie }) => {
           const project = requireProject(user.id, params.id);
+          // Its reviews take a person's words over the approved brief.
+          if (project.mode === "coordinated") {
+            await browserSession(control, request, cookie.sandbox_token?.value);
+          }
           container.projects.projects.message(project, body, user.id);
           set.status = 204;
         },
@@ -117,8 +121,9 @@ export function createProjectsRoutes(
           request,
           cookie.sandbox_token?.value,
         );
-        requireProject(user.id, params.id);
-        throw new ConflictError("This server has no coordinator model");
+        const { projects } = container.projects;
+        await projects.promote(requireProject(user.id, params.id), user.id);
+        return projects.detail(requireProject(user.id, params.id));
       })
       .delete("/:id", async ({ user, params, set }) => {
         const project = requireProject(user.id, params.id);

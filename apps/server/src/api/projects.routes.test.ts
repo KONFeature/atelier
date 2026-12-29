@@ -335,6 +335,23 @@ describe("POST /api/projects", () => {
   });
 });
 
+test("an API key can't speak for a person in a coordinated project", async () => {
+  const { ProjectStore } = await import("../projects/project.store.ts");
+  new ProjectStore().update(seeded.id, { mode: "coordinated" });
+  const path = `/api/projects/${seeded.id}/messages`;
+  for (const [body, ok] of [
+    // This server has no coordinator model.
+    [{ text: "hi" }, 409],
+    [{ text: "hi", taskId: seeded.taskId }, 204],
+  ] as const) {
+    const statusFor = async (who: Who) =>
+      (await call(who, "POST", path, body)).status;
+    expect(await statusFor("ownerKey")).toBe(403);
+    expect(await statusFor("ownerKeyInCookie")).toBe(401);
+    expect(await statusFor("owner")).toBe(ok);
+  }
+});
+
 describe("answers", () => {
   test("the second of two people gets a 409", async () => {
     const path = `/api/inbox/${seeded.itemId}/answer`;
