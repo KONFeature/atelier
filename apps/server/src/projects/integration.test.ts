@@ -594,20 +594,29 @@ test("adoptCheckout points the project branch at the checkout", async () => {
 });
 
 describe("integrate", () => {
-  test("a merge is found again once its builder and the branch moved on", async () => {
+  test("the branch only moves once its merge is written down", async () => {
     commit(1, { "a.txt": "a\n" });
-    const first = await integration.integrate(repo, 1, NO_CHECKS);
-    if (first.outcome !== "merged") throw new Error(first.outcome);
-    await integration.fastForward(repo, 1);
-    commit(2, { "b.txt": "b\n" });
-    await integration.integrate(repo, 2, NO_CHECKS);
-    expect(await integration.builderState(repo, 1)).toMatchObject({
-      outcome: "no_commits",
-      merge: first.head,
+    const start = git(`rev-parse ${MAIN}`);
+    let head = "";
+    const merge = (isWritten: boolean) =>
+      integration.integrate(repo, 1, NO_CHECKS, undefined, (merged) => {
+        ({ head } = merged);
+        expect(git(`rev-parse ${MAIN}`)).toBe(start);
+        if (!isWritten) throw new Error("disk full");
+      });
+    await expect(merge(false)).rejects.toThrow("disk full");
+    expect(await integration.holds(repo, start)).toEqual({ outcome: "held" });
+    expect(await integration.holds(repo, head)).toEqual({ outcome: "absent" });
+    expect(git(`rev-parse ${MAIN}`)).toBe(start);
+    expect(await merge(true)).toMatchObject({ head, onto: start });
+    expect(await integration.holds(repo, head)).toEqual({ outcome: "held" });
+    const ref = join(repo.repoDir, ".git/refs/heads", MAIN);
+    writeFileSync(ref, "broken\n");
+    expect(await integration.holds(repo, head)).toMatchObject({
+      outcome: "environment",
     });
-    expect(first).toMatchObject(
-      await integration.integrate(repo, 1, NO_CHECKS),
-    );
+    rmSync(ref);
+    expect(await integration.holds(repo, head)).toEqual({ outcome: "absent" });
   });
 
   test("long file names stay short enough to be sent", async () => {
@@ -746,12 +755,9 @@ describe("integrate", () => {
     expect(lostAt).toBeGreaterThan(6);
 
     before = () => {};
-    const head = git(`rev-parse ${MAIN}`);
-    expect(await integration.integrate(repo, 1, checks)).toEqual({
-      outcome: "merged",
-      head,
-      foreignTests: [],
-    });
+    expect(git(`log --merges --format=%s ${MAIN}`)).toBe(
+      "Merge atelier/prj_1/1",
+    );
     expectNoMergeWorktree();
   });
 
@@ -767,10 +773,6 @@ describe("integrate", () => {
       outcome: "merged",
       foreignTests: [{ file: "src/a.test.ts", builder: 1 }],
     });
-    // The answer got lost: asking again gives the same one.
-    expect(result).toMatchObject(
-      await integration.integrate(repo, 2, NO_CHECKS),
-    );
   });
 
   test("runs no hook, filter or merge driver of the repository", async () => {
@@ -930,42 +932,31 @@ describe("a measured merge", () => {
     ).toMatchObject({ outcome: "check_failed", command });
   });
 
-  test("a merge whose record was lost keeps its number, not measured again", async () => {
-    commit(1, { "size.txt": "41.5\n" });
-    const before = gate(50);
-    const kept = await integration.integrate(repo, 1, NO_CHECKS, before);
-    // A number of its own would be no better than itself.
-    const again = { ...before, command: "exit 1" };
-    await integration.restore(repo, again, 1);
-    expect(kept).toMatchObject(
-      await integration.integrate(repo, 1, NO_CHECKS, again),
-    );
-  });
-
-  test("nor kept alone when its builder went on before the restart", async () => {
+  test("only the commit the caller names stays on the branch", async () => {
     commit(1, { "size.txt": "41.5\n" });
     const known = gate(50);
     await integration.integrate(repo, 1, NO_CHECKS, known);
-    commit(1, { "size.txt": "45\n" });
-    const went = git(`rev-parse ${MAIN}`);
-    expect(await integration.restore(repo, known, 1)).toMatchObject({
-      moved: went,
+    const kept = git(`rev-parse ${MAIN}`);
+    expect(await integration.restore(repo, known, kept)).toMatchObject({
+      moved: undefined,
     });
-    expect(
-      await integration.integrate(repo, 1, NO_CHECKS, known),
-    ).toMatchObject({ outcome: "merged", value: 45 });
+    expect(git(`rev-parse ${MAIN}`)).toBe(kept);
+    expect(await integration.restore(repo, known)).toMatchObject({
+      moved: kept,
+    });
+    expect(git(`rev-parse ${MAIN}`)).toBe(known.head);
   });
 
   test("a branch that moved after it was put back is not merged into", async () => {
     const known = gate(50);
     commit(1, { "size.txt": "40\n" });
     commit(2, { "evil.txt": "x\n" });
-    await integration.restore(repo, known, 1);
+    await integration.restore(repo, known);
     git(`update-ref refs/heads/${MAIN} atelier/prj_1/2`);
     expect(
       await integration.integrate(repo, 1, NO_CHECKS, known),
     ).toMatchObject({ outcome: "environment", step: "read branches" });
-    await integration.restore(repo, known, 1);
+    await integration.restore(repo, known);
     expect(
       await integration.integrate(repo, 1, NO_CHECKS, known),
     ).toMatchObject({ outcome: "merged", value: 40 });
@@ -977,10 +968,11 @@ describe("a measured merge", () => {
     git(`checkout -q ${MAIN}`);
     commit(1, { "size.txt": "60\n" });
     // As an agent might, with the words of a merge of ours.
-    git("merge -q --no-ff -m 'Merge atelier/prj_1/1' atelier/prj_1/1");
+    const words = "-m 'Merge atelier/prj_1/1' -m 'Measure: 1'";
+    git(`merge -q --no-ff ${words} atelier/prj_1/1`);
     const forged = git("rev-parse HEAD");
     for (const moved of [forged, undefined]) {
-      expect(await integration.restore(repo, known, 1)).toEqual({
+      expect(await integration.restore(repo, known)).toEqual({
         outcome: "restored",
         moved,
       });

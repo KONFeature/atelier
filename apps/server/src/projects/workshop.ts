@@ -16,6 +16,7 @@ import {
   branchName,
   type EnvironmentFailure,
   type Integration,
+  type Merged,
   type Neighbour,
   type ProjectRepo,
 } from "./integration.ts";
@@ -62,6 +63,7 @@ import {
   checksOf,
   type IntegrationRecord,
   isFixing,
+  isLanding,
   neverStartedKey,
   ofRepo,
   type ProjectSession,
@@ -341,6 +343,14 @@ export class Workshop {
     roster: Roster,
     isDue: (key: string) => boolean,
   ): { work: () => Promise<void>; merging?: string } | undefined {
+    // What is merged next stands on it.
+    const landing = roster.sessions.find(isLanding);
+    if (landing) {
+      const { taskId } = landing;
+      return isDue(`merge:${taskId}`)
+        ? { work: () => this.land(project, landing), merging: taskId }
+        : undefined;
+    }
     const starting = roster.sessions.find(
       (s) => s.builder && mayStart(project, s) && isDue(startOf(s)),
     );
@@ -741,6 +751,92 @@ export class Workshop {
       .some((q) => q.taskId === taskId);
   }
 
+  /** A merge the server didn't record in time: git only tells whether the
+   * project branch holds it, the rest was written before. */
+  private async land(project: Project, session: ProjectSession): Promise<void> {
+    const { integration, projects } = this.deps;
+    const { task, taskId, landing, repo: url } = session;
+    if (!task || !landing) return;
+    const mission = readMission(project.id, projects);
+    const gate = url ? undefined : gateOf(mission);
+    const result = await this.inSandbox(project, url, async (repo) => {
+      const restored =
+        gate && (await integration.restore(repo, gate, landing.head));
+      if (restored?.outcome === "environment") return restored;
+      const read = await integration.holds(repo, landing.head);
+      if (read.outcome === "held") {
+        await this.updateBuilders(project, repo, url);
+      }
+      return read;
+    });
+    if (result.outcome === "environment") {
+      // What it is doing now is still to be merged.
+      const turn = isBusy(task) ? landing.record.turn : task.turnCount;
+      return this.notMerged(project.id, session, turn, result);
+    }
+    if (result.outcome === "held") {
+      this.failures.delete(`merge:${taskId}`);
+      return this.record(project.id, session, landing.record);
+    }
+    if (projects.get(project.id)) this.note(project.id, taskId, {});
+  }
+
+  /** `merging`, for `readRoster` alone. */
+  private note(
+    projectId: string,
+    taskId: string,
+    record: Partial<IntegrationRecord>,
+  ): void {
+    this.deps.projects.addEvent(projectId, {
+      kind: "integration",
+      actor: SUPERVISOR,
+      taskId,
+      data: { ...record, state: "merging" },
+    });
+  }
+
+  /** So that their next turn starts from what was merged. */
+  private async updateBuilders(
+    project: Project,
+    repo: ProjectRepo,
+    url?: string,
+  ): Promise<void> {
+    const mission = readMission(project.id, this.deps.projects);
+    for (const s of readRoster(project, this.deps).sessions) {
+      if (s.role !== "build" || !s.builder || !s.task) continue;
+      if (s.repo !== url) continue;
+      if (isBusy(s.task) || closedBecause(mission, s)) continue;
+      await this.deps.integration.fastForward(repo, s.builder);
+    }
+  }
+
+  private notMerged(
+    projectId: string,
+    session: ProjectSession,
+    turn: number,
+    { step, detail }: EnvironmentFailure,
+  ): void {
+    const mission = readMission(projectId, this.deps.projects);
+    const gate = session.repo ? undefined : gateOf(mission);
+    const what = `Could not merge "${session.title}".`;
+    const error = `${step}: ${detail}`;
+    const givenUp = this.failed(`merge:${session.taskId}`);
+    this.record(
+      projectId,
+      session,
+      {
+        state: "environment",
+        turn,
+        ...(givenUp && {
+          givenUp,
+          ...(gate && { round: mission.round?.number }),
+        }),
+        text: `${what} ${error}`,
+      },
+      givenUp ? { problem: `${what}\n\n${commandList([error])}` } : {},
+    );
+  }
+
   private async merge(
     project: Project,
     roster: Roster,
@@ -749,6 +845,7 @@ export class Workshop {
     const { integration, projects } = this.deps;
     const { task, builder, repo: url } = session;
     if (!task || !builder) return;
+    if (session.landing) return this.land(project, session);
     const mission = readMission(project.id, projects);
     const gate = url ? undefined : gateOf(mission);
     /** The round decides alone, so nobody has to hear of it. */
@@ -756,20 +853,38 @@ export class Workshop {
     const commands = runCommands(checksOf(project), url);
     const { checks } = commands;
     const skipped = baselineOf(roster, checksOf(project), url)?.failing ?? [];
+    const turn = task.turnCount;
+    const recordOf = (merged: Merged): IntegrationRecord => {
+      const foreignTests = merged.foreignTests.map((t) => t.file);
+      const verdict =
+        skipped.length > 0
+          ? `, without the checks that already failed before: ${skipped.join("; ")}`
+          : checks.commands.length > 0
+            ? ", and its checks pass"
+            : "";
+      return {
+        state: "merged",
+        turn,
+        head: merged.head,
+        onto: merged.onto,
+        ...commands,
+        ...decided,
+        ...(merged.beside && { beside: merged.beside }),
+        ...(merged.value !== undefined && { value: merged.value }),
+        ...(skipped.length > 0 && { skipped }),
+        ...(foreignTests.length > 0 && { foreignTests }),
+        text: `Merged "${session.title}"${verdict}`,
+      };
+    };
     const result = await this.inSandbox(project, url, async (repo) => {
       const unopened = await this.open(project, repo, url);
       if (unopened) return unopened;
       if (gate) {
-        const restored = await integration.restore(repo, gate, builder);
+        const restored = await integration.restore(repo, gate);
         if (restored.outcome === "environment") return restored;
       }
       const state = await integration.builderState(repo, builder);
-      // A merge that landed just before a crash has no record yet.
-      const unrecorded =
-        state.outcome === "no_commits" &&
-        state.merge !== undefined &&
-        !session.integrations.some((r) => r.head === state.merge);
-      if (state.outcome !== "ready" && !unrecorded) return state;
+      if (state.outcome !== "ready") return state;
       // A session that has to fix its merge sees what it was checked against.
       if (repo.beside) await integration.refreshCopies(repo);
       const merged = await integration.integrate(
@@ -780,22 +895,20 @@ export class Workshop {
           commands: checks.commands.filter((c) => !skipped.includes(c)),
         },
         gate,
+        (merged) => {
+          if (!projects.get(project.id)) throw new Error("no project");
+          this.note(project.id, session.taskId, recordOf(merged));
+        },
       );
       if (merged.outcome === "merged") {
-        // So that their next turn starts from this work.
-        for (const s of readRoster(project, this.deps).sessions) {
-          if (s.role !== "build" || !s.builder || !s.task) continue;
-          if (s.repo !== url) continue;
-          if (isBusy(s.task) || closedBecause(mission, s)) continue;
-          await integration.fastForward(repo, s.builder);
-        }
+        await this.updateBuilders(project, repo, url);
       }
       return merged;
     });
-    const turn = task.turnCount;
     const branch = branchName(project.id, builder);
-    const key = `merge:${session.taskId}`;
-    if (result.outcome !== "environment") this.failures.delete(key);
+    if (result.outcome !== "environment") {
+      this.failures.delete(`merge:${session.taskId}`);
+    }
 
     /** Results since the last merge or since it was given up. */
     const streak: ProjectSession["integrations"] = [];
@@ -805,28 +918,8 @@ export class Workshop {
     }
 
     switch (result.outcome) {
-      case "merged": {
-        const foreignTests = result.foreignTests.map((t) => t.file);
-        const verdict =
-          skipped.length > 0
-            ? `, without the checks that already failed before: ${skipped.join("; ")}`
-            : checks.commands.length > 0
-              ? ", and its checks pass"
-              : "";
-        return this.record(project.id, session, {
-          state: "merged",
-          turn,
-          head: result.head,
-          ...(result.onto && { onto: result.onto }),
-          ...commands,
-          ...decided,
-          ...(result.beside && { beside: result.beside }),
-          ...(result.value !== undefined && { value: result.value }),
-          ...(skipped.length > 0 && { skipped }),
-          ...(foreignTests.length > 0 && { foreignTests }),
-          text: `Merged "${session.title}"${verdict}`,
-        });
-      }
+      case "merged":
+        return this.record(project.id, session, recordOf(result));
       case "not_better": {
         const { value } = result;
         const reason =
@@ -881,22 +974,8 @@ export class Workshop {
               },
         );
       }
-      case "environment": {
-        const what = `Could not merge "${session.title}".`;
-        const error = `${result.step}: ${result.detail}`;
-        const givenUp = this.failed(key);
-        return this.record(
-          project.id,
-          session,
-          {
-            state: "environment",
-            turn,
-            ...(givenUp && { givenUp, ...decided }),
-            text: `${what} ${error}`,
-          },
-          givenUp ? { problem: `${what}\n\n${commandList([error])}` } : {},
-        );
-      }
+      case "environment":
+        return this.notMerged(project.id, session, turn, result);
       default: {
         if (
           result.outcome === "no_commits" &&
@@ -947,12 +1026,13 @@ export class Workshop {
       const task = tasks.snapshot(taskId);
       if (!project || !task) return undefined;
       // Stopped by the coordinator meanwhile: nothing sets it to work again.
+      // A landing given up still counts, or it holds back the others for good.
       const roster = readRoster(project, this.deps);
-      const last = roster.sessions
-        .find((s) => s.taskId === taskId)
-        ?.integrations.at(-1);
+      const session = roster.sessions.find((s) => s.taskId === taskId);
+      const last = session?.integrations.at(-1);
       if (
         data.state !== "merged" &&
+        !(data.givenUp && session?.landing) &&
         last?.state === "dropped" &&
         last.turn >= data.turn
       ) {

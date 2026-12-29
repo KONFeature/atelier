@@ -23,6 +23,7 @@ import {
   type Gate,
   type Integration,
   isBetter,
+  type Merged,
   type ProjectRepo,
 } from "./integration.ts";
 import type { ProjectSandboxes, ProjectSandboxState } from "./sandboxes.ts";
@@ -378,12 +379,18 @@ class FakeIntegration implements Integration {
     return { outcome: "measured", head: `c${this.head}`, ...measured };
   }
 
-  async restore(_repo: unknown, { head }: Gate) {
+  async restore(_repo: unknown, { head }: Gate, keep = head) {
     this.calls.push(`restore ${head}`);
     const at = `c${this.head}`;
-    const moved = head === at ? undefined : at;
-    this.head = Number(head.slice(1));
+    const moved = head === at || keep === at ? undefined : at;
+    if (moved) this.head = Number(head.slice(1));
     return { outcome: "restored" as const, moved };
+  }
+
+  async holds(repo: ProjectRepo, commit: string): Promise<Outcome<"holds">> {
+    const nth = (head: string) => Number(/\d+$/.exec(head)?.[0]);
+    const isHeld = nth(commit) <= nth(this.at(repo));
+    return { outcome: isHeld ? "held" : "absent" };
   }
 
   async removeWorktrees(repo: ProjectRepo, builders: number[]) {
@@ -396,6 +403,7 @@ class FakeIntegration implements Integration {
     n: number,
     checks: { commands: string[] },
     gate?: Gate,
+    beforeMove?: (merged: Merged) => void,
   ): Promise<Outcome<"integrate">> {
     this.calls.push(
       `${this.name(repo)}merge ${n}: ${checks.commands.join(", ")}`,
@@ -413,18 +421,19 @@ class FakeIntegration implements Integration {
     }
     const { repoDir } = repo;
     const onto = this.at(repo);
-    if (repoDir === MAIN_DIR) this.head++;
-    else this.heads.set(repoDir, (this.heads.get(repoDir) ?? 0) + 1);
-    return (
-      result ?? {
-        outcome: "merged",
-        head: this.at(repo),
-        onto,
-        ...this.beside(repo),
-        ...(value !== undefined && { value }),
-        foreignTests: [],
-      }
-    );
+    const count = Number(/\d+$/.exec(onto)?.[0]) + 1;
+    const merged: Merged = result ?? {
+      outcome: "merged",
+      head: onto.replace(/\d+$/, String(count)),
+      onto,
+      ...this.beside(repo),
+      ...(value !== undefined && { value }),
+      foreignTests: [],
+    };
+    beforeMove?.(merged);
+    if (repoDir === MAIN_DIR) this.head = count;
+    else this.heads.set(repoDir, count);
+    return merged;
   }
 
   async fastForward(repo: ProjectRepo, n: number) {

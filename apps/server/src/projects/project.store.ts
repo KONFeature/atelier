@@ -187,12 +187,18 @@ export class ProjectStore {
     );
   }
 
-  /** The latest `limit` events, oldest first. */
+  /** The latest `limit` events, oldest first, for people and the coordinator:
+   * without `merging`, a note of the server to itself. */
   events(projectId: string, limit: number): ProjectEvent[] {
     return getDatabase()
       .select()
       .from(projectEvents)
-      .where(eq(projectEvents.projectId, projectId))
+      .where(
+        and(
+          eq(projectEvents.projectId, projectId),
+          sql`json_extract(${projectEvents.data}, '$.state') is not 'merging'`,
+        ),
+      )
       .orderBy(desc(projectEvents.seq))
       .limit(limit)
       .all()

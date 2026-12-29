@@ -130,7 +130,16 @@ export interface ProjectSession {
   deleted: boolean;
   /** Oldest first. */
   integrations: (IntegrationRecord & { seq: number })[];
+  /** A merge about to move the project branch when the server last wrote of
+   * it: the record it gets if the branch holds it. */
+  landing?: Landing;
   createdAt: string;
+}
+
+interface Landing {
+  seq: number;
+  head: string;
+  record: IntegrationRecord;
 }
 
 /** What happened to the project branch of one repo. */
@@ -231,10 +240,21 @@ export function readRoster(
       roster.approvedOnce = true;
     } else if (kind === "integration") {
       if (session) {
+        const { seq } = event;
+        if (data.state === "merging") {
+          const record = { ...data, state: "merged" } as IntegrationRecord;
+          const { head } = record;
+          // Without one, the last never moved the branch.
+          session.landing = head ? { seq, head, record } : undefined;
+          continue;
+        }
         const record = data as IntegrationRecord;
-        session.integrations.push({ ...record, seq: event.seq });
+        session.integrations.push({ ...record, seq });
         const { state, head, onto } = record;
         if (state === "merged" && head) {
+          for (const s of roster.sessions) {
+            if (s.repo === session.repo) s.landing = undefined;
+          }
           const repo = repoOf(roster, session.repo);
           const left = repo.merged?.head ?? repo.base;
           if (onto && left && onto !== left) repo.strays.push({ onto, left });
@@ -486,6 +506,18 @@ export function isSettled({ task, integrations }: ProjectSession): boolean {
   return (
     last?.turn === task.turnCount &&
     (last.state === "merged" || last.givenUp === true)
+  );
+}
+
+/** Whether its merge moved the project branch has to be read before anything
+ * else happens there, unless it was given up since. */
+export function isLanding(session: ProjectSession): boolean {
+  const { task, landing, integrations } = session;
+  const last = integrations.at(-1);
+  return (
+    task !== undefined &&
+    landing !== undefined &&
+    !(last?.givenUp && last.seq > landing.seq)
   );
 }
 

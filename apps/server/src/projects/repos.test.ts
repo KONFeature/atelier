@@ -431,6 +431,8 @@ test("a merge recorded by an older server goes on counting, and is no stray", as
   h.integration.merges.push({
     outcome: "merged",
     head: "c1",
+    // It wrote none.
+    onto: undefined as never,
     foreignTests: [],
   });
   await merged();

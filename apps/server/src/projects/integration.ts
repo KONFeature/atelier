@@ -123,8 +123,7 @@ export interface CheckFailure {
 
 export type BuilderState =
   | { outcome: "ready"; head: string; commits: number }
-  /** `merge`: the last merge of its work on the project branch. */
-  | { outcome: "no_commits"; head: string; merge?: string }
+  | { outcome: "no_commits"; head: string }
   | { outcome: "dirty"; files: string[] }
   /** The agent left its branch, or is in the middle of a rebase. */
   | { outcome: "wrong_branch" };
@@ -144,19 +143,21 @@ export interface Measured {
   output: string;
 }
 
+export interface Merged {
+  outcome: "merged";
+  head: string;
+  /** With a gate: what the measure printed. */
+  value?: number;
+  /** Test files of other builders that this merge changed. */
+  foreignTests: { file: string; builder: number }[];
+  /** Where the project branch was. */
+  onto: string;
+  /** With several repos. */
+  beside?: Standing[];
+}
+
 export type IntegrationResult =
-  | {
-      outcome: "merged";
-      head: string;
-      /** With a gate: what the measure printed. */
-      value?: number;
-      /** Test files of other builders that this merge changed. */
-      foreignTests: { file: string; builder: number }[];
-      /** Where the project branch was, unless it was merged before. */
-      onto?: string;
-      /** With several repos, unless it was merged before. */
-      beside?: Standing[];
-    }
+  | Merged
   | { outcome: "conflict"; files: string[] }
   | ({ outcome: "check_failed" } & CheckFailure)
   | ({ outcome: "not_better" } & Measured);
@@ -416,13 +417,11 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
         `at=$(git symbolic-ref -q HEAD || true)
 head=$(git rev-parse --verify ${quote(ref)})
 ahead=$(git rev-list --count ${quote(`${projectRef(repo)}..${ref}`)})
-merge=
-[ "$ahead" != 0 ] || merge=$(${lastMerge(repo, builder)})
-printf '%s\\0' "$at" "$head" "$ahead" "$merge"
+printf '%s\\0' "$at" "$head" "$ahead"
 git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
         this.worktree(repo, builder),
       );
-      const [at, head, ahead, merge, ...changes] = stdout.split("\0");
+      const [at, head, ahead, ...changes] = stdout.split("\0");
       if (at !== ref) return { outcome: "wrong_branch" };
       if (changes.some(Boolean)) {
         const files = fileList(changes.map((line) => line.slice(3)));
@@ -431,11 +430,7 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
       const commits = Number(ahead);
       return commits > 0
         ? { outcome: "ready", head: oid(head, step), commits }
-        : {
-            outcome: "no_commits",
-            head: oid(head, step),
-            ...(merge && { merge: oid(merge, step) }),
-          };
+        : { outcome: "no_commits", head: oid(head, step) };
     });
   }
 
@@ -482,10 +477,29 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
     });
   }
 
+  /** Whether the project branch holds `commit`. */
+  holds(repo: ProjectRepo, commit: string) {
+    return attempt(async () => {
+      const step = "read project branch";
+      const ref = quote(projectRef(repo));
+      const { exitCode } = await this.git(
+        repo,
+        step,
+        // 2: there is no such branch. Else it can't be read.
+        `git show-ref --exists ${ref} || { [ $? != 2 ] || exit 1; exit 2; }
+git merge-base --is-ancestor ${oid(commit, step)} ${ref}`,
+        repo.repoDir,
+        [0, 1],
+      );
+      return {
+        outcome: exitCode === 0 ? ("held" as const) : ("absent" as const),
+      };
+    });
+  }
+
   /** Puts the project branch back where `gate` measured it, if anyone moved
-   * it since. A merge of `builder` that passed the gate just before a crash
-   * stays, unless the builder went on: all of its work is then merged anew. */
-  restore(repo: ProjectRepo, gate: Gate, builder?: number) {
+   * it since. A merge at `keep` stays: the caller knows it passed the gate. */
+  restore(repo: ProjectRepo, gate: Gate, keep = gate.head) {
     const project = quote(projectRef(repo));
     return attempt(async () => {
       const step = "restore project branch";
@@ -494,23 +508,9 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
         repo,
         step,
         `main=$(git rev-parse --verify ${project})
-[ "$main" != ${known} ] || exit 0
-printf '%s\\n' "$main"
-${
-  builder === undefined
-    ? ""
-    : `merge=$(${lastMerge(repo, builder)})
-if [ "$merge" = "$main" ] && [ "$(git rev-parse "$merge^1")" = ${known} ] &&
-  git merge-base --is-ancestor ${quote(builderRef(repo, builder))} "$main"; then
-  ${measureOf('"$merge"')}
-fi`
-}`,
+[ "$main" = ${known} ] || [ "$main" = ${oid(keep, step)} ] || echo "$main"`,
       );
-      const [moved, value] = stdout.split("\n");
-      const passed = readNumber(value ?? "");
-      const isKept =
-        passed !== undefined && isBetter(gate.better, passed, gate.best);
-      const main = moved && !isKept ? oid(moved, step) : undefined;
+      const main = stdout ? oid(stdout.trim(), step) : undefined;
       if (main) {
         await this.git(
           repo,
@@ -528,54 +528,26 @@ git update-ref --no-deref -m 'Back to the measured work' ${project} ${known} ${m
   }
 
   /** Merges the builder's commits, checks the result, then moves the project
-   * branch. Work that is already in answers `merged` again, with the merge
-   * that brought it. With a `gate`, the branch only moves for a better
-   * number. */
+   * branch. With a `gate`, it only moves for a better number. `beforeMove`
+   * hears of the merge first: when it throws, the branch stays. */
   integrate(
     repo: ProjectRepo,
     builder: number,
     checks: RepoChecks,
     gate?: Gate,
+    beforeMove?: (merged: Merged) => void,
   ): Promise<IntegrationResult | EnvironmentFailure> {
     const project = quote(projectRef(repo));
     return attempt(async () => {
       const heads = await this.git(
         repo,
         "read branches",
-        `main=$(git rev-parse --verify ${project})
-head=$(git rev-parse --verify ${quote(builderRef(repo, builder))})
-before=
-if git merge-base --is-ancestor "$head" "$main"; then
-  before=$main
-  merge=$(${lastMerge(repo, builder)})
-  if [ -n "$merge" ]; then
-    main=$merge
-    before=$(git rev-parse --verify "$merge^1")
-    head=$(git rev-parse --verify "$merge^2")
-  fi
-fi
-printf '%s\\n' "$main" "$head" "$before"
-${measureOf('"$main"')}`,
+        `git rev-parse --verify ${project}
+git rev-parse --verify ${quote(builderRef(repo, builder))}`,
       );
-      const [mainLine, headLine, before, was] = heads.stdout.split("\n");
+      const [mainLine, headLine] = heads.stdout.split("\n");
       const main = oid(mainLine, "read branches");
       const head = oid(headLine, "read branches");
-      if (before) {
-        const from = oid(before, "read branches");
-        const value = gate && readNumber(was ?? "");
-        return {
-          outcome: "merged",
-          head: main,
-          ...(value !== undefined && { value }),
-          foreignTests: await this.foreignTests(
-            repo,
-            builder,
-            from,
-            main,
-            head,
-          ),
-        };
-      }
 
       // Moved since `restore`: what came with it isn't this builder's.
       if (gate && main !== gate.head) {
@@ -597,15 +569,12 @@ ${measureOf('"$main"')}`,
       if (merge.exitCode === 1) {
         return { outcome: "conflict", files: fileList(files) };
       }
-      const commitMerge = async (value?: number) => {
-        const commit = await this.git(
-          repo,
-          "commit merge",
-          `git commit-tree ${tree} -p ${main} -p ${head} -m ${quote(mergeSubject(repo, builder))}${value === undefined ? "" : ` -m '${MEASURE}: ${value}'`}`,
-        );
-        return oid(commit.stdout.trim(), "commit merge");
-      };
-      let merged = await commitMerge();
+      const commit = await this.git(
+        repo,
+        "commit merge",
+        `git commit-tree ${tree} -p ${main} -p ${head} -m ${quote(mergeSubject(repo, builder))}`,
+      );
+      const merged = oid(commit.stdout.trim(), "commit merge");
       const foreignTests = await this.foreignTests(
         repo,
         builder,
@@ -629,9 +598,16 @@ ${measureOf('"$main"')}`,
         if (value === undefined || !isBetter(gate.better, value, gate.best)) {
           return { outcome: "not_better", output: "", ...measured };
         }
-        // The number moves with the branch, so a crash can't part them.
-        merged = await commitMerge(value);
       }
+      const result: Merged = {
+        outcome: "merged",
+        head: merged,
+        onto: main,
+        ...(value !== undefined && { value }),
+        foreignTests,
+        ...(repo.beside && { beside }),
+      };
+      beforeMove?.(result);
       await this.git(
         repo,
         "move project branch",
@@ -640,14 +616,7 @@ ${measureOf('"$main"')}`,
         `[ "$(git symbolic-ref -q HEAD || true)" != ${project} ] || git update-ref --no-deref HEAD ${main} ${main}
 git update-ref --no-deref -m ${quote(mergeSubject(repo, builder))} ${project} ${merged} ${main}`,
       );
-      return {
-        outcome: "merged",
-        head: merged,
-        onto: main,
-        ...(value !== undefined && { value }),
-        foreignTests,
-        ...(repo.beside && { beside }),
-      };
+      return result;
     });
   }
 
@@ -1077,20 +1046,7 @@ function builderRef(repo: ProjectRepo, builder: number): string {
   return `refs/heads/${branchName(projectId(repo), builder)}`;
 }
 
-/** Also how a merge is found again in the history of the project branch. */
+/** Also how `foreignTests` tells whose merge it was. Anyone can write it. */
 function mergeSubject(repo: ProjectRepo, builder: number | ""): string {
   return `Merge atelier/${projectId(repo)}/${builder}`;
-}
-
-const MEASURE = "Measure";
-
-/** The command that prints the number a merge was kept for, or nothing. */
-function measureOf(commit: string): string {
-  return `git log -1 --no-show-signature --no-color --format='%(trailers:key=${MEASURE},valueonly)' ${commit} --`;
-}
-
-/** The command that prints the last merge of a builder, or nothing. */
-function lastMerge(repo: ProjectRepo, builder: number): string {
-  const subject = quote(`^${mergeSubject(repo, builder)}$`);
-  return `git log -1 --first-parent --merges --no-show-signature --no-color --format=%H -E --grep=${subject} ${quote(projectRef(repo))} --`;
 }

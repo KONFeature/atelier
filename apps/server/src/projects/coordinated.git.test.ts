@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ProjectChecks } from "@atelier/spec";
+import { getDatabase } from "../shared/lib/db.ts";
 import type { CoordinatorActions } from "./coordinator/contract.ts";
 import { ProjectIntegration } from "./integration.ts";
 import { createHarness, useProjectsDatabase } from "./projects.test-support.ts";
@@ -67,6 +68,9 @@ function commit(cwd: string, files: Record<string, string>) {
   git("commit -qm work", cwd);
 }
 
+const movesBranch = (command: string) =>
+  command.includes("update-ref --no-deref -m 'Merge");
+
 test("a mission keeps the number of a merge a crash cut short, and only measured work", async () => {
   const script: ((a: CoordinatorActions) => Promise<unknown>)[] = [];
   /** The server dies once the project branch moved. */
@@ -74,7 +78,7 @@ test("a mission keeps the number of a merge a crash cut short, and only measured
   const h = createHarness({
     integration: new ProjectIntegration(async (_id, { command, cwd }) => {
       const result = sh(command, cwd);
-      if (dies && command.includes("update-ref -m 'Merge")) {
+      if (dies && movesBranch(command)) {
         await new Promise(() => {});
       }
       return result;
@@ -154,6 +158,12 @@ test("a mission keeps the number of a merge a crash cut short, and only measured
   const two = lastBuild();
   expect(git("rev-parse HEAD", two.cwd)).toBe(kept);
   commit(two.cwd, { "size.txt": "70\n" });
+  // It writes a merge like the server's, with a number of its own.
+  const forged = git(
+    `commit-tree HEAD^{tree} -p ${kept} -p HEAD -m 'Merge atelier/${id}/2' -m 'Measure: 1'`,
+    two.cwd,
+  );
+  git(`update-ref refs/heads/${main} ${forged}`);
   h.tasks.set(two.taskId, { state: "idle" });
   await wait();
   expect(git(`rev-parse ${main}`)).toBe(kept);
@@ -283,10 +293,18 @@ async function launchApp(libDir?: string) {
   }
   const script: ((a: CoordinatorActions) => Promise<unknown>)[] = [];
   const refused: string[] = [];
+  /** The server dies once it ran a command this holds for. */
+  let isLast: ((command: string) => boolean) | undefined;
+  let died = () => {};
   const h = createHarness({
     integration: new ProjectIntegration(async (_id, { command, cwd }) => {
       if (!existsSync(cwd)) throw new Error("no such directory");
-      return sh(command, cwd);
+      const result = sh(command, cwd);
+      if (isLast?.(command)) {
+        died();
+        await new Promise(() => {});
+      }
+      return result;
     }, home),
     coordinator: async (_context, actions) => {
       await script
@@ -299,7 +317,7 @@ async function launchApp(libDir?: string) {
   if (libDir) {
     h.sandboxes.others = [{ url: "https://github.com/a/money", dir: libDir }];
   }
-  const server = h.boot();
+  let server = h.boot();
   const wait = () => server.supervisor.settled();
   const { id } = server.projects.launch(
     { prompt: "Both", start: "plan", repoUrl: "https://github.com/a/app" },
@@ -319,6 +337,24 @@ async function launchApp(libDir?: string) {
   };
   const endTurn = async () => {
     h.tasks.set(h.tasks.started.at(-1)?.taskId ?? "", { state: "idle" });
+    await wait();
+  };
+  /** The end of a turn, during which the server dies: false when it lived. */
+  const dieAt = async (last: (command: string) => boolean, turnCount = 1) => {
+    isLast = last;
+    const death = new Promise<boolean>((resolve) => {
+      died = () => resolve(true);
+    });
+    h.tasks.set(h.tasks.started.at(-1)?.taskId ?? "", {
+      state: "idle",
+      turnCount,
+    });
+    const isDead = await Promise.race([death, wait().then(() => false)]);
+    isLast = undefined;
+    return isDead;
+  };
+  const boot = async () => {
+    server = h.boot();
     await wait();
   };
   const build = (repo?: string) => (a: CoordinatorActions) =>
@@ -361,6 +397,8 @@ async function launchApp(libDir?: string) {
     refused,
     run,
     endTurn,
+    dieAt,
+    boot,
     build,
     approve,
     work,
@@ -545,6 +583,112 @@ test("finish names a head it didn't merge, and is refused only for a lost one", 
   for (const part of ["a/app", repoDir, last]) {
     expect(item?.body).toContain(part);
   }
+}, 60_000);
+
+const TOGETHER = {
+  commands: ["test ! -e evil"],
+  others: [{ repo: "a/money", commands: ["true"] }],
+};
+const ALONE = { commands: TOGETHER.commands };
+
+test.each([
+  ["one repo", false],
+  ["two repos", true],
+])(
+  "a server that dies at any step of a merge records it once, %s",
+  async (_name, isTwo) => {
+    const app = await launchApp(isTwo ? join(home, "money") : undefined);
+    await app.propose(isTwo ? TOGETHER : ALONE);
+    await app.run(app.build());
+    const cwd = app.h.tasks.started.at(-1)?.cwd ?? "";
+    let last = 0;
+    for (let isDead = true; isDead; ) {
+      last++;
+      commit(cwd, { "list.txt": `${last}\n` });
+      let steps = 0;
+      isDead = await app.dieAt(() => ++steps === last, last);
+      if (isDead) await app.boot();
+      expect(app.merges()).toHaveLength(last);
+      expect(app.merges().at(-1)?.head).toBe(git(`rev-parse ${app.main}`));
+      expect(git(`show ${app.main}:list.txt`)).toBe(String(last));
+      expect(git(`rev-list --count --merges ${app.main}`)).toBe(String(last));
+    }
+    expect(last).toBeGreaterThan(8);
+    expect((await app.finish())?.body).toBe("Done");
+  },
+  120_000,
+);
+
+test("what an agent does to the project branch before the server is back", async () => {
+  const app = await launchApp();
+  await app.propose(ALONE);
+  // It adds a commit: the merge counts, and finish names what came after.
+  await app.work({ "list.txt": "one\n" });
+  await app.dieAt(movesBranch);
+  const first = git(`rev-parse ${app.main}`);
+  const onTop = git(`commit-tree ${first}^{tree} -p ${first} -m more`);
+  git(`update-ref refs/heads/${app.main} ${onTop}`);
+  await app.boot();
+  expect(app.merges().map((m) => m.head)).toEqual([first]);
+  const body = (await app.finish())?.body;
+  for (const part of [first, onTop]) expect(body).toContain(part);
+
+  // It takes the merge off: it is made again.
+  await app.work({ "list.txt": "two\n" });
+  await app.dieAt(movesBranch);
+  git(`update-ref refs/heads/${app.main} ${onTop}`);
+  await app.boot();
+  expect(app.merges()).toHaveLength(2);
+  expect(app.merges()[1]?.head).toBe(git(`rev-parse ${app.main}`));
+  expect(git(`show ${app.main}:list.txt`)).toBe("two");
+}, 60_000);
+
+test.each([
+  ["one repo", false],
+  ["two repos", true],
+])(
+  "a merge an agent wrote like the server's is no merge, and its checks run, %s",
+  async (_name, isTwo) => {
+    const app = await launchApp(isTwo ? join(home, "money") : undefined);
+    await app.propose(isTwo ? TOGETHER : ALONE);
+    await app.work({ "list.txt": "one\n" });
+    const cwd = app.h.tasks.started.at(-1)?.cwd ?? "";
+    const own = git("rev-parse HEAD", cwd);
+    const branch = git("symbolic-ref --short HEAD", cwd);
+    commit(cwd, { evil: "x\n" });
+    const forged = git(
+      `commit-tree HEAD^{tree} -p ${app.main} -p ${own} -m 'Merge ${branch}'`,
+      cwd,
+    );
+    git(`reset -q --hard ${own}`, cwd);
+    git(`update-ref refs/heads/${app.main} ${forged}`);
+    await app.endTurn();
+    await app.endTurn();
+    expect(app.merges()).toEqual([]);
+    expect(await app.finish()).toBeUndefined();
+    expect(app.refused.at(-1)).toContain("fails: test ! -e evil");
+  },
+  60_000,
+);
+
+test("a merge without a note from the server has its checks run, and is named", async () => {
+  const app = await launchApp();
+  await app.propose(ALONE);
+  await app.work({ "list.txt": "one\n" });
+  await app.dieAt(movesBranch);
+  // As an older server left it.
+  getDatabase().run(
+    "delete from project_events where json_extract(data, '$.state') = 'merging'",
+  );
+  const head = git(`rev-parse ${app.main}`);
+  await app.boot();
+  // The builder was asked for commits, and has none.
+  await app.endTurn();
+  expect(app.merges()).toEqual([]);
+  const result = await app.finish();
+  expect(app.refused).toEqual([]);
+  expect(result?.details).toMatchObject({ headSha: head, checksPassed: true });
+  expect(result?.body).toContain(head);
 }, 60_000);
 
 test("two builders, a failed check and a conflict fixed, one branch", async () => {

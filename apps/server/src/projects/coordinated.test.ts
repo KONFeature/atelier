@@ -1466,16 +1466,133 @@ describe("nothing is happening", () => {
     expect(message).toContain("Finished");
   });
 
-  test("a merge that landed before a crash is recorded, not lost", async () => {
-    const { id, builders } = await building(1);
-    h.integration.builders.set(1, {
-      outcome: "no_commits",
-      head: "c1",
-      merge: "c1",
+  describe("a server that dies between a merge and its record", () => {
+    /** It dies as the project branch moves, or just before. */
+    async function die(taskId: string, hasMoved: boolean) {
+      const { integration } = h;
+      const { integrate } = integration;
+      let isDead = false;
+      integration.integrate = async (repo, n, checks, gate, beforeMove) => {
+        await integrate
+          .call(integration, repo, n, checks, gate, (merged) => {
+            beforeMove?.(merged);
+            if (!hasMoved) throw new Error("dead");
+          })
+          .catch(() => {});
+        isDead = true;
+        return new Promise(() => {});
+      };
+      h.tasks.set(taskId, { state: "idle" });
+      while (!isDead) await Bun.sleep(1);
+      integration.integrate = integrate;
+    }
+    const merges = () =>
+      h.integration.calls.filter((c) => c.startsWith("merge"));
+    const records = (id: string) =>
+      detail(id).events.filter((e) => e.data.state === "merged");
+
+    test.each([
+      ["after the branch moved: it is recorded as it was judged", true],
+      ["before the branch moved: it is made again", false],
+    ])("%s", async (_name, hasMoved) => {
+      const { id, builders } = await building(1);
+      await die(builders[0], hasMoved);
+      const states = () => detail(id).events.map((e) => e.data.state);
+      expect(states()).not.toContain("merging");
+      server.projects.update(
+        project(id),
+        { checks: { commands: ["bun lint"] } },
+        "owner",
+      );
+      server = h.boot();
+      await settled();
+      expect(integrations(id)).toEqual([undefined, "merged"]);
+      expect(records(id)).toHaveLength(1);
+      expect(records(id)[0]?.data.checks).toEqual(
+        hasMoved ? CHECKS : { commands: ["bun lint"] },
+      );
+      expect(merges()).toHaveLength(hasMoved ? 1 : 2);
+      expect(h.integration.head).toBe(1);
+      expect(h.tasks.delivered).toEqual([]);
+      const heard = contexts.flatMap((c) => c.events.map((e) => e.data.state));
+      expect(heard).toContain("merged");
+      expect([...heard, ...states()]).not.toContain("merging");
     });
-    await endTurn(builders[0]);
-    expect(integrations(id)).toEqual([undefined, "merged"]);
-    expect(h.tasks.delivered).toEqual([]);
+
+    test("a stopped project records it once it goes on", async () => {
+      const { id, builders } = await building(1);
+      await die(builders[0], true);
+      await server.projects.stop(project(id), "owner");
+      server = h.boot();
+      await settled();
+      expect(records(id)).toEqual([]);
+      await run(id, async () => undefined);
+      expect(records(id)).toHaveLength(1);
+      expect(merges()).toHaveLength(1);
+    });
+
+    test("a sandbox that is away holds back the next merge, then the person is told", async () => {
+      const { builders } = await building(2);
+      await die(builders[0], true);
+      h.integration.holds = async () => ({
+        outcome: "environment",
+        step: "read project branch",
+        detail: "gone",
+      });
+      server = h.boot();
+      await endTurn(builders[1]);
+      expect(merges()).toHaveLength(1);
+      await later(5, 2);
+      expect(asked()).toMatchObject([{ title: "Not merged: B1" }]);
+      expect(merges()).toHaveLength(2);
+    });
+
+    test("so is a session stopped during its checks, which holds back no other", async () => {
+      const { id, builders } = await building(2);
+      const { integration } = h;
+      const { integrate } = integration;
+      integration.integrate = async (repo, n, checks, gate, beforeMove) => {
+        integration.integrate = integrate;
+        let isStopped = false;
+        script.push(async (a) => {
+          await a.stopSession({ sessionId: builders[0] });
+          isStopped = true;
+        });
+        server.projects.message(project(id), { text: "stop it" }, "owner");
+        while (!isStopped) await Bun.sleep(1);
+        return integrate.call(integration, repo, n, checks, gate, (merged) => {
+          beforeMove?.(merged);
+          throw new Error("locked");
+        });
+      };
+      integration.holds = async () => ({
+        outcome: "environment",
+        step: "read project branch",
+        detail: "gone",
+      });
+      await endTurn(builders[0]);
+      await endTurn(builders[1]);
+      await later(5, 3);
+      expect(asked()).toMatchObject([{ title: "Not merged: B1" }]);
+      expect(integrations(id).at(-1)).toBe("merged");
+    });
+
+    test("a project deleted during the checks moves no branch", async () => {
+      const { id, builders } = await building(1);
+      const store = new ProjectStore();
+      h.integration.merges.push(async () => {
+        store.delete(id);
+        return {
+          outcome: "merged",
+          head: "c1",
+          onto: "c0",
+          foreignTests: [],
+        };
+      });
+      await endTurn(builders[0]);
+      expect(h.integration.head).toBe(0);
+      expect(store.eventsOf(id, {})).toEqual([]);
+    });
   });
 
   test("a session silent twice in one turn is told twice", async () => {
