@@ -269,6 +269,27 @@ describe("the PR's diff, as files", () => {
     );
   });
 
+  test("lists a submodule's bump even when the PR's .gitmodules ignores it", () => {
+    git("checkout", "-q", "-b", "submodule", mergeBase);
+    const pin = (sha: string) => {
+      git("update-index", "--add", "--cacheinfo", `160000,${sha},sub`);
+      git("commit", "-q", "-m", "pin");
+      return git("rev-parse", "HEAD");
+    };
+    mkdirSync(join(repo, "sub"));
+    write(
+      ".gitmodules",
+      '[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n\tignore = all\n',
+    );
+    git("add", ".gitmodules");
+    const before = pin(mergeBase);
+    const bumped = pin(earlier);
+
+    run(["bash", script, before, bumped, join(root, "sub")]);
+    git("checkout", "-q", "rebased");
+    expect(read("sub", "files.tsv")).toBe("M\t+1 -1\tsub\n");
+  });
+
   test("when the PR changes no file, still writes an empty delta for an earlier review's head", () => {
     expect(
       run(["bash", script, mergeBase, mergeBase, join(root, "empty"), earlier]),
