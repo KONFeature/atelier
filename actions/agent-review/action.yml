@@ -1,8 +1,8 @@
 name: Atelier agent review
 description: >-
   Coding agents review the pull request in an Atelier sandbox, one for issues
-  and one for improvements, with sub-agents, and their findings are posted as
-  one review.
+  and one for improvements, plus an optional security audit, with sub-agents,
+  and their findings are posted as one review.
 author: KONFeature
 branding:
   icon: eye
@@ -34,17 +34,19 @@ inputs:
     default: dev-base
   subagents:
     description: >-
-      `auto` (the default): each agent reviews a diff of at most 500 changed
-      lines (lockfiles aside) alone; on a bigger one, sub-agents are suggested
-      and the agent decides whether to use them. `always` suggests them on
-      every diff, `never` rules them out. Sub-agents need pi-subagents in the
+      `auto` (the default): the issues' and improvements' agents each review a
+      diff of at most 500 changed lines (lockfiles aside) alone; on a bigger
+      one, sub-agents are suggested and the agent decides whether to use them.
+      `always` suggests them on every diff, `never` rules them out, which
+      `security-models` doesn't allow. Sub-agents need pi-subagents in the
       sandbox.
     default: auto
   allowed-findings:
     description: >-
       How many new findings of each kind that never blocks a review reports,
       for a diff of up to 600 changed lines: `kind: number`, one per line or
-      comma-separated. Kinds: `minor` (5), and the improvements' categories
+      comma-separated. Kinds: `minor` (5), `security` (3: the security
+      audit's minor findings), and the improvements' categories
       `performance`, `duplication`, `conventions` (3 each). A bigger diff
       gets more, by the square root of its size. 0 turns a kind off; with
       every category at 0, no agent looks for improvements.
@@ -54,6 +56,20 @@ inputs:
       Model the sub-agents run on, as pi-subagents names it
       (`provider/model`). Empty: their default. The agent's own model comes
       from its toolbox (`toolboxes`).
+    default: ""
+  security-models:
+    description: >-
+      Models the security audit runs on, `provider/model` as pi-subagents
+      names them, comma- or line-separated: one full audit each, in parallel,
+      then merged. The org's secrets need each provider's key. Empty (the
+      default): no audit.
+    default: ""
+  security-paths:
+    description: >-
+      Globs, one per line, from the repository's root (`apps/server/**`,
+      `**/*.ts`), `!` to exclude, the last match winning. The audit runs when
+      the PR changes a matching file, or moves one out. Empty: any change
+      triggers it. Needs `security-models`.
     default: ""
   toolboxes:
     description: >-
@@ -74,19 +90,20 @@ inputs:
     default: REVIEW.md
   parallel:
     description: >-
-      `true` (the default): the two agents run at the same time, each with
-      the whole `agent-timeout-minutes`, when the sandbox's pi-acp keeps
-      several sessions (`@konfeature/pi-acp`, which the console's pi toolbox
+      `true` (the default): the agents run at the same time, each with the
+      whole `agent-timeout-minutes`, when the sandbox's pi-acp keeps several
+      sessions (`@konfeature/pi-acp`, which the console's pi toolbox
       installs); with upstream pi-acp, one after the other anyway. `false`:
-      one after the other, the improvements' agent told what the issues' one
+      one after the other, the improvements' agent told what the others
       reported.
     default: "true"
   agent-timeout-minutes:
     description: >-
       The agents' time for a review, past which they are cancelled: each
-      has all of it when they run at the same time (`parallel`), else both
-      together (the issues' agent up to 70% of it). Give the job about 20
-      minutes more (the sandbox's boot, then the posting).
+      has all of it when they run at the same time (`parallel`), else all
+      together (the issues' agent and the security audit up to 70% of it,
+      split evenly). Give the job about 20 minutes more (the sandbox's boot,
+      then the posting).
     default: "40"
   bun-version:
     description: Bun version the action runs on.
@@ -132,6 +149,8 @@ runs:
         SUBAGENTS: ${{ inputs.subagents }}
         ALLOWED_FINDINGS: ${{ inputs.allowed-findings }}
         REVIEWER_MODEL: ${{ inputs.reviewer-model }}
+        SECURITY_MODELS: ${{ inputs.security-models }}
+        SECURITY_PATHS: ${{ inputs.security-paths }}
         TOOLBOXES: ${{ inputs.toolboxes }}
         INSTRUCTIONS: ${{ inputs.instructions }}
         INSTRUCTIONS_FILE: ${{ inputs.instructions-file }}

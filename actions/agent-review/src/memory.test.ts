@@ -24,6 +24,7 @@ const BOT = "github-actions[bot]";
 const FIRST: Limits = { ...DEFAULT_ALLOWED };
 const LATER: Limits = {
   minor: 0,
+  security: 0,
   performance: 0,
   duplication: 0,
   conventions: 0,
@@ -93,6 +94,19 @@ describe("the state", () => {
       open: [],
       dismissed: [],
     });
+  });
+
+  test("without its open findings, forgets the audit too: the next reads the whole PR", () => {
+    for (const open of [[stored("F1", { title: noise(30_000) })], []]) {
+      const huge = state({
+        security: HEAD,
+        open,
+        dismissed: [{ id: "F9", title: noise(30_000), note: "" }],
+      });
+      expect(decodeState(encodeState(huge))).not.toHaveProperty("security");
+    }
+    const small = state({ security: HEAD });
+    expect(decodeState(encodeState(small))).toEqual(small);
   });
 
   test("is not read from a broken block, or one that isn't a state", () => {
@@ -166,6 +180,22 @@ describe("the state", () => {
     expect(decodeState(block(improvement))).toEqual(improvement);
     const covered = state({ improvements: true });
     expect(decodeState(block(covered))).toEqual(covered);
+  });
+
+  test("keeps a security finding's threat and CWE, and refuses a wrong one", () => {
+    const audited = state({
+      security: HEAD,
+      open: [stored("F1", { threat: "injection", cwe: "CWE-89" })],
+    });
+    expect(decodeState(encodeState(audited))).toEqual(audited);
+    const wrong = [
+      { ...state(), security: "yes" },
+      { ...state(), security: true },
+      { ...state(), open: [{ ...stored("F1"), threat: "style" }] },
+      { ...state(), open: [{ ...stored("F1"), cwe: "CWE-1) @a" }] },
+    ];
+    for (const value of wrong)
+      expect(decodeState(block(value))).toBeUndefined();
   });
 
   test("is read from the job's latest agent review that has one, not from a person's copy", () => {
@@ -629,7 +659,7 @@ describe("a review after an earlier one", () => {
       }),
       undefined,
       NEXT,
-      { minor: 1, performance: 2, duplication: 1, conventions: 0 },
+      { minor: 1, security: 0, performance: 2, duplication: 1, conventions: 0 },
     );
     expect(
       result.findings.map((finding) => [finding.id, finding.title]),
@@ -641,10 +671,61 @@ describe("a review after an earlier one", () => {
     ]);
     expect(result.dropped).toEqual({
       minor: 1,
+      security: 0,
       performance: 1,
       duplication: 0,
       conventions: 1,
     });
+  });
+
+  test("limits the audit's minor findings apart from the other minor ones, and none of its major ones", () => {
+    const minor = (title: string) => ({
+      severity: "minor" as const,
+      title,
+      body: "b",
+    });
+    const threat = "configuration" as const;
+    const result = resolve(
+      file({
+        findings: [
+          minor("m1"),
+          { ...minor("s1"), threat, foundBy: ["a/b"] },
+          { ...minor("s2"), threat },
+          { severity: "major", title: "S", body: "b", threat },
+          minor("m2"),
+        ],
+      }),
+      undefined,
+      NEXT,
+      { ...FIRST, minor: 2, security: 1 },
+    );
+    expect(result.findings.map((finding) => finding.title)).toEqual([
+      "m1",
+      "s1",
+      "S",
+      "m2",
+    ]);
+    expect(result.dropped).toEqual({ ...LATER, security: 1 });
+    expect(result.state.open[1]).not.toHaveProperty("foundBy");
+  });
+
+  test("keeps the threat and CWE of an earlier security finding posted again, whichever agent wrote it", () => {
+    const threat = { threat: "access-control", cwe: "CWE-639" } as const;
+    const result = resolve(
+      file({
+        findings: [
+          { severity: "major", title: "again", body: "b", previous: "F1" },
+        ],
+      }),
+      state({ open: [stored("F1", threat), stored("F2", threat)] }),
+      NEXT,
+      LATER,
+    );
+    expect(result.findings).toMatchObject([
+      { id: "F1", ...threat },
+      { id: "F2", ...threat },
+    ]);
+    expect(result.state.open).toMatchObject([threat, threat]);
   });
 
   test("gives the issues the same ids with the improvements after them as without: the review posted before its improvements names them", () => {
@@ -709,12 +790,15 @@ describe("a review after an earlier one", () => {
     expect(result.dropped.performance).toBe(1);
   });
 
-  test("says in the state whether improvements were looked for up to its head", () => {
-    expect(resolve(file({}), undefined, NEXT, FIRST).state).not.toHaveProperty(
-      "improvements",
-    );
+  test("says in the state what was covered up to its head", () => {
+    const none = resolve(file({}), undefined, NEXT, FIRST).state;
+    expect(none).not.toHaveProperty("improvements");
+    expect(none).not.toHaveProperty("security");
     expect(
-      resolve(file({}), undefined, NEXT, FIRST, true).state.improvements,
-    ).toBe(true);
+      resolve(file({}), undefined, NEXT, FIRST, {
+        improvements: true,
+        security: HEAD,
+      }).state,
+    ).toMatchObject({ improvements: true, security: HEAD });
   });
 });

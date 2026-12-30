@@ -32,7 +32,8 @@ since=${4:-}
 
 # A path is a path: `*` or `:(` in a file's name is no pathspec magic.
 export GIT_LITERAL_PATHSPECS=1
-git_diff() { git diff --no-color --no-ext-diff -M "$@"; }
+# The PR's own .gitmodules (`ignore = all`) must not hide a submodule's bump.
+git_diff() { git diff --no-color --no-ext-diff --ignore-submodules=none -M "$@"; }
 tab=$'\t'
 newline=$'\n'
 # A lone backslash, not an escaped quote.

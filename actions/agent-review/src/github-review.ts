@@ -10,6 +10,9 @@
  * never block. A finding's evidence (how the agent confirmed it) is collapsed
  * under it.
  *
+ * The security audit's findings (security.ts) are issues like the others, with
+ * the threat they are; the summary says which models audited.
+ *
  * Each finding has an id (F1, F2…, per PR) that later reviews keep: the next
  * one says what became of it (fixed, still open, dismissed), from what
  * memory.ts hides in the review's body.
@@ -25,11 +28,29 @@ export const CATEGORIES = [
   "conventions",
 ] as const;
 export type Category = (typeof CATEGORIES)[number];
+/** What kind of security problem a finding of the audit (security.ts) is. */
+export const THREATS = [
+  "access-control",
+  "authentication",
+  "injection",
+  "request-forgery",
+  "data-exposure",
+  "secrets",
+  "cryptography",
+  "denial-of-service",
+  "supply-chain",
+  "configuration",
+  "logic",
+] as const;
+export type Threat = (typeof THREATS)[number];
+/** A weakness's id: shown as is, so nothing else is taken for one. */
+export const CWE = /^CWE-\d{1,5}$/;
 
 /** Which agent wrote a review file: the one looking for issues (prompt.ts),
- * whose findings have a severity, or the one looking for improvements
+ * whose findings have a severity, the security audit (security.ts), whose
+ * findings have a threat too, or the one looking for improvements
  * (improvements.ts), whose findings have a category. */
-export type Lane = "issues" | "improvements";
+export type Lane = "issues" | "security" | "improvements";
 
 export interface Finding {
   severity: Severity;
@@ -54,6 +75,11 @@ export interface Finding {
   /** An improvement's category. An improvement never blocks: its severity is
    * `minor`. An issue has none. */
   category?: Category;
+  /** A security finding's kind: it's an issue like the others. */
+  threat?: Threat;
+  cwe?: string;
+  /** The models whose audit found it. */
+  foundBy?: string[];
 }
 
 const STATUSES = ["fixed", "open", "dismissed"] as const;
@@ -72,6 +98,8 @@ export interface ReviewFile {
   /** One per finding of the earlier review the agent ruled on: none on a first
    * review. */
   previous: Verdict[];
+  /** The security audit's: the models whose audit came back. */
+  models?: string[];
 }
 
 /**
@@ -79,13 +107,15 @@ export interface ReviewFile {
  * Throws with what's wrong. `root` is the repository's directory in the
  * sandbox, stripped from a path the agent wrote absolute. `earlier` holds the
  * ids of the earlier review's open findings of the same `lane`, the only ones
- * it can rule on or carry.
+ * it can rule on or carry. `models` are the audit's, the only ones a security
+ * file can name.
  */
 export function parseReviewFile(
   text: string,
   root: string,
   earlier: ReadonlySet<string> = new Set(),
   lane: Lane = "issues",
+  models: readonly string[] = [],
 ): ReviewFile {
   let raw: unknown;
   try {
@@ -94,7 +124,12 @@ export function parseReviewFile(
     throw new Error(`not JSON: ${(error as Error).message}`);
   }
   if (typeof raw !== "object" || raw === null) throw new Error("not an object");
-  const { summary, findings, previous } = raw as Record<string, unknown>;
+  const {
+    summary,
+    findings,
+    previous,
+    models: audited,
+  } = raw as Record<string, unknown>;
   if (typeof summary !== "string" || summary.trim() === "")
     throw new Error("`summary` must be a non-empty string");
   if (!Array.isArray(findings)) throw new Error("`findings` must be an array");
@@ -111,7 +146,7 @@ export function parseReviewFile(
     status.set(verdict.id, verdict.status);
   }
   const parsed = findings.map((finding, index) =>
-    parseFinding(finding, `findings[${index}]`, root, earlier, lane),
+    parseFinding(finding, `findings[${index}]`, root, earlier, lane, models),
   );
   const carried = new Set<string>();
   for (const [index, finding] of parsed.entries()) {
@@ -124,7 +159,24 @@ export function parseReviewFile(
       throw new Error(`${where}: ${finding.previous} is ${ruled}`);
     carried.add(finding.previous);
   }
-  return { summary: summary.trim(), findings: parsed, previous: verdicts };
+  return {
+    summary: summary.trim(),
+    findings: parsed,
+    previous: verdicts,
+    ...(lane === "security"
+      ? { models: parseModels(audited ?? [], "`models`", models) }
+      : {}),
+  };
+}
+
+function parseModels(
+  raw: unknown,
+  where: string,
+  models: readonly string[],
+): string[] {
+  if (!Array.isArray(raw) || !raw.every((model) => models.includes(model)))
+    throw new Error(`${where} must be an array of models among ${models}`);
+  return [...new Set(raw as string[])];
 }
 
 function parseVerdict(
@@ -154,6 +206,7 @@ function parseFinding(
   root: string,
   earlier: ReadonlySet<string>,
   lane: Lane,
+  models: readonly string[],
 ): Finding {
   if (typeof raw !== "object" || raw === null)
     throw new Error(`${where} is not an object`);
@@ -171,6 +224,9 @@ function parseFinding(
     suggestion,
     evidence,
     previous,
+    threat,
+    cwe,
+    foundBy,
   ] = [
     "severity",
     "category",
@@ -182,6 +238,9 @@ function parseFinding(
     "suggestion",
     "evidence",
     "previous",
+    "threat",
+    "cwe",
+    "foundBy",
   ].map(field);
   // An improvement has a category, and never blocks; an issue has a severity,
   // and no category.
@@ -218,6 +277,19 @@ function parseFinding(
       `${where}.previous is no open finding of the earlier review`,
     );
   }
+  let security: Pick<Finding, "threat" | "cwe" | "foundBy"> = {};
+  if (lane === "security") {
+    if (!THREATS.includes(threat as Threat))
+      throw new Error(`${where}.threat must be one of ${THREATS}`);
+    if (cwe !== undefined && (typeof cwe !== "string" || !CWE.test(cwe)))
+      throw new Error(`${where}.cwe must be like CWE-79`);
+    const found = parseModels(foundBy ?? [], `${where}.foundBy`, models);
+    security = {
+      threat: threat as Threat,
+      ...(cwe === undefined ? {} : { cwe: cwe as string }),
+      ...(found.length > 0 ? { foundBy: found } : {}),
+    };
+  }
   // A range that ends before its start: its suggestion was written for lines we
   // can't tell, so it goes.
   const backwards =
@@ -247,6 +319,7 @@ function parseFinding(
       : {}),
     ...(previous !== undefined ? { previous: previous as string } : {}),
     ...(lane === "improvements" ? { category: category as Category } : {}),
+    ...security,
   };
 }
 
@@ -419,6 +492,20 @@ const CATEGORY_LABELS: Record<Category, string> = {
   duplication: "Duplication",
   conventions: "Conventions",
 };
+const SECURITY = "🔒";
+const THREAT_LABELS: Record<Threat, string> = {
+  "access-control": "Access control",
+  authentication: "Authentication",
+  injection: "Injection",
+  "request-forgery": "Request forgery",
+  "data-exposure": "Data exposure",
+  secrets: "Secrets",
+  cryptography: "Cryptography",
+  "denial-of-service": "Denial of service",
+  "supply-chain": "Supply chain",
+  configuration: "Configuration",
+  logic: "Logic",
+};
 /** GitHub's limit on a review's body is 65,536 characters: room for the footer.
  */
 const MAX_BODY = 60_000;
@@ -431,7 +518,18 @@ function headline(finding: PostedFinding): string {
   const [icon, label] = finding.category
     ? [CATEGORY_ICONS[finding.category], CATEGORY_LABELS[finding.category]]
     : [ICONS[finding.severity], LABELS[finding.severity]];
-  return `${icon} **${label}${finding.id ? ` · ${finding.id}` : ""}: ${quiet(finding.title)}**`;
+  const threat = finding.threat
+    ? ` · ${SECURITY} ${THREAT_LABELS[finding.threat]}${finding.cwe ? ` (${finding.cwe})` : ""}`
+    : "";
+  return `${icon} **${label}${finding.id ? ` · ${finding.id}` : ""}${threat}: ${quiet(finding.title)}**`;
+}
+
+/** Models' names, as a sentence lists them. */
+function named(models: readonly string[]): string {
+  const names = models.map((model) => `\`${model}\``);
+  return names.length > 1
+    ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`
+    : names.join("");
 }
 
 /** A code block of `code`, its fence longer than any run of backticks in it, or
@@ -449,8 +547,12 @@ function codeBlock(code: string, info: string): string {
  * quiet() turns any the agent wrote into text, and closes its fences so that
  * none swallows the `</details>`. */
 function evidence(finding: PostedFinding): string {
-  return finding.evidence
-    ? `\n\n<details><summary>Evidence</summary>\n\n${quiet(finding.evidence)}\n\n</details>`
+  const parts = [
+    ...(finding.evidence ? [quiet(finding.evidence)] : []),
+    ...(finding.foundBy ? [`Found by ${named(finding.foundBy)}.`] : []),
+  ];
+  return parts.length > 0
+    ? `\n\n<details><summary>Evidence</summary>\n\n${parts.join("\n\n")}\n\n</details>`
     : "";
 }
 
@@ -504,6 +606,11 @@ export interface ReviewToPost {
    * none. Its findings are in `findings`, with their category. `pending`: it
    * still runs when this review is posted, which is then updated with it. */
   improvements?: { summary: string } | { failed: string } | { pending: true };
+  /** The security audit, when one ran: its summary with the models whose audit
+   * came back and those whose didn't, or why it has none. */
+  security?:
+    | { summary: string; models: string[]; missing: string[] }
+    | { failed: string };
 }
 
 /** The line of a review posted before its improvements (`pending`): what
@@ -522,6 +629,23 @@ export function stoppedImprovements(body: string): string | undefined {
         notReviewed("the run stopped before they were done."),
       )
     : undefined;
+}
+
+/** Why security wasn't fully audited, if it wasn't. */
+function unaudited(security: ReviewToPost["security"]): string | undefined {
+  if (!security) return undefined;
+  if ("failed" in security)
+    return `${SECURITY} **Security not audited**: ${quiet(security.failed)}`;
+  return security.missing.length > 0
+    ? `${SECURITY} No audit came back from ${named(security.missing)}.`
+    : undefined;
+}
+
+function securitySummary(security: ReviewToPost["security"]): string[] {
+  if (!security || "failed" in security) return [];
+  const { summary, models } = security;
+  const by = models.length > 0 ? ` by ${named(models)}` : "";
+  return [`${SECURITY} **Security audit**${by}: ${quiet(summary)}`];
 }
 
 function sinceSection(since: Since): string[] {
@@ -618,13 +742,19 @@ export function buildReview(
     ...(improvements.length > 0 ? [improvementCount] : []),
   ].join(" · ");
   // Any critical or major finding blocks: minor ones and improvements are the
-  // author's to take or leave.
+  // author's to take or leave. Without a full audit, nothing reads as clean.
+  const auditGap = unaudited(review.security);
+  const partly = "security wasn't fully audited";
   const verdict =
     findings.length === 0
-      ? "✅ **LGTM**: nothing flagged."
+      ? auditGap
+        ? `⚠️ **Nothing flagged**, but ${partly}.`
+        : "✅ **LGTM**: nothing flagged."
       : minors.length < issues.length
         ? `🛑 **Blocking**: ${counts}`
-        : `✅ **Not blocking**: ${optional}, optional`;
+        : auditGap
+          ? `⚠️ **Not blocking**: ${optional}, optional, but ${partly}.`
+          : `✅ **Not blocking**: ${optional}, optional`;
   const byCategory = CATEGORIES.flatMap((category) => {
     const n = improvements.filter(
       (finding) => finding.category === category,
@@ -658,7 +788,10 @@ export function buildReview(
   let body = [
     HEADING,
     verdict,
+    // Before any agent's text, so that a cut keeps it.
+    ...(auditGap ? [auditGap] : []),
     quiet(review.summary),
+    ...securitySummary(review.security),
     ...(review.since ? sinceSection(review.since) : []),
     ...(elsewhere.length > 0
       ? ["#### Not on the diff's lines", elsewhere.map(listItem).join("\n\n")]

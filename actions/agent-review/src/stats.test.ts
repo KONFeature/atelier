@@ -94,6 +94,24 @@ test("counts improvements per category, apart from the minor issues", () => {
   expect(report).toContain("| all | 2 | 0 | 0 | 2 | 0% |");
 });
 
+test("counts security findings in their own row, not under their severity", () => {
+  const pull = pullFindings(
+    [
+      posted(10, {
+        head: A,
+        nextId: 2,
+        open: [{ ...finding("F1", "major"), threat: "secrets" }],
+        dismissed: [],
+      }),
+    ],
+    BOT,
+    A,
+  ) as PullFindings;
+  const report = findingsReport("o/r", 1, [pull]);
+  expect(report).toContain("| security | 1 | 0 | 0 | 1 | 0% |");
+  expect(report).toContain("| major | 0 | 0 | 0 | 0 | – |");
+});
+
 test("says when the PR was merged at a head its last review didn't see", () => {
   expect(pullFindings(reviews, BOT, A)?.stale).toBe(true);
 });

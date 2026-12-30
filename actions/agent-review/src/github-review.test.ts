@@ -11,6 +11,7 @@ import {
   type PostedReview,
   parseReviewFile,
   postedByRun,
+  type ReviewToPost,
   runLink,
   stoppedImprovements,
   supersede,
@@ -31,6 +32,7 @@ const patch = [
   "\\ No newline at end of file",
 ].join("\n");
 const ROOT = "/home/dev/r";
+const HEAD_BEFORE = "0123456789abcdef0123456789abcdef01234567";
 const commentable = commentableLines([
   { filename: "src/a.ts", patch },
   { filename: "logo.png" }, // binary: no patch
@@ -344,6 +346,118 @@ describe("review", () => {
     );
   });
 
+  test("a security finding is an issue like the others, headed by its threat, with who found it in its evidence", () => {
+    const posted = buildReview(
+      {
+        summary: "s",
+        findings: [
+          {
+            ...finding({
+              severity: "critical",
+              path: "src/a.ts",
+              line: 12,
+              threat: "access-control",
+              cwe: "CWE-639",
+              foundBy: ["a/x", "b/y"],
+            }),
+            id: "F3",
+          },
+        ],
+      },
+      commentable,
+      "footer",
+    );
+    expect(posted.body).toContain("🛑 **Blocking**: 🔴 1 critical");
+    expect(posted.comments[0]?.body).toStartWith(
+      "🔴 **Critical · F3 · 🔒 Access control (CWE-639): Off by one**",
+    );
+    expect(posted.comments[0]?.body).toContain(
+      "<details><summary>Evidence</summary>\n\nFound by `a/x` and `b/y`.\n\n</details>",
+    );
+  });
+
+  test("says who audited the security before the earlier findings, and whose audit is missing right after the verdict", () => {
+    const body = (security: ReviewToPost["security"]) =>
+      buildReview(
+        {
+          summary: "Adds things.",
+          findings: [],
+          security,
+          since: {
+            head: HEAD_BEFORE,
+            fixed: [],
+            dismissed: [],
+            open: ["F1"],
+            unchecked: [],
+          },
+        },
+        commentable,
+        "footer",
+      ).body;
+    expect(
+      body({ summary: "Sound, @bob.", models: ["a/x", "b/y"], missing: [] }),
+    ).toContain(
+      "Adds things.\n\n🔒 **Security audit** by `a/x` and `b/y`: Sound, @\u200bbob.\n\n#### Since",
+    );
+    const partial = body({
+      summary: "Sound.",
+      models: ["a/x"],
+      missing: ["b/y"],
+    });
+    expect(partial).toContain(
+      "wasn't fully audited.\n\n🔒 No audit came back from `b/y`.\n\nAdds things.",
+    );
+    expect(partial).toContain("by `a/x`: Sound.\n\n#### Since");
+    expect(body({ summary: "Fixed.", models: [], missing: [] })).toContain(
+      "🔒 **Security audit**: Fixed.\n\n#### Since",
+    );
+    expect(body({ failed: "it took too long" })).toContain(
+      "🔒 **Security not audited**: it took too long\n\nAdds things.\n\n#### Since",
+    );
+  });
+
+  test("without a full audit, never reads as clean", () => {
+    const failed = { failed: "it crashed" };
+    const missing = { summary: "s", models: ["a/x"], missing: ["b/y"] };
+    const body = (
+      security: ReviewToPost["security"],
+      findings: Finding[] = [],
+    ) =>
+      buildReview({ summary: "s", findings, security }, commentable, "footer")
+        .body;
+    for (const security of [failed, missing]) {
+      const none = body(security);
+      expect(none).toContain(
+        "⚠️ **Nothing flagged**, but security wasn't fully audited.",
+      );
+      expect(none).not.toContain("LGTM");
+      expect(none).not.toContain("✅");
+      const minor = body(security, [finding({ severity: "minor" })]);
+      expect(minor).toContain(
+        "⚠️ **Not blocking**: 🟡 1 minor, optional, but security wasn't fully audited.",
+      );
+      expect(minor).not.toContain("✅");
+      expect(body(security, [finding({})])).toContain("🛑 **Blocking**");
+    }
+    expect(body({ summary: "s", models: ["a/x"], missing: [] })).toContain(
+      "✅ **LGTM**",
+    );
+  });
+
+  test("a cut never removes why security wasn't audited", () => {
+    const posted = buildReview(
+      {
+        summary: "x".repeat(61_000),
+        findings: [],
+        security: { failed: "it crashed" },
+      },
+      commentable,
+      "footer",
+    );
+    expect(posted.body).toContain("**Security not audited**: it crashed");
+    expect(posted.body).toContain("… (cut: too long for GitHub)");
+  });
+
   test("a finding with an id shows it, and its comment ends with the marker the next review finds it by", () => {
     const posted = buildReview(
       {
@@ -507,6 +621,69 @@ describe("the agent's file", () => {
         ROOT,
       ).findings,
     ).toEqual([{ severity: "major", title: "t", body: "b" }]);
+  });
+
+  test("of the security audit: a threat on each finding, and only the models it runs on", () => {
+    const models = ["a/x", "b/y"];
+    const parse = (
+      finding: Record<string, unknown>,
+      top: Record<string, unknown> = {},
+    ) =>
+      parseReviewFile(
+        JSON.stringify({
+          summary: "s",
+          findings: [{ severity: "major", title: "t", body: "b", ...finding }],
+          ...top,
+        }),
+        ROOT,
+        new Set(),
+        "security",
+        models,
+      );
+    const found = { threat: "injection", cwe: "CWE-89", foundBy: ["a/x"] };
+    expect(parse(found, { models })).toMatchObject({
+      models,
+      findings: [{ severity: "major", ...found }],
+    });
+    expect(parse({ threat: "logic", cwe: null, foundBy: null })).toEqual({
+      summary: "s",
+      previous: [],
+      models: [],
+      findings: [{ severity: "major", title: "t", body: "b", threat: "logic" }],
+    });
+    expect(() => parse({})).toThrow("findings[0].threat must be one of");
+    expect(() => parse({ threat: "style" })).toThrow("findings[0].threat");
+    expect(() => parse({ ...found, cwe: "CWE-89: SQL" })).toThrow(
+      "findings[0].cwe",
+    );
+    expect(() => parse({ ...found, foundBy: ["c/z"] })).toThrow(
+      "findings[0].foundBy",
+    );
+    expect(() => parse(found, { models: ["a/x", "c/z"] })).toThrow("`models`");
+  });
+
+  test("ignores the audit's fields in the other agents' files", () => {
+    const text = JSON.stringify({
+      summary: "s",
+      models: "x",
+      findings: [
+        {
+          severity: "major",
+          category: "performance",
+          title: "t",
+          body: "b",
+          threat: "style",
+          cwe: 3,
+          foundBy: ["c/z"],
+        },
+      ],
+    });
+    for (const lane of ["issues", "improvements"] as const) {
+      const file = parseReviewFile(text, ROOT, new Set(), lane);
+      expect(file).not.toHaveProperty("models");
+      for (const field of ["threat", "cwe", "foundBy"])
+        expect(file.findings[0]).not.toHaveProperty(field);
+    }
   });
 
   test("takes null as absent, and an absolute path in the sandbox as relative", () => {

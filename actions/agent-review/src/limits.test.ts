@@ -36,7 +36,7 @@ describe("allowed-findings", () => {
 
   test("an unknown kind, a missing number or a number past 100 is an error", () => {
     expect(() => parseAllowedFindings("major: 3")).toThrow(
-      'no kind "major", only minor, performance, duplication, conventions',
+      'no kind "major", only minor, security, performance, duplication, conventions',
     );
     expect(() => parseAllowedFindings("minor")).toThrow(
       '"minor" is not `kind: number`',
@@ -76,6 +76,7 @@ describe("a first review's limits", () => {
     expect(scaled(3, 4 * REFERENCE_LINES)).toBe(6);
     expect(findingLimits(DEFAULT_ALLOWED, first(5_000))).toEqual({
       minor: 14,
+      security: 9,
       performance: 9,
       duplication: 9,
       conventions: 9,
@@ -89,8 +90,11 @@ describe("a first review's limits", () => {
 });
 
 describe("a later review's limits", () => {
-  test("no new minor issue, whatever changed", () => {
-    expect(findingLimits(DEFAULT_ALLOWED, later(5_000, 5_000)).minor).toBe(0);
+  test("no new minor issue or security finding, whatever changed", () => {
+    expect(findingLimits(DEFAULT_ALLOWED, later(5_000, 5_000))).toMatchObject({
+      minor: 0,
+      security: 0,
+    });
     expect(
       findingLimits(DEFAULT_ALLOWED, { lines: 5_000, later: true }).minor,
     ).toBe(0);
@@ -99,6 +103,7 @@ describe("a later review's limits", () => {
   test("improvements in proportion to what changed since, at least one when anything did", () => {
     expect(findingLimits(DEFAULT_ALLOWED, later(5_000, 0))).toEqual({
       minor: 0,
+      security: 0,
       performance: 0,
       duplication: 0,
       conventions: 0,
@@ -117,7 +122,13 @@ describe("a later review's limits", () => {
   test("when the earlier review didn't look for improvements, the whole diff's", () => {
     expect(
       findingLimits(DEFAULT_ALLOWED, { lines: 5_000, later: true }),
-    ).toEqual({ minor: 0, performance: 9, duplication: 9, conventions: 9 });
+    ).toEqual({
+      minor: 0,
+      security: 0,
+      performance: 9,
+      duplication: 9,
+      conventions: 9,
+    });
   });
 
   test("past the reference size, what a first review of that size would get", () => {
