@@ -24,7 +24,7 @@ import {
 } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
-import { isBrief } from "./items.ts";
+import { adoptKey, isBrief, openReview } from "./items.ts";
 import { checkAnswer, titleOf } from "./launch.ts";
 import { assertOpen } from "./missions.ts";
 import {
@@ -40,7 +40,7 @@ import {
   isResuming,
   MAX_RESTARTS,
 } from "./restarts.ts";
-import { pullsOf, storeStop } from "./roster.ts";
+import { pullsOf, storeStop, withdrawApproval } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { assertCanWork, isBusy, isOverBudget, spent } from "./status.ts";
 
@@ -56,6 +56,12 @@ export function reportKey({
 }: Pick<TaskSnapshot, "taskId" | "turnCount">): string {
   return `report:${taskId}:${turnCount}`;
 }
+
+export const COMMIT_KEY = "message:commit_";
+
+/** The request to commit sent after that turn, before a planned project. */
+export const commitKey = (taskId: string, turnCount: number) =>
+  `${COMMIT_KEY}${taskId}_${turnCount}`;
 
 type TurnItem = Pick<
   NewItem,
@@ -77,7 +83,7 @@ const PUSH_TITLES: Record<InboxKind, string> = {
 /** The item about how one turn ended: at most one of each per turn. */
 export function turnItemId(
   task: Pick<TaskSnapshot, "taskId" | "turnCount">,
-  kind: "result" | "failure",
+  kind: "result" | "failure" | "adopt",
 ): string {
   return `itm_${task.taskId}_${task.turnCount}_${kind}`;
 }
@@ -275,6 +281,18 @@ export class InboxService {
       });
     }
     const ended = follows && raw ? this.followed(task, project, raw) : raw;
+    // A waiting brief shows the session's last report.
+    const review =
+      follows && task.state === "idle" && task.turnCount > 0
+        ? openReview(inbox, project.id)
+        : undefined;
+    const brief =
+      review && review.details.agentMessage !== task.lastReply
+        ? {
+            ...review,
+            details: { ...review.details, agentMessage: task.lastReply },
+          }
+        : undefined;
     // A report's own questions are never silenced: nothing else holds them.
     const silent = asked &&
       ended &&
@@ -284,6 +302,7 @@ export class InboxService {
       ...questions.map((q) => `itm_${q.questionId}`),
       ...(coordinated ? [] : [turnItemId(task, "result")]),
       turnItemId(task, "failure"),
+      turnItemId(task, "adopt"),
     ]);
     const { stale, created, touched } = transaction(() => {
       const stale = this.closeOpen(
@@ -294,7 +313,18 @@ export class InboxService {
       if (silent && inbox.put(silent) === "created") {
         inbox.close(silent.id, "resolved");
       }
-      const outcomes = wanted.map((item) => ({ item, was: inbox.put(item) }));
+      const outcomes = [...wanted, ...(brief ? [brief] : [])].map((item) => ({
+        item,
+        was: inbox.put(item),
+      }));
+      // The coordinator's answer is old news once the session works again.
+      if (follows && isBusy(task)) {
+        stale.push(
+          ...this.closeOpen({ projectId: project.id }, (item) =>
+            item.dedupeKey.startsWith("answer:"),
+          ),
+        );
+      }
       return {
         stale,
         created: outcomes.filter((o) => o.was === "created").map((o) => o.item),
@@ -365,13 +395,26 @@ export class InboxService {
     item: TurnItem,
   ): TurnItem | undefined {
     const { projects, inbox, isComing, now = Date.now, tasks } = this.deps;
-    const costUsd = spent(project, [task]);
     const { state } = task;
     const details = {
       ...item.details,
-      costUsd,
+      costUsd: spent(project, [task]),
       ...((state === "failed" || state === "incomplete") && { ended: state }),
     };
+    const turn = projects.event(endedKey(task));
+    // Approved, no run will come. A plain result shows only when it answers
+    // what the person wrote on their own.
+    if (project.approvedAt && project.lifecycle === "active") {
+      const known =
+        item.kind === "result" &&
+        !(turn && this.wroteOnOwn(project.id, task.taskId, turn.seq));
+      return known ? undefined : { ...item, details };
+    }
+    // A brief or an answer of the coordinator's: one thing to read.
+    const coordinators = inbox
+      .open({ projectId: project.id })
+      .some((i) => i.taskId === null);
+    if (coordinators && task.state === "idle") return;
     const told = projects.event(reportKey(task))?.data;
     if (told) {
       const fields = told.fields as QuestionField[] | undefined;
@@ -393,12 +436,16 @@ export class InboxService {
       };
     }
     const own = { ...item, details };
-    const turn = projects.event(endedKey(task));
     if (!turn) return own;
+    // What a person says about a brief gives the coordinator its time again.
+    const spoke = projects
+      .eventsOf(project.id, { kinds: ["decision"], after: turn.seq })
+      .filter((e) => e.actor.kind === "user" && e.taskId === null)
+      .at(-1);
     // One that was shown is never taken back.
     const held =
       !inbox.get(item.id) &&
-      now() - Date.parse(turn.at) < HOLD_MS &&
+      now() - Date.parse((spoke ?? turn).at) < HOLD_MS &&
       isComing(project);
     if (held) return;
     const run = projects
@@ -412,6 +459,40 @@ export class InboxService {
           ? ("coordinator_failed" as const)
           : undefined;
     return { ...own, details: { ...details, ...(ownReport && { ownReport }) } };
+  }
+
+  /** Whether the last thing the session was told before a turn ended is the
+   * person's own message: not a request to commit, nor an answer to what was
+   * asked of them. */
+  private wroteOnOwn(
+    projectId: string,
+    taskId: string,
+    endSeq: number,
+  ): boolean {
+    const { projects, inbox } = this.deps;
+    const approval = projects
+      .eventsOf(projectId, { kinds: ["approved"] })
+      .at(-1);
+    const told = projects
+      .eventsOf(projectId, {
+        kinds: ["message", "decision"],
+        after: approval?.seq,
+      })
+      .filter(
+        (e) =>
+          e.seq < endSeq &&
+          e.taskId === taskId &&
+          (e.actor.kind === "user"
+            ? !e.data.dismissed
+            : e.key?.startsWith(COMMIT_KEY)),
+      )
+      .at(-1);
+    if (told?.actor.kind !== "user") return false;
+    // A reply to a report is their own word too.
+    return (
+      told.kind === "message" ||
+      inbox.get(String(told.data.itemId))?.kind === "result"
+    );
   }
 
   private turnItem(
@@ -491,7 +572,8 @@ export class InboxService {
     );
     if (item.status !== "open" || item.revision !== revision) throw stale;
     const project = item.projectId ? projects.get(item.projectId) : undefined;
-    if (project?.mode === "coordinated" && !item.taskId) {
+    // In a quick task too: what has no session is the coordinator's.
+    if (project && !item.taskId) {
       this.answerCoordinator(item, project, { revision, answer }, userId);
       return;
     }
@@ -586,6 +668,11 @@ export class InboxService {
       if (options.length > 0) throw new ValidationError("Pick an option");
     }
     const approved = answer.kind === "approve" && isBrief(item);
+    const solo = project.mode === "solo";
+    if (solo && !this.deps.coordinator) {
+      throw new ConflictError("This server has no coordinator model");
+    }
+    if (solo && approved) this.assertCurrent(project.id);
     transaction(() => {
       if (!inbox.close(item.id, "answered", { userId, answer, revision })) {
         throw new ConflictError(
@@ -609,13 +696,46 @@ export class InboxService {
         ...(approved && {
           approvedAt: new Date().toISOString(),
           checks: JSON.stringify(proposedChecks),
-          phase: "build",
+          ...(!solo && { phase: "build" }),
         }),
       });
     });
     this.changed(item);
     hints.emit("projects", project);
     wake(project.id);
+  }
+
+  /** A quick task's brief is out of date once a turn changed the checkout. */
+  private assertCurrent(projectId: string): void {
+    const { projects, tasks, deliveries } = this.deps;
+    const task = tasks.snapshot(projects.soloTaskId(projectId));
+    if (task?.held && task.queuedMessages > 0) {
+      throw new ConflictError(
+        "The agent was stopped with your message still waiting: write to it again, then approve once it has answered",
+      );
+    }
+    if (
+      task &&
+      (isBusy(task) ||
+        task.queuedMessages > 0 ||
+        deliveries.isPending(task.taskId) ||
+        // Its turn's work isn't read yet.
+        (task.turnCount > 0 && !projects.hasEvent(endedKey(task))))
+    ) {
+      throw new ConflictError(
+        "The agent is still working on your message: approve once it has answered",
+      );
+    }
+    const brief = projects.eventsOf(projectId, { kinds: ["brief"] }).at(-1);
+    const turn = projects
+      .eventsOf(projectId, { kinds: ["session_ended"], after: brief?.seq })
+      .at(-1);
+    const { work } = turn?.data ?? {};
+    if (turn && (work === undefined || work !== brief?.data.work)) {
+      throw new ConflictError(
+        "The work changed since this brief was written: send it back to have it written again",
+      );
+    }
   }
 
   /** Take over an item nobody claimed. Its owner may take it back. */
@@ -638,16 +758,26 @@ export class InboxService {
   dismiss(item: InboxItem, userId: string): void {
     const { inbox, projects, tasks, hints, wake, isWorking } = this.deps;
     const found = item.projectId ? projects.get(item.projectId) : undefined;
-    const project = found?.mode === "coordinated" ? found : undefined;
+    const withdraws =
+      found?.mode === "solo" &&
+      !!found.approvedAt &&
+      item.dedupeKey === adoptKey(found.id);
+    const project =
+      found && (found.mode === "coordinated" || !item.taskId || withdraws)
+        ? found
+        : undefined;
     const closed = transaction(() => {
       if (!inbox.close(item.id, "dismissed", { userId })) return false;
       if (!project) return true;
       const { id } = project;
-      if (item.kind === "review" || item.kind === "question") {
+      const actor = { kind: "user" as const, userId };
+      if (withdraws) withdrawApproval(projects, id, actor);
+      if (withdraws || item.kind === "review" || item.kind === "question") {
         projects.addEvent(id, {
           kind: "decision",
-          actor: { kind: "user", userId },
-          ...(item.taskId && { taskId: item.taskId }),
+          actor,
+          // Without one, a quick task's coordinator is woken.
+          ...(item.taskId && !withdraws && { taskId: item.taskId }),
           data: { itemId: item.id, title: item.title, dismissed: true },
         });
       } else if (
@@ -662,7 +792,14 @@ export class InboxService {
     });
     if (!closed) return;
     this.changed(item);
-    if (!project) return;
+    if (!project) {
+      // Done with the session's answer: an approved plan may start.
+      if (found?.mode === "solo" && found.approvedAt) {
+        hints.emit("projects", found);
+        wake(found.id);
+      }
+      return;
+    }
     if (projects.get(project.id)?.lifecycle === "stopped") {
       // As with Stop: a word to the coordinator must not send what waits.
       for (const { taskId } of tasks.snapshots({ projectId: project.id })) {

@@ -176,8 +176,15 @@ export class Deliveries {
  * the item goes along, since the session never saw it. */
 export function replyText(item: InboxItem, text: string): string {
   const { agentMessage, fields = [] } = item.details;
-  // The button's own words ask the same whatever the item says.
-  if (agentMessage === undefined || text === OPEN_PULL_REQUEST) return text;
+  // The button's own words ask the same whatever the item says, and an item
+  // saying a plan can't start carries the message without summing it up.
+  if (
+    agentMessage === undefined ||
+    text === OPEN_PULL_REQUEST ||
+    item.dedupeKey.startsWith("adopt:")
+  ) {
+    return text;
+  }
   const shown = [item.body, ...fields.map((f) => `- ${f.label}`)].join("\n");
   return [
     "The person replies to a summary that you didn't see.",

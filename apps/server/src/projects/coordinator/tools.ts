@@ -157,7 +157,7 @@ export function createTools(
     ),
   ];
   const names = go
-    ? ["message_session", "read_session", "report"]
+    ? ["message_session", "read_session", "update_brief", "report"]
     : all.map((t) => t.name).filter((name) => name !== "report");
   return all.filter((t) => names.includes(t.name));
 }

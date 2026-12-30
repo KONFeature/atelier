@@ -1,6 +1,7 @@
 /**
  * `/api/inbox`: what waits on a person. An item the caller can't reach reads
- * as unknown. Answering and claiming need a browser session.
+ * as unknown. Answering and claiming need a browser session, as does dismissing
+ * once a quick task's brief is approved.
  */
 import { AnswerInboxItemSchema } from "@atelier/spec";
 import { Elysia, sse, t } from "elysia";
@@ -108,11 +109,15 @@ export function createInboxRoutes(
       const { inbox } = container.projects;
       return inbox.view(inbox.claim(requireItem(user.id, params.id), user.id));
     })
-    .post("/:id/dismiss", ({ user, params, set }) => {
-      container.projects.inbox.dismiss(
-        requireItem(user.id, params.id),
-        user.id,
-      );
+    .post("/:id/dismiss", async ({ user, params, request, cookie, set }) => {
+      const item = requireItem(user.id, params.id);
+      const { projects, inbox } = container.projects;
+      const project = item.projectId ? projects.get(item.projectId) : undefined;
+      // Done can start the planned project: a person's to say, like approving.
+      if (project?.mode === "solo" && project.approvedAt) {
+        await browserSession(control, request, cookie.sandbox_token?.value);
+      }
+      inbox.dismiss(item, user.id);
       set.status = 204;
     });
 }

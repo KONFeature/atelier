@@ -2,7 +2,7 @@
 import type { ProjectChecks } from "@atelier/spec";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import type { Project, ProjectEvent } from "./project.store.ts";
-import { baselineOf, ofRepo, type Roster, reposOf } from "./roster.ts";
+import { baselineOf, ofRepo, pullsOf, type Roster, reposOf } from "./roster.ts";
 
 /** Answering it goes to the coordinator. */
 export function projectItem(
@@ -23,6 +23,9 @@ export function projectItem(
 
 /** The item with the outcome of the work; an answer is a `result` too. */
 export const resultKey = (projectId: string) => `result:${projectId}`;
+
+/** The item saying an approved plan can't start. */
+export const adoptKey = (projectId: string) => `adopt:${projectId}`;
 
 /** A project branch with merged work is gone. */
 export const lostKey = (projectId: string) => `lost:${projectId}`;
@@ -59,10 +62,22 @@ export function commandList(commands: string[]): string {
     .join("\n\n");
 }
 
+/** For the brief of a quick task: approving it makes the project forget them. */
+export function pullNote(urls: string[]): string {
+  return `**The session opened a pull request of its own, which the planned project won't follow:** ${urls.join(", ")}`;
+}
+
 export function briefItem(
   project: Pick<
     Project,
-    "id" | "orgId" | "ownerId" | "title" | "brief" | "repoUrl"
+    | "id"
+    | "orgId"
+    | "ownerId"
+    | "title"
+    | "brief"
+    | "repoUrl"
+    | "mode"
+    | "pullRequests"
   >,
   id: string,
   proposedChecks: ProjectChecks,
@@ -90,7 +105,13 @@ export function briefItem(
     kind: "review",
     dedupeKey: `review:${project.id}`,
     title: project.title,
-    body: [project.brief, ...notes].join("\n\n"),
+    body: [
+      project.brief,
+      ...notes,
+      ...(project.mode === "solo" && project.pullRequests
+        ? [pullNote(pullsOf(project))]
+        : []),
+    ].join("\n\n"),
     details: {
       proposedChecks,
       ...(roster.approvedOnce && { replacesApproved: true }),

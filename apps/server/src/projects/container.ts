@@ -37,7 +37,10 @@ export function createProjectsContainer(input: ProjectsDeps) {
   const deliveries = new Deliveries({
     ...deps,
     inbox: deps.inboxStore,
-    onRefused: (delivery, reason) => inbox.undelivered(delivery, reason),
+    onRefused: (delivery, reason) => {
+      inbox.undelivered(delivery, reason);
+      supervisor.refused(delivery, reason);
+    },
   });
   const inbox: InboxService = new InboxService({
     ...deps,

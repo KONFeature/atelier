@@ -376,8 +376,12 @@ class FakeIntegration implements Integration {
     );
   }
 
-  async checkProjectBranch(repo: ProjectRepo, checks: { commands: string[] }) {
-    const head = this.at(repo);
+  async checkProjectBranch(
+    repo: ProjectRepo,
+    checks: { commands: string[] },
+    at?: string,
+  ) {
+    const head = at ?? this.at(repo);
     this.calls.push(
       `${this.name(repo)}check ${head}: ${checks.commands.join(", ")}`,
     );

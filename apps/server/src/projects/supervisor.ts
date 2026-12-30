@@ -7,16 +7,17 @@
 import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
 import { SandboxError } from "../shared/errors.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
+import { Adoptions } from "./adoption.ts";
 import {
   type CoordinatedDeps,
   CoordinatedProjects,
   stalledKey,
 } from "./coordinated.ts";
-import type { Deliveries } from "./deliveries.ts";
+import type { Deliveries, Delivery } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import { type InboxService, turnItemId } from "./inbox.service.ts";
 import type { InboxStore, NewItem } from "./inbox.store.ts";
-import { lostKey, resultKey } from "./items.ts";
+import { lostKey, openReview, pullNote, resultKey } from "./items.ts";
 import { KeyedRunner } from "./keyed-runner.ts";
 import { attachmentPath, sessionPrompt } from "./launch.ts";
 import { goesOn, readMission } from "./missions.ts";
@@ -83,6 +84,7 @@ interface PullRequestSource {
 
 export class Supervisor {
   readonly coordinated: CoordinatedProjects;
+  private readonly adoptions: Adoptions;
   private readonly runner = new KeyedRunner();
   private readonly now: () => number;
   /** When a project's launch began to fail. */
@@ -104,6 +106,12 @@ export class Supervisor {
   constructor(private readonly deps: CoordinatedDeps) {
     this.now = deps.now ?? Date.now;
     this.coordinated = new CoordinatedProjects(deps, this);
+    this.adoptions = new Adoptions({
+      ...deps,
+      now: this.now,
+      abort: (id) => this.coordinated.abort(id),
+      wake: (id) => this.wake(id),
+    });
   }
 
   /** Call once, when the sandboxes are reconciled. */
@@ -145,6 +153,18 @@ export class Supervisor {
     } catch (err) {
       log.error({ err }, "Supervisor pass failed");
     }
+  }
+
+  /** A quick task is on its way to being planned. */
+  isAdopting(project: Project): boolean {
+    return (
+      this.coordinated.follows(project) &&
+      this.adoptions.isAdvancing(project.id)
+    );
+  }
+
+  refused({ id, projectId }: Delivery, reason: string): void {
+    if (projectId) this.adoptions.refused(projectId, id, reason);
   }
 
   /** Step a project now. Never rejects. */
@@ -230,7 +250,24 @@ export class Supervisor {
       }
     }
     const follows = this.coordinated.follows(project);
-    if (follows) {
+    // Nothing runs while a brief waits, and the person still has to know.
+    if (follows && active && task.state === "idle") {
+      if (!isOverBudget(project, [task])) {
+        const closed = transaction(() =>
+          inbox.closeOpen(
+            { projectId },
+            (i) =>
+              i.id === turnItemId(task, "failure") &&
+              i.details.why === "budget",
+          ),
+        );
+        for (const item of closed) inbox.changed(item);
+      } else if (openReview(this.deps.inboxStore, projectId)) {
+        this.askForBudget(project, task);
+      }
+    }
+    // Approved, its coordinator hears nothing more of a restart.
+    if (follows && !project.approvedAt) {
       await reportRestart(this.deps, projectId, taskId, (p, t) =>
         this.coordinated.workOf(p, t),
       );
@@ -281,10 +318,13 @@ export class Supervisor {
         waiting: () => {
           const now = tasks.snapshot(taskId);
           if (!now || isBusy(now) || now.turnCount !== turnCount) return;
+          // One merged now doesn't end what was just approved.
+          if (follows && projects.get(projectId)?.approvedAt) return;
           return now.queuedMessages;
         },
       });
     }
+    if (follows) await this.adoptions.step(projectId);
   }
 
   /** The other repos a solo session left on another branch than at launch.
@@ -524,11 +564,13 @@ export class Supervisor {
   private askForBudget(project: Project, task: TaskSnapshot): void {
     const { projects, inboxStore, inbox } = this.deps;
     const costUsd = spent(project, [task]);
+    const stopped =
+      task.state === "idle" ? "It" : "The session was stopped: it";
     const item = this.failureItem(
       project,
       task,
       `Budget reached: ${project.title}`,
-      `The session was stopped: it spent $${costUsd?.toFixed(2)} of ` +
+      `${stopped} spent $${costUsd?.toFixed(2)} of ` +
         `$${project.budgetUsd?.toFixed(2)}. Raise the budget to continue.`,
       { costUsd, why: "budget" },
     );
@@ -629,6 +671,14 @@ export class Supervisor {
           }
         });
         hints.emit("projects", project);
+        // A brief sent before this was found doesn't name it.
+        const brief =
+          project.mode === "solo" ? openReview(inboxStore, id) : undefined;
+        if (brief) {
+          const note = pullNote(opened.map((p) => p.url));
+          const item = { ...brief, body: `${brief.body}\n\n${note}` };
+          if (inboxStore.put(item) !== "unchanged") inbox.changed(item);
+        }
       }
     }
     const read = await Promise.all(

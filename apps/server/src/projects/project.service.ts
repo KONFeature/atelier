@@ -23,13 +23,14 @@ import {
 } from "../shared/errors.ts";
 import { safeNanoid } from "../shared/lib/id.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
+import { readAdoption, storeAdoption } from "./adoption.ts";
 import type { RunCoordinator } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import { type InboxService, turnItemId } from "./inbox.service.ts";
 import type { InboxItem, InboxStore } from "./inbox.store.ts";
-import { branchName, type Integration } from "./integration.ts";
-import { briefItem, isBrief, openReview } from "./items.ts";
+import type { Integration } from "./integration.ts";
+import { adoptKey, briefItem, isBrief, openReview } from "./items.ts";
 import { decodeAttachments, sessionPrompt, titleOf } from "./launch.ts";
 import {
   assertMission,
@@ -51,13 +52,11 @@ import { resolveChecks } from "./repos.ts";
 import { isRecovering } from "./restarts.ts";
 import {
   awaitsApproval,
-  baseEvent,
   checksOf,
   isGivenUp,
   type ProjectSession,
   pullsOf,
   readRoster,
-  repoName,
   storeStop,
 } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
@@ -93,8 +92,11 @@ export interface ProjectServiceDeps {
   inboxStore: InboxStore;
   deliveries: Deliveries;
   sandboxes: Pick<ProjectSandboxes, "find" | "state" | "prepare" | "destroy">;
-  supervisor: Pick<Supervisor, "wake" | "exclusive" | "coordinated">;
-  integration: Pick<Integration, "adoptCheckout" | "checkoutHead">;
+  supervisor: Pick<
+    Supervisor,
+    "wake" | "exclusive" | "coordinated" | "isAdopting"
+  >;
+  integration: Integration;
   coordinator?: RunCoordinator;
   hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
@@ -307,7 +309,8 @@ export class ProjectService {
               state: this.stateShown(project, s.state, s),
             })),
             openItems,
-            supervisor.coordinated.isComing(project),
+            supervisor.coordinated.isComing(project) ||
+              supervisor.isAdopting(project),
           ),
       ...(project.phase && { phase: project.phase as ProjectPhase }),
       orgId: project.orgId,
@@ -474,7 +477,7 @@ export class ProjectService {
   /** Give a solo project a coordinator, from what its session committed. */
   async promote(project: Project, userId: string): Promise<void> {
     const { projects, tasks, inbox, inOrg, supervisor, hints } = this.deps;
-    const { sandboxes, integration } = this.deps;
+    const { sandboxes } = this.deps;
     if (!this.canCoordinate) {
       throw new ConflictError("This server has no coordinator model");
     }
@@ -496,10 +499,9 @@ export class ProjectService {
         }
         return task;
       };
-      const { sandboxId, cwd, turnCount } = idle();
-      await sandboxes.prepare(sandboxId, []);
-      const repo = { sandboxId, projectId: id, repoDir: cwd };
-      const result = await integration.adoptCheckout(repo);
+      const task = idle();
+      await sandboxes.prepare(task.sandboxId, []);
+      const result = await readAdoption(this.deps, project, task);
       if (result.outcome === "dirty") {
         throw new ConflictError(
           `Commit or drop the changes in ${result.files.join(", ")} first`,
@@ -508,59 +510,22 @@ export class ProjectService {
       if (result.outcome === "environment") {
         throw new ConflictError(`${result.step}: ${result.detail}`);
       }
-      const left = await this.leftBehind(project, sandboxId);
-      if (idle().turnCount !== turnCount) {
+      if (idle().turnCount !== task.turnCount) {
         throw new ConflictError("The session went on meanwhile: try again");
       }
-      return transaction(() => {
-        projects.update(id, {
-          mode: "coordinated",
-          lifecycle: "active",
-          phase: "explore",
-          branch: branchName(id, "main"),
-          // One opened from the session's own branch ends nothing any more.
-          pullRequests: null,
-        });
-        projects.addEvent(id, baseEvent(id, result.head, { adopted: true }));
-        projects.addEvent(id, {
-          kind: "lifecycle",
+      return transaction(() =>
+        storeAdoption({ projects, inbox }, project, result, {
           actor: { kind: "user", userId },
-          data: {
-            mode: "coordinated",
-            text: [
-              "Gave it a coordinator",
-              ...(left.length > 0
-                ? [
-                    `The first session changed ${left.join(", ")} as well: that work stays in its checkout there, outside the project`,
-                  ]
-                : []),
-            ].join(". "),
-          },
-        });
-        // A question still waits in its session; a report's turn is over.
-        return inbox.closeOpen({ projectId: id }, (item) => !item.questionId);
-      });
+          phase: "explore",
+          said: "Gave it a coordinator",
+        }),
+      );
     });
     for (const item of closed) inbox.changed(item);
     // A run that began while it was a quick task has nothing to say now.
     supervisor.coordinated.abort(id);
     hints.emit("projects", project);
     void supervisor.wake(id);
-  }
-
-  /** The other repos that aren't as they were at launch, by name. */
-  private async leftBehind(
-    project: Project,
-    sandboxId: string,
-  ): Promise<string[]> {
-    const roster = readRoster(project, this.deps);
-    const changed = roster.checkouts.map(async ({ url, dir, head }) => {
-      const repo = { sandboxId, projectId: project.id, repoDir: dir };
-      const now = await this.deps.integration.checkoutHead(repo);
-      const same = now.outcome === "ready" && now.head === head && !now.dirty;
-      return same ? [] : [repoName(project, roster, url)];
-    });
-    return (await Promise.all(changed)).flat();
   }
 
   message(
@@ -648,8 +613,15 @@ export class ProjectService {
   }
 
   async stop(project: Project, userId: string): Promise<void> {
-    const { tasks, hints, supervisor } = this.deps;
-    transaction(() => storeStop(project, userId, this.deps));
+    const { tasks, inbox, hints, supervisor } = this.deps;
+    const closed = transaction(() => {
+      storeStop(project, userId, this.deps);
+      return inbox.closeOpen(
+        { projectId: project.id },
+        (item) => item.dedupeKey === adoptKey(project.id),
+      );
+    });
+    for (const item of closed) inbox.changed(item);
     supervisor.coordinated.abort(project.id);
     hints.emit("projects", project);
     // A word to the coordinator starts the project again, not its sessions.

@@ -113,7 +113,8 @@ export class CoordinatedProjects {
 
   /** A quick task's coordinator runs, will, or has a message on its way. */
   isComing(project: Project): boolean {
-    if (!this.follows(project)) return false;
+    // Approved, its coordinator has nothing more to say.
+    if (!this.follows(project) || project.approvedAt) return false;
     const { tasks, projects, deliveries, inOrg } = this.deps;
     const { id, orgId, ownerId } = project;
     const taskId = projects.soloTaskId(id);
@@ -166,7 +167,10 @@ export class CoordinatedProjects {
     const project = projects.get(id);
     if (!project) return;
     const over = isOverBudget(project, tasks.snapshots({ projectId: id }));
-    if (project.lifecycle !== "active" || over) this.wakes.abort(id);
+    // Once approved, code takes it from there.
+    if (project.lifecycle !== "active" || over || project.approvedAt) {
+      this.wakes.abort(id);
+    }
     // A turn under way ends with another wake, unless it is silent. One that
     // was cancelled waits for the person.
     else if (

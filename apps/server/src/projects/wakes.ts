@@ -73,10 +73,12 @@ export interface WakesDeps {
   now: () => number;
 }
 
-/** A quick task's coordinator hears only of turns ending: what a person says
- * goes to the session. */
-const endsGoTurn = ({ kind, data }: ProjectEvent) =>
-  data.alert === true || (kind === "session_ended" && data.wake === true);
+/** A quick task's coordinator hears of turns ending, and of what a person
+ * answers to it: the rest of what they say goes to the session. */
+const wakesGo = ({ kind, actor, taskId, data }: ProjectEvent) =>
+  data.alert === true ||
+  (kind === "session_ended" && data.wake === true) ||
+  (kind === "decision" && actor.kind === "user" && taskId === null);
 
 /** Whether the coordinator has to hear of it. */
 function wakes(event: ProjectEvent): boolean {
@@ -155,7 +157,7 @@ export class Wakes {
     const { projects } = this.deps;
     const due = projects
       .eventsOf(id, { after: coordinatorCursor })
-      .filter(mode === "solo" ? endsGoTurn : wakes);
+      .filter(mode === "solo" ? wakesGo : wakes);
     // Code starts the rounds of an approved brief. It counts again without a
     // mission, which a person may remove before the first one.
     return (
@@ -277,7 +279,7 @@ export class Wakes {
         (e) =>
           e.seq > project.coordinatorCursor &&
           e.actor.kind === "user" &&
-          wakes(e),
+          (project.mode === "solo" ? wakesGo : wakes)(e),
       );
     const item = transaction(() => {
       const current = projects.get(id);
@@ -306,6 +308,20 @@ export class Wakes {
           ...(replied && { replied }),
         },
       });
+      // A planned project says it once nothing runs; a quick task has no
+      // other place for it.
+      if (replied && current.mode === "solo") {
+        const answer = projectItem(current, {
+          id: `itm_${id}_answer_${seen}`,
+          kind: "result",
+          dedupeKey: `answer:${id}`,
+          title: `The coordinator answered: ${current.title}`,
+          body: String(said),
+        });
+        return this.deps.inboxStore.put(answer) === "created"
+          ? answer
+          : undefined;
+      }
       if (!failed) return undefined;
       const person = lastStart(projects, id);
       const errors = errorsAtEnd(this.attemptsSince(id, person));

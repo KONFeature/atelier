@@ -1040,6 +1040,28 @@ test("checkProjectBranch reports every check that already fails", async () => {
   expectNoMergeWorktree();
 });
 
+test("checkProjectBranch runs at a commit given to it, on no branch at all", async () => {
+  git("switch -q -c aside");
+  write(repoDir, { "only-there": "x" });
+  git("add -A");
+  git("commit -q -m aside");
+  const at = git("rev-parse HEAD");
+  git("switch -q trunk");
+  git("branch -q -D aside");
+  expect(git(`branch --contains ${at}`)).toBe("");
+  const commands = ["test -f only-there"];
+  expect(
+    await integration.checkProjectBranch(repo, { commands }, at),
+  ).toMatchObject({ outcome: "checked", head: at, failures: [] });
+  expect(
+    await integration.checkProjectBranch(repo, { commands }),
+  ).toMatchObject({ failures: [{ command: commands[0] }] });
+  expect(
+    await integration.checkProjectBranch(repo, { commands }, "0".repeat(40)),
+  ).toMatchObject({ outcome: "environment", step: "read project branch" });
+  expectNoMergeWorktree();
+});
+
 test("cleanUp removes the project's worktrees and keeps its branches", async () => {
   expect(await integration.cleanUp(repo)).toEqual({ outcome: "removed" });
   expect(readdirSync(join(home, ".atelier/worktrees"))).toEqual([]);

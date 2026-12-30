@@ -161,6 +161,9 @@ export function createActions(
     ) {
       throw new ConflictError("The project was stopped");
     }
+    if (project.mode === "solo" && project.approvedAt) {
+      throw new ConflictError("The person approved the brief: end your run");
+    }
     if (!deps.inOrg(project.orgId, project.ownerId)) {
       throw new ConflictError(
         "The project's owner is no longer in the organization",
@@ -204,11 +207,8 @@ export function createActions(
     }
   }
 
-  /** What a quick task's coordinator may still send. */
-  function assertGoesOn({ ownerId }: Project, { task }: ProjectSession): void {
-    if (!task) return;
-    assertSeen(task);
-    // Done, answered or claimed: the person has it now.
+  /** Done, answered or claimed: the person has it now. */
+  function assertNotTaken({ ownerId }: Project, task: TaskSnapshot): void {
     const taken = itemsOf(task).some(
       (item) =>
         item.status === "dismissed" ||
@@ -218,11 +218,75 @@ export function createActions(
     if (taken) {
       throw new ConflictError("The person took this over: send nothing more");
     }
+  }
+
+  const openBrief = () => {
+    const open = openReview(inboxStore, projectId);
+    return open && isBrief(open);
+  };
+
+  /** What a quick task's coordinator may still send. */
+  function assertGoesOn(project: Project, { task }: ProjectSession): void {
+    if (!task) return;
+    assertSeen(task);
+    assertNotTaken(project, task);
+    if (openBrief()) {
+      throw new ConflictError(
+        "The brief waits for a person's approval: no new work before it",
+      );
+    }
     if (unchangedSends(projects, projectId).count >= MAX_UNCHANGED) {
       throw new ConflictError(
         `Your last ${MAX_UNCHANGED} messages changed nothing in the work: send no more, use report to tell the person where it stands`,
       );
     }
+  }
+
+  /** A quick task's brief is read in place of the turn's report, and its
+   * approval starts from what the checkout holds. */
+  async function assertPlannable(): Promise<void> {
+    const check = () => {
+      const { project, roster } = current(true);
+      const [session] = roster.sessions;
+      const task = session?.task;
+      if (!project.repoUrl) {
+        throw new ConflictError(
+          "There is no repository, and a planned project needs one: go on with this session, or report",
+        );
+      }
+      if (!session || !task) {
+        throw new ConflictError("There is no session to plan from");
+      }
+      assertUnspoken(task.taskId);
+      assertSeen(task);
+      assertNotTaken(project, task);
+      if (isAtWork(session)) {
+        throw new ConflictError(
+          "The session is working or has a message on its way: propose it when its turn has ended, you are run again then",
+        );
+      }
+      if (projects.hasEvent(reportKey(task))) {
+        throw new ConflictError(
+          "This turn was reported already: the person has your report. Propose it after a later turn",
+        );
+      }
+      return task;
+    };
+    const { sandboxId, cwd: repoDir } = check();
+    await deps.sandboxes.prepare(sandboxId, []);
+    const repo = { sandboxId, projectId, repoDir };
+    const read = await integration.adoptCheckout(repo);
+    if (read.outcome === "dirty") {
+      throw new ConflictError(
+        `The checkout has uncommitted work in ${read.files.join(", ")}: have the session commit it first (message_session), then propose the brief`,
+      );
+    }
+    if (read.outcome === "environment") {
+      throw new ConflictError(
+        `The checkout can't be read: ${read.step}: ${read.detail}`,
+      );
+    }
+    check();
   }
 
   function allow(refused: string | undefined): void {
@@ -469,6 +533,11 @@ export function createActions(
       }
       assertUnspoken(task.taskId);
       assertSeen(task);
+      if (openBrief()) {
+        throw new ConflictError(
+          "A brief waits for the person, and they read nothing else: send it again with update_brief if it has changed",
+        );
+      }
       if (projects.hasEvent(reportKey(task))) {
         throw new ConflictError("This turn was reported already");
       }
@@ -555,7 +624,10 @@ export function createActions(
     },
 
     async updateBrief({ brief, plan, proposedChecks }) {
-      const { project, roster } = current();
+      if (current(true).project.mode === "solo") await assertPlannable();
+      const { project, roster } = current(true);
+      const go = project.mode === "solo";
+      const task = go ? roster.sessions[0]?.task : undefined;
       const open = openReview(inboxStore, projectId);
       const text =
         brief === undefined ? project.brief : required("brief", brief);
@@ -614,12 +686,13 @@ export function createActions(
         checks,
         roster,
       );
-      const was = transaction(() => {
+      if (task) item.details.agentMessage = task.lastReply;
+      const { was, closed } = transaction(() => {
         projects.update(projectId, {
           brief: text,
           ...(plan !== undefined && { plan }),
           approvedAt: null,
-          phase: "decide",
+          ...(!go && { phase: "decide" }),
         });
         projects.addEvent(projectId, {
           kind: "brief",
@@ -628,13 +701,24 @@ export function createActions(
             title: item.title,
             proposedChecks: checks,
             rewritten: text !== project.brief,
+            // What the checkout held: approval is refused once it changed.
+            ...(task && { work: projects.event(endedKey(task))?.data.work }),
           },
         });
-        return inboxStore.put(item);
+        return {
+          was: inboxStore.put(item),
+          // One thing to read: a report of the agent's that showed goes.
+          closed: task
+            ? inbox.closeOpen(
+                { projectId },
+                (i) => i.id === turnItemId(task, "result"),
+              )
+            : [],
+        };
       });
       ended = true;
       show(item, was);
-      done(project);
+      done(project, closed);
       return {
         text: "Sent for approval. You are run again with the answer.",
         ends: true,

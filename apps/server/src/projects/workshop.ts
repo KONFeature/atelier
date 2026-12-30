@@ -637,17 +637,44 @@ export class Workshop {
     const { id } = project;
     const commands = runCommands(all, url);
     const { checks } = commands;
-    const { merged } = repoOf(readRoster(project, this.deps), url);
+    const state = repoOf(readRoster(project, this.deps), url);
+    const { merged } = state;
+    // Not on the session's commits, which may have broken a check.
+    const before = reason === "baseline" ? state.before : undefined;
     const result = await this.inSandbox(
       project,
       url,
-      async (repo) =>
-        (await this.open(project, repo, url)) ??
-        integration.checkProjectBranch(repo, checks),
+      async (repo) => {
+        const unopened = await this.open(project, repo, url);
+        if (unopened) return unopened;
+        const first = await integration.checkProjectBranch(
+          repo,
+          checks,
+          before,
+        );
+        if (
+          !before ||
+          before === state.base ||
+          first.outcome === "environment" ||
+          first.failures.length === 0
+        ) {
+          return first;
+        }
+        // Waived only if the session's work leaves it failing too.
+        const adopted = await integration.checkProjectBranch(
+          repo,
+          checks,
+          state.base,
+        );
+        if (adopted.outcome === "environment") return adopted;
+        const failed = new Set(first.failures.map((f) => f.command));
+        const still = adopted.failures.filter((f) => failed.has(f.command));
+        return { ...first, failures: still };
+      },
       {
         checks: all,
         isLive: reason === "requested",
-        isBefore: reason === "baseline" && !merged,
+        isBefore: reason === "baseline" && (!merged || !!before),
       },
     );
     const key = checkKey(id, url);
@@ -674,9 +701,13 @@ export class Workshop {
       ...(failures[0] && { output: failures[0].output }),
       text: error
         ? `The checks${where} could not run. ${error}`
-        : failing.length > 0
-          ? `Checks that fail on the project branch${where}: ${failing.join("; ")}`
-          : `All checks pass on the project branch${where}`,
+        : before
+          ? failing.length > 0
+            ? `Checks that failed before the work began and still fail${where}: ${failing.join("; ")}`
+            : `No check${where} that failed before the work began still fails`
+          : failing.length > 0
+            ? `Checks that fail on the project branch${where}: ${failing.join("; ")}`
+            : `All checks pass on the project branch${where}`,
     };
     const { changed, created } = transaction(() => {
       const current = projects.get(id);

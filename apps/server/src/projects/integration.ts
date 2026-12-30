@@ -489,13 +489,13 @@ git status --porcelain=v1 -z --no-renames --untracked-files=normal`,
 
   /** Runs every check on the project branch as it is, to know which ones
    * already fail before any builder is blamed. */
-  checkProjectBranch(repo: ProjectRepo, checks: RepoChecks) {
+  checkProjectBranch(repo: ProjectRepo, checks: RepoChecks, at?: string) {
     return attempt(async () => {
       const step = "read project branch";
       const { stdout } = await this.git(
         repo,
         step,
-        `git rev-parse --verify ${quote(projectRef(repo))}`,
+        `git rev-parse --verify ${quote(at ? `${at}^{commit}` : projectRef(repo))}`,
       );
       const head = oid(stdout.trim(), step);
       const { failures, beside } = await this.check(repo, head, checks, false);

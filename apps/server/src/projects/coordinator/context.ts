@@ -302,7 +302,7 @@ function stateBlock(c: CoordinatorContext): string {
       ),
     ),
     c.mission ? missionBlock(c.mission, c) : "",
-    ...(c.go
+    ...(c.go && !c.brief
       ? []
       : [
           wrap("plan", c.plan),
@@ -347,7 +347,7 @@ export interface Prompt {
 export function buildContext(c: CoordinatorContext): Prompt {
   const intro = [
     wrap("request", c.prompt),
-    ...(c.go ? [] : [wrap("brief", c.brief)]),
+    ...(c.go && !c.brief ? [] : [wrap("brief", c.brief)]),
   ];
   const state = clip(stateBlock(c), LIMITS.total - LIMITS.history);
   const room = LIMITS.history - intro.reduce((sum, b) => sum + b.length, 0);

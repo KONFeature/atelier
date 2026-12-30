@@ -237,6 +237,17 @@ describe("access to one row", () => {
   }
 });
 
+test("once a quick task's brief is approved, an API key can't dismiss", async () => {
+  const { ProjectStore } = await import("../projects/project.store.ts");
+  new ProjectStore().update(seeded.id, {
+    approvedAt: new Date().toISOString(),
+  });
+  const path = `/api/inbox/${seeded.itemId}/dismiss`;
+  expect((await call("ownerKey", "POST", path)).status).toBe(403);
+  expect(server.inbox.get(seeded.itemId)?.status).toBe("open");
+  expect((await call("owner", "POST", path)).status).toBe(204);
+});
+
 test("who claimed an item loses it with their membership", async () => {
   const item = `/api/inbox/${seeded.itemId}`;
   expect((await call("member", "POST", `${item}/claim`)).status).toBe(200);

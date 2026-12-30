@@ -212,6 +212,7 @@ describe("createCoordinator", () => {
     expect(body.tools.map((t) => t.name)).toEqual([
       "message_session",
       "read_session",
+      "update_brief",
       "report",
     ]);
     expect(JSON.stringify(bodies[0]?.messages)).toContain(

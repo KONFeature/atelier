@@ -186,6 +186,17 @@ export function checkFailedMessage(
   ].join("\n\n");
 }
 
+/** For the session of a quick task whose plan was approved. */
+export function commitMessage(files: string[]): string {
+  return (
+    "The person approved a plan to go on with this work, and it starts from what " +
+    `you committed. These files aren't committed:\n${list(files)}\n\n` +
+    "Commit what belongs to the task, and leave secrets out. Don't delete " +
+    "anything: list what should stay out of git in .git/info/exclude, or end " +
+    "your turn and say what it is. Don't push."
+  );
+}
+
 export function uncommittedMessage(branch: string, why: string): string {
   return (
     `Your work can't be merged: ${why}. Commit what belongs to it on ${branch}, ` +

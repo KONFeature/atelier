@@ -148,6 +148,9 @@ interface RepoState {
   base?: string;
   /** The commits of a solo session come before `base`. */
   adopted?: boolean;
+  /** Where an adopted one was before the session worked, when known: what
+   * already failed is measured there. */
+  before?: string;
   /** The project branch after its last merge. */
   merged?: { head: string; at: string };
   /** Merges made `onto` another commit than the one the server `left`. */
@@ -291,6 +294,9 @@ export function readRoster(
       if (data.state === "base") {
         repo.base = String(data.head);
         repo.adopted = data.adopted === true;
+        if (repo.adopted && !data.repo && project.startCommit) {
+          repo.before = project.startCommit;
+        }
       } else if (data.state === "check_requested") repo.checkRequested = true;
       else if (data.state === "checked") {
         const run = data as CheckRun;
@@ -454,6 +460,22 @@ export function awaitsApproval(
   return pending && role !== "explore" && !project.approvedAt;
 }
 
+/** For use in a transaction: a quick task's approved brief no longer holds. */
+export function withdrawApproval(
+  projects: ProjectStore,
+  projectId: string,
+  actor: ProjectEvent["actor"],
+): void {
+  projects.update(projectId, { approvedAt: null });
+  projects.addEvent(projectId, {
+    kind: "lifecycle",
+    actor,
+    data: {
+      text: "Withdrew the approval of the brief: the project stays a quick task",
+    },
+  });
+}
+
 /** For use in a transaction. Sessions not started yet were asked for in a plan
  * that stops here; the first one starts the project again. */
 export function storeStop(
@@ -470,7 +492,10 @@ export function storeStop(
     actor,
     data: { lifecycle: "stopped" },
   });
-  if (mode !== "coordinated") return;
+  if (mode !== "coordinated") {
+    if (projects.get(id)?.approvedAt) withdrawApproval(projects, id, actor);
+    return;
+  }
   for (const { taskId, pending } of readRoster(project, deps).sessions.slice(
     1,
   )) {
@@ -718,7 +743,8 @@ export function brokenOnBase(
   repo?: string,
 ): string[] {
   const run = baselineOf(roster, checks, repo);
-  return run?.head && run.head === repoOf(roster, repo).base ? run.failing : [];
+  const { base, before } = repoOf(roster, repo);
+  return run?.head && run.head === (before ?? base) ? run.failing : [];
 }
 
 /** Whether checks in `repo` ran next to the other repos at these `heads`. */
