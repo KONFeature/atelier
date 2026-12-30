@@ -322,6 +322,85 @@ test("the whole path: explore, brief, two builders, a conflict, review, pull req
   expect(server.inbox.open()).toEqual([]);
 });
 
+describe("a builder whose sandbox restarted", () => {
+  const cut = (taskId: string, restarts: number) =>
+    set(taskId, {
+      state: "failed",
+      lastError: "acp stopped",
+      interrupted: {
+        restarts,
+        command: "make",
+        at: new Date(h.clock.now).toISOString(),
+      },
+    });
+
+  test("wakes the coordinator once, when the sandbox is back", async () => {
+    const { id, builders } = await building(1);
+    const [build] = builders;
+    const runs = contexts.length;
+    const sent = h.tasks.delivered.length;
+    const calls = h.integration.calls.length;
+    const sandboxId = project(id).sandboxId ?? "";
+    h.sandboxes.booting.add(sandboxId);
+    await cut(build, 1);
+    await later(1);
+
+    expect(contexts).toHaveLength(runs);
+    expect(asked()).toEqual([]);
+    expect(stalled()).toBeUndefined();
+
+    server = h.boot();
+    await settled();
+    expect(contexts).toHaveLength(runs);
+    h.sandboxes.booting.delete(sandboxId);
+    script.push(async (a) => {
+      await a.messageSession({ sessionId: build, text: "Go on" });
+    });
+    await later(1);
+    server = h.boot();
+    await later(1);
+
+    expect(contexts).toHaveLength(runs + 1);
+    const ended = contexts
+      .at(-1)
+      ?.events.findLast((e) => e.kind === "session_ended");
+    expect(ended?.data).toMatchObject({ cutCommand: "make" });
+    expect(ended?.data.facts).toContain("(1 in a row)");
+    expect(ended?.data.facts).toContain("8 GB");
+    expect(h.tasks.delivered.slice(sent).map((m) => m.text)).toEqual(["Go on"]);
+    expect(h.integration.calls).toHaveLength(calls);
+    expect(asked()).toEqual([]);
+  });
+
+  test("shows as recovering to a coordinator woken meanwhile", async () => {
+    const { id, builders } = await building(1);
+    const [build] = builders;
+    h.sandboxes.booting.add(project(id).sandboxId ?? "");
+    await cut(build, 1);
+    server.projects.message(project(id), { text: "and?" }, "owner");
+    await later(1);
+
+    const seen = contexts.at(-1)?.sessions.find((s) => s.sessionId === build);
+    expect(seen?.state).toBe("recovering");
+  });
+
+  test("reaches the coordinator once the restarts are used up", async () => {
+    const { builders } = await building(1);
+    const [build] = builders;
+    const sent = h.tasks.delivered.length;
+    await cut(build, 3);
+
+    expect(h.tasks.delivered).toHaveLength(sent);
+    const ended = contexts
+      .at(-1)
+      ?.events.findLast((e) => e.kind === "session_ended");
+    expect(ended?.data.error).toStartWith(
+      "The sandbox restarted 3 times while the agent worked.",
+    );
+    expect(ended?.data.cutCommand).toBe("make");
+  });
+});
+
 test("a pull request merged before the coordinator wraps up ends the project", async () => {
   const { id, explorer } = await approved();
   await run(id, async (a) => {

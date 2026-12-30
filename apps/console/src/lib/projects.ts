@@ -348,6 +348,7 @@ function eventLabel(event: ProjectEventView): string {
       }
       break;
     case "message":
+      if (data.restart) return "told the agent to go on";
       if (data.finished) return "finished the project";
       if (data.role) return "asked for a new session";
       if (data.reply) return "answered";
@@ -363,6 +364,7 @@ function eventLabel(event: ProjectEventView): string {
     case "attempt":
       return RUN_LABELS[String(data.outcome)] ?? "ran";
     case "session_ended":
+      if (data.facts) return "saw the sandbox restart under a session";
       if (data.state === "failed") return "saw a session fail";
       return data.state === "cancelled"
         ? "saw a session cancelled"
@@ -423,6 +425,10 @@ export function describeEvent(
     event.data.mode ||
     event.kind === "trigger" ||
     event.kind === "attempt_result";
-  const text = fixed ? undefined : eventText(event);
+  const text = fixed
+    ? undefined
+    : event.data.restart
+      ? "The sandbox restarted, and the agent was told to go on."
+      : eventText(event);
   return { who, what: to ? `wrote to “${to}”` : what, text };
 }

@@ -28,6 +28,7 @@ import {
   transaction,
 } from "./project.store.ts";
 import { isPullOf } from "./pull-requests.ts";
+import { isRecovering } from "./restarts.ts";
 import {
   changedRepos,
   checksOf,
@@ -66,6 +67,7 @@ export interface WakesDeps {
   ) => CoordinatorActions;
   merging: (projectId: string) => string | undefined;
   wake: (projectId: string) => Promise<void>;
+  inOrg: (orgId: string, userId: string) => boolean;
   now: () => number;
 }
 
@@ -331,7 +333,9 @@ export class Wakes {
           role: s.role,
           title: s.title,
           ...(s.repo && { repo: repoName(project, roster, s.repo) }),
-          state: s.state,
+          state: isRecovering(this.deps, project, s.task)
+            ? "recovering"
+            : s.state,
           ...(integration && {
             integration:
               last?.givenUp && last.state === integration

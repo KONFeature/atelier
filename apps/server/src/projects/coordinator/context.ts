@@ -153,14 +153,17 @@ function eventBlock(e: ProjectEvent): string {
     from === "person" && e.data.itemId
       ? splitAnswer(e.data as Answered)
       : undefined;
+  // The command a restart cut short is the agent's too.
+  const { cutCommand, ...own } = e.data;
+  const agent = split?.agent ?? (cutCommand ? { cutCommand } : undefined);
   return [
     `<event seq="${e.seq}" kind="${e.kind}" from="${from}"${session} at="${e.at}">`,
-    json(split?.person ?? e.data, LIMITS.event),
+    json(split?.person ?? own, LIMITS.event),
     "</event>",
-    ...(split
+    ...(agent
       ? [
           `<agent_text event="${e.seq}">`,
-          json(split.agent, LIMITS.text),
+          json(agent, LIMITS.text),
           "</agent_text>",
         ]
       : []),

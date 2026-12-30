@@ -7,6 +7,7 @@
 export { AgentDispatch } from "./acp/agent-dispatch.ts";
 export type {
   Delivery,
+  Interruption,
   MessageInput,
   ProjectTasks,
   StartTaskInput,
@@ -15,6 +16,7 @@ export type {
   TaskSnapshot,
   TaskState,
 } from "./project-tasks.ts";
+export { RESTART_KEY, RESTART_WAIT_MS } from "./project-tasks.ts";
 export { SessionService } from "./session.service.ts";
 export { AgentTaskService } from "./task.service.ts";
 export { DrizzleTaskStore } from "./task.store.ts";

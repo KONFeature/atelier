@@ -28,6 +28,7 @@ import {
   transaction,
 } from "./project.store.ts";
 import { answersMessage, readQuestions } from "./questions-block.ts";
+import { endedKey, failureText, isResuming, MAX_RESTARTS } from "./restarts.ts";
 import { pullsOf, storeStop } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { assertCanWork, isBusy } from "./status.ts";
@@ -75,6 +76,7 @@ export interface InboxServiceDeps {
   deliveries: Deliveries;
   hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
+  now?: () => number;
   userName: (userId: string) => string;
   /** Step the project now: its coordinator has an answer. */
   wake: (projectId: string) => void;
@@ -181,7 +183,9 @@ export class InboxService {
     }));
     // How a turn ended is for the coordinator, when there is one.
     const coordinated = project?.mode === "coordinated";
-    const ended = coordinated ? undefined : this.turnItem(task, project);
+    const resuming = !!project && isResuming(this.deps, project, task);
+    const ended =
+      coordinated || resuming ? undefined : this.turnItem(task, project);
     // A turn that ended to wait for an answer has nothing else to say, not
     // even once the answer is on its way: its item is stored closed.
     const asked = questions.some((q) => {
@@ -208,7 +212,9 @@ export class InboxService {
         inbox.close(silent.id, "resolved");
       }
       const outcomes = wanted.map((item) => ({ item, was: inbox.put(item) }));
-      if (project && !isBusy(task) && task.turnCount > 0) {
+      if (project && !isBusy(task) && !resuming && task.turnCount > 0) {
+        const cut = task.interrupted;
+        const usedUp = cut && cut.restarts > MAX_RESTARTS;
         projects.addEvent(project.id, {
           kind: "session_ended",
           actor: { kind: "agent", taskId: task.taskId },
@@ -216,12 +222,20 @@ export class InboxService {
           data: {
             state: task.state,
             costUsd: task.costUsd,
+            // The command is the agent's text: apart from Atelier's words.
+            ...(usedUp && {
+              error: failureText({
+                ...task,
+                interrupted: { ...cut, command: undefined },
+              }),
+              cutCommand: cut.command,
+            }),
             ...(coordinated &&
               task.role === "build" &&
               task.state === "idle" &&
               questions.length === 0 && { mergeFollows: true }),
           },
-          key: `ended:${task.taskId}:${task.turnCount}`,
+          key: endedKey(task),
         });
       }
       return {
@@ -323,7 +337,7 @@ export class InboxService {
       title,
       body:
         task.state === "failed"
-          ? (task.lastError ?? "The session failed.")
+          ? (failureText(task) ?? "The session failed.")
           : `The session stopped before it was done.\n\n${task.lastReply}`,
       details:
         task.state === "failed" && task.lastError

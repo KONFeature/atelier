@@ -11,7 +11,11 @@ import {
   type ProjectSummary,
   type UpdateProjectRequest,
 } from "@atelier/spec";
-import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
+import type {
+  ProjectTasks,
+  TaskSnapshot,
+  TaskState,
+} from "../sessions/index.ts";
 import {
   ConflictError,
   NotFoundError,
@@ -44,6 +48,7 @@ import {
 import { firstExplorePrompt } from "./prompts.ts";
 import { readQuestions } from "./questions-block.ts";
 import { resolveChecks } from "./repos.ts";
+import { isRecovering } from "./restarts.ts";
 import {
   awaitsApproval,
   baseEvent,
@@ -94,6 +99,7 @@ export interface ProjectServiceDeps {
   hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
   userName: (userId: string) => string;
+  now?: () => number;
 }
 
 export class ProjectService {
@@ -163,7 +169,7 @@ export class ProjectService {
               taskId: s.taskId,
               title: s.title,
               role: s.role ?? "solo",
-              state: s.state,
+              state: this.stateShown(project, s.state, s),
               ...(s.branch && { branch: s.branch }),
               // Its questions are in the inbox item, not to be read as raw JSON.
               lastReply: readQuestions(s.lastReply)?.body ?? s.lastReply,
@@ -205,7 +211,7 @@ export class ProjectService {
       taskId,
       title,
       role,
-      state,
+      state: this.stateShown(project, state, task),
       ...(branch && { branch }),
       ...(repo && { repoUrl: repo }),
       ...(integration && { integration }),
@@ -246,6 +252,15 @@ export class ProjectService {
     );
   }
 
+  /** A session being repaired hasn't failed: the person isn't told it did. */
+  private stateShown(
+    project: Project,
+    state: TaskState,
+    task: TaskSnapshot | undefined,
+  ): TaskState {
+    return isRecovering(this.deps, project, task) ? "recovering" : state;
+  }
+
   private sessions(projectId: string): TaskSnapshot[] {
     return this.deps.tasks.snapshots({ projectId });
   }
@@ -270,10 +285,14 @@ export class ProjectService {
         ? projectStatus(
             project,
             sessions.length > 0
-              ? readRoster(project, this.deps).sessions.filter(
-                  // One that waits for a person isn't at work.
-                  (s) => !(s.pending && (over || awaitsApproval(project, s))),
-                )
+              ? readRoster(project, this.deps)
+                  .sessions.filter(
+                    // One that waits for a person isn't at work.
+                    (s) => !(s.pending && (over || awaitsApproval(project, s))),
+                  )
+                  .map((s) => ({
+                    state: this.stateShown(project, s.state, s.task),
+                  }))
               : [],
             // The result of a round holds back no other.
             scheduled
@@ -282,7 +301,13 @@ export class ProjectService {
             supervisor.coordinated.isWorking(project.id),
             scheduled,
           )
-        : projectStatus(project, sessions, openItems),
+        : projectStatus(
+            project,
+            sessions.map((s) => ({
+              state: this.stateShown(project, s.state, s),
+            })),
+            openItems,
+          ),
       ...(project.phase && { phase: project.phase as ProjectPhase }),
       orgId: project.orgId,
       ownerId: project.ownerId,

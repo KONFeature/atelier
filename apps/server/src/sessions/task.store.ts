@@ -48,6 +48,8 @@ export interface PendingTurn {
   /** The acp process run it was sent to. */
   run?: { pid: number; startedAt: string };
   startedAt: string;
+  /** The command it runs now. */
+  command?: { id: string; text: string };
 }
 
 /** Git state of the sandbox's working directory at the end of a turn. Every
@@ -86,6 +88,10 @@ export interface StoredTask {
   costUsd?: number;
   pendingTurn?: PendingTurn;
   held?: boolean;
+  /** Turns in a row a restart cut short. */
+  restarts?: number;
+  /** The last turn was one of them. */
+  interrupted?: { command?: string; at: string };
 }
 
 export interface StoredQuestion extends TaskQuestion {
@@ -153,7 +159,9 @@ const MAYBE_READ =
 
 type Row = typeof agentTasks.$inferSelect;
 
-function toRow(task: StoredTask): Row {
+function toRow({ restarts, interrupted, ...task }: StoredTask): Row {
+  // Kept with the pending turn, so without a column of their own.
+  const turn = { ...task.pendingTurn, restarts, interrupted };
   return {
     ...task,
     lastError: task.lastError ?? null,
@@ -163,7 +171,10 @@ function toRow(task: StoredTask): Row {
     branch: task.branch ?? null,
     lastActivityAt: task.lastActivityAt ?? null,
     costUsd: task.costUsd ?? null,
-    pendingTurn: task.pendingTurn ? JSON.stringify(task.pendingTurn) : null,
+    pendingTurn:
+      task.pendingTurn || restarts !== undefined || interrupted
+        ? JSON.stringify(turn)
+        : null,
     held: task.held ?? false,
   };
 }
@@ -195,9 +206,22 @@ function fromRow(row: Row): StoredTask {
     ...(lastActivityAt !== null && { lastActivityAt }),
     ...(costUsd !== null && { costUsd }),
     ...(held && { held }),
-    ...(pendingTurn !== null && {
-      pendingTurn: JSON.parse(pendingTurn) as PendingTurn,
-    }),
+    ...(pendingTurn !== null && fromTurnColumn(pendingTurn)),
+  };
+}
+
+function fromTurnColumn(
+  column: string,
+): Pick<StoredTask, "pendingTurn" | "restarts" | "interrupted"> {
+  const { restarts, interrupted, ...turn } = JSON.parse(column) as Pick<
+    StoredTask,
+    "restarts" | "interrupted"
+  > &
+    Partial<PendingTurn>;
+  return {
+    ...(turn.requestId && { pendingTurn: turn as PendingTurn }),
+    ...(restarts !== undefined && { restarts }),
+    ...(interrupted && { interrupted }),
   };
 }
 

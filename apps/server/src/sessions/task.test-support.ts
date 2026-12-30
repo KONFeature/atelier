@@ -53,6 +53,8 @@ export function makeFake(
     nextSession: 1,
     connection: 0,
     unseenRestart: false,
+    /** What the agent says about the acp run a failed prompt was sent to. */
+    restarted: false as boolean | undefined,
     stillLiveCalls: 0,
     status: opts.status ?? "running",
     /** What the end-of-turn git summary command prints. */
@@ -69,7 +71,7 @@ export function makeFake(
     recovery: "running" as
       | "running"
       | Error
-      | { gone: string }
+      | { gone: string; interrupted?: true }
       | { ended: TurnEnd; history: SessionNotification["update"][] },
   };
   useTestDatabase();
@@ -95,6 +97,7 @@ export function makeFake(
       }
       return connection === state.connection;
     },
+    restarted: async () => state.restarted,
     prompt: (text: string, onSending?: (sent: SentPrompt) => void) =>
       new Promise<{ stopReason: string }>((resolve, reject) => {
         prompts.push({

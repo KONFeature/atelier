@@ -36,6 +36,10 @@ export interface ProjectSandboxes {
   /** The org it runs in, "" for none; undefined when it doesn't exist. */
   orgOf(sandboxId: string): string | undefined;
   isRunning(sandboxId: string): boolean;
+  /** Its agent process runs, so after a restart it has its config back. */
+  agentRuns(sandboxId: string): Promise<boolean>;
+  /** From its spec; undefined when unknown. */
+  memoryMb(sandboxId: string): number | undefined;
   /** Does nothing when it is gone. */
   destroy(sandboxId: string, ownerId: string): Promise<void>;
 }

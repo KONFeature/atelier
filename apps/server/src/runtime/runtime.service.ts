@@ -524,6 +524,11 @@ export class RuntimeService {
     return this.sandboxes.get(id)?.status;
   }
 
+  /** The memory its spec asks for, or undefined when it says nothing. */
+  getMemoryMb(id: string): number | undefined {
+    return this.sandboxes.get(id)?.spec.resources?.memoryMb;
+  }
+
   /** A sandbox's opaque metadata and annotations, or undefined when it is
    * unknown. A synchronous store read like `getSshHostKeys`: the SSH gateway
    * calls it on every authentication attempt. */

@@ -27,6 +27,7 @@ import {
 } from "./project.store.ts";
 import { firstExplorePrompt } from "./prompts.ts";
 import { isPullOf, type PullRequests } from "./pull-requests.ts";
+import { resume } from "./restarts.ts";
 import {
   type Checkout,
   pullsOf,
@@ -228,6 +229,7 @@ export class Supervisor {
         await tasks.cancelTurn(taskId);
       }
     }
+    resume(this.deps, project, tasks.snapshot(taskId) ?? task);
     const current = tasks.snapshot(taskId) ?? task;
     inbox.sync(current, project);
     const { state, turnCount, costUsd, queuedMessages } = current;

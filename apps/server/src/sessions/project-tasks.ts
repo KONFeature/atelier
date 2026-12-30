@@ -23,6 +23,20 @@ export type TaskState =
   | "failed"
   | "cancelled";
 
+/** Starts the id of the message a project sends after a restart. */
+export const RESTART_KEY = "message:restart:";
+/** An interrupted turn not resumed by then stays failed. */
+export const RESTART_WAIT_MS = 15 * 60_000;
+
+/** A turn the sandbox or its agent process restarted under. */
+export interface Interruption {
+  /** In a row; 0 once a person wrote, whose message then goes on. */
+  restarts: number;
+  /** Untrusted agent text, one line. */
+  command?: string;
+  at: string;
+}
+
 export interface TaskSnapshot {
   taskId: string;
   projectId?: string;
@@ -38,6 +52,8 @@ export interface TaskSnapshot {
   turnCount: number;
   lastReply: string;
   lastError?: string;
+  /** With `failed`: the machine cut the turn short. */
+  interrupted?: Interruption;
   result?: TaskResult;
   /** Messages the agent hasn't got yet. */
   queuedMessages: number;

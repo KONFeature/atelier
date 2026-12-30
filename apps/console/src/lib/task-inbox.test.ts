@@ -77,4 +77,9 @@ describe("finishedSince", () => {
       "b",
     ]);
   });
+
+  test("leaves a project's failure to the project", () => {
+    const failed = { ...task("a", "failed"), source: "project" };
+    expect(finishedSince([task("a", "running")], [failed])).toEqual([]);
+  });
 });

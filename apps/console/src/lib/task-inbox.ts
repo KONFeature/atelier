@@ -9,6 +9,7 @@ export interface InboxTaskLike {
   taskId: string;
   status: string;
   updatedAt: string;
+  source?: string;
 }
 
 /** taskId → the `updatedAt` the user last saw. */
@@ -79,7 +80,8 @@ export function pruneSeen(
 }
 
 /** Tasks that moved from running to idle/failed between two polls. Tasks not
- * in `previous` are ignored: a first load must not notify for old work. */
+ * in `previous` are ignored: a first load must not notify for old work. A
+ * project reports its own failures. */
 export function finishedSince<T extends InboxTaskLike>(
   previous: readonly InboxTaskLike[],
   next: readonly T[],
@@ -88,7 +90,8 @@ export function finishedSince<T extends InboxTaskLike>(
   return next.filter(
     (t) =>
       before.get(t.taskId) === "running" &&
-      (t.status === "idle" || t.status === "failed"),
+      (t.status === "idle" ||
+        (t.status === "failed" && t.source !== "project")),
   );
 }
 

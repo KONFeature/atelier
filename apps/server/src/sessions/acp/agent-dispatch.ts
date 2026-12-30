@@ -234,6 +234,9 @@ export interface AgentSession {
    * the session was opened on still runs: a restart the connection didn't
    * see (see {@link AcpRun}) drops the connection and gives false. */
   stillLive(): Promise<boolean>;
+  /** Whether the acp run it was opened on is over; undefined while the
+   * sandbox's agent can't say. */
+  restarted(): Promise<boolean | undefined>;
   /** `onSending` runs right before the request goes out. */
   prompt(
     text: string,
@@ -345,6 +348,7 @@ class SandboxAcpConnection {
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   /** When `run` was last confirmed as the current one. */
   private runCheckedAt = 0;
+  private runLost = false;
   private runWatch: ReturnType<typeof setInterval> | undefined;
 
   /** Whether the socket has been torn down (idle-close or peer drop). A session
@@ -671,12 +675,20 @@ class SandboxAcpConnection {
       { sandboxId: this.sandboxId, was: this.run, now: current },
       "acp process run changed under a live ACP connection; dropping it",
     );
+    this.runLost = true;
     this.close(
       new Error(
         `The sandbox's agent process (acp) ${current ? "restarted" : "stopped"} (a crash or a restart), so this ACP session dropped; prompting the task again reopens it`,
       ),
     );
     return false;
+  }
+
+  async restarted(): Promise<boolean | undefined> {
+    if (this.runLost || !this.run) return this.runLost;
+    const current = await this.currentRun();
+    if (current === undefined) return undefined;
+    return current === null || !sameRun(current, this.run);
   }
 
   /** Check the run every `runWatchMs` while a turn is in flight. */
@@ -1199,6 +1211,7 @@ export class AgentDispatch {
         return !conn.isClosed;
       },
       stillLive: () => conn.verifyRun(),
+      restarted: () => conn.restarted(),
       prompt: async (text, onSending) => {
         // Re-resolve the owning connection each prompt. If it dropped (acp
         // restart / idle-close race) and was replaced, the agent-side session
@@ -1255,7 +1268,7 @@ export class AgentDispatch {
   async recoverTurns(
     sandboxId: string,
     turns: RecoverTurnInput[],
-  ): Promise<(RecoveredTurn | { gone: string })[]> {
+  ): Promise<(RecoveredTurn | { gone: string; interrupted?: true })[]> {
     const run = await this.acpRun(sandboxId);
     if (run === undefined) {
       throw new Error(`The agent of sandbox ${sandboxId} can't be reached`);
@@ -1264,6 +1277,7 @@ export class AgentDispatch {
       run === null || (turn.run !== undefined && !sameRun(turn.run, run));
     const gone = {
       gone: `The sandbox's agent process (acp) ${run ? "restarted" : "stopped"}, which ended this turn`,
+      interrupted: true as const,
     };
     if (turns.every(isGone)) return turns.map(() => gone);
 

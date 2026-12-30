@@ -24,6 +24,7 @@ import {
   type ProjectEvent,
   transaction,
 } from "./project.store.ts";
+import { isRecovering, reportRestart } from "./restarts.ts";
 import {
   baseEvent,
   changedRepos,
@@ -169,6 +170,9 @@ export class CoordinatedProjects {
           .map((s) => tasks.cancelTurn(s.taskId, running ? undefined : "hold")),
       );
     }
+    for (const { taskId } of tasks.snapshots({ projectId: id })) {
+      await reportRestart(this.deps, id, taskId);
+    }
     const snapshots = tasks.snapshots({ projectId: id });
     for (const task of snapshots) inbox.sync(task, project);
     this.followSilence(project, snapshots);
@@ -296,11 +300,14 @@ export class CoordinatedProjects {
       !undelivered.held &&
       !failed &&
       this.now() - quietSince < SILENCE_MS;
+    // The coordinator hasn't heard yet: its sandbox isn't back.
+    const restarting = tasks.some((t) => isRecovering(this.deps, project, t));
     const goesOn =
       tasks.some(isBusy) ||
       this.isWorking(id) ||
       (mayWork &&
-        (mayArrive ||
+        (restarting ||
+          mayArrive ||
           this.workshop.hasWork(project) ||
           this.wakes.willRun(project)));
     const mission = readMission(id, projects);

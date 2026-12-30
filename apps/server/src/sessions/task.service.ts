@@ -42,9 +42,10 @@
  * reachable by the owner that dispatched it; anyone else gets NotFound, so
  * task ids don't leak existence.
  */
-import type {
-  SessionNotification,
-  SessionUpdate,
+import {
+  RequestError,
+  type SessionNotification,
+  type SessionUpdate,
 } from "@agentclientprotocol/sdk";
 import type { AgentTodo } from "@atelier/spec";
 import { VM } from "../config/constants.ts";
@@ -65,15 +66,17 @@ import type {
   RecoveredTurn,
 } from "./acp/agent-dispatch.ts";
 import type { TurnEnd } from "./acp/turn-watch.ts";
-import type {
-  Delivery,
-  MessageInput,
-  ProjectTasks,
-  StartTaskInput,
-  TaskFilter,
-  TaskQuestion,
-  TaskSnapshot,
-  TaskState,
+import {
+  type Delivery,
+  type MessageInput,
+  type ProjectTasks,
+  RESTART_KEY,
+  RESTART_WAIT_MS,
+  type StartTaskInput,
+  type TaskFilter,
+  type TaskQuestion,
+  type TaskSnapshot,
+  type TaskState,
 } from "./project-tasks.ts";
 import type {
   PendingTurn,
@@ -125,6 +128,9 @@ const ACTIVITY_PERSIST_MS = 10_000;
  * something. Silence only: a turn that reports runs as long as it needs. */
 const DEFAULT_RECOVERY_SILENCE_MS = 60 * 60 * 1000;
 const DEFAULT_RECOVERY_RETRY_MS = 5_000;
+/** A replaced VM's agent can't say for a while: asked this often. */
+const RESTART_ASKS = 60;
+const COMMAND_CHARS = 200;
 
 /** What the caller sees. `idle` = last turn finished and the task accepts
  * another prompt; `failed`/`cancelled` accept one too (a dead session just
@@ -301,6 +307,8 @@ interface TaskRecord {
   costUsd?: number;
   /** The prompt in flight, once it was sent. */
   pendingTurn?: PendingTurn;
+  restarts?: number;
+  interrupted?: StoredTask["interrupted"];
   /** Status while no turn ran in this process (a restored task). */
   baseStatus: StoredTaskStatus;
   /** Turns of earlier processes: this process's `turns` start after them. */
@@ -716,10 +724,23 @@ export class AgentTaskService implements ProjectTasks {
     if (!task) throw new NotFoundError("Task", input.taskId);
     if (this.statusOf(task) !== "running") this.assertTurnsLeft(task);
     store.addMessage(input);
+    if (input.actor.kind === "user") this.personSpoke(task);
     const delivery = await this.send(task, input.messageId);
     // It replaces an answer. Only now, so the agent has it when its dialog ends.
     if (input.actor.kind === "user") this.questions.replace(task.id);
     return delivery;
+  }
+
+  /** Their message goes on its own, and the restarts count again. */
+  private personSpoke(task: TaskRecord): void {
+    if (!task.restarts && !task.interrupted) return;
+    task.restarts = 0;
+    for (const { messageId } of this.deps.store.queuedMessages(task.id)) {
+      if (messageId.startsWith(RESTART_KEY)) {
+        this.deps.store.markDelivered(messageId, -1);
+      }
+    }
+    this.persist(task);
   }
 
   async drain(): Promise<void> {
@@ -738,6 +759,8 @@ export class AgentTaskService implements ProjectTasks {
     input: Parameters<ProjectTasks["answer"]>[0],
   ): Promise<Delivery> {
     const { taskId, messageId } = this.questions.answer(input);
+    const answered = this.load(taskId);
+    if (answered && input.actor.kind === "user") this.personSpoke(answered);
     this.changed(taskId);
     if (!messageId) return "in_turn";
     const task = this.load(taskId);
@@ -807,6 +830,13 @@ export class AgentTaskService implements ProjectTasks {
       lastReply: stored.lastReply,
       ...(state === "failed" &&
         stored.lastError && { lastError: stored.lastError }),
+      ...(state === "failed" &&
+        stored.interrupted && {
+          interrupted: {
+            ...stored.interrupted,
+            restarts: stored.restarts ?? 0,
+          },
+        }),
       ...(stored.result && { result: stored.result }),
       queuedMessages: this.deps.store.queuedMessages(stored.id).length,
       ...(stored.held && { held: true }),
@@ -861,6 +891,16 @@ export class AgentTaskService implements ProjectTasks {
         const [message] = store.queuedMessages(task.id);
         if (!message || !this.maySend(task)) break;
         const { messageId } = message;
+        if (messageId.startsWith(RESTART_KEY)) {
+          const at = task.interrupted?.at;
+          if (!at || Date.now() - Date.parse(at) >= RESTART_WAIT_MS) {
+            store.markDelivered(messageId, -1);
+            this.changed(task.id);
+            continue;
+          }
+          // It wakes nothing: a pause stands.
+          if (this.deps.runtime.getStatus(task.sandboxId) !== "running") break;
+        }
         const turn = task.turns.at(-1);
         if (turn?.status === "running") {
           // Steering ahead of the prompt itself would find no turn.
@@ -998,10 +1038,14 @@ export class AgentTaskService implements ProjectTasks {
   private async pickUp(
     task: TaskRecord,
     turn: TaskTurn,
-    recovered: RecoveredTurn | { gone: string },
+    recovered: RecoveredTurn | { gone: string; interrupted?: true },
   ): Promise<void> {
     if ("gone" in recovered) {
-      await this.endTurn(task, turn, { error: recovered.gone });
+      const { gone: error, interrupted } = recovered;
+      await this.endTurn(task, turn, {
+        error,
+        ...(interrupted && this.mayResume(task, turn) && { interrupted }),
+      });
       return;
     }
     const { session, ended, end } = recovered;
@@ -1101,6 +1145,7 @@ export class AgentTaskService implements ProjectTasks {
     task.updatedAt = turn.startedAt;
     task.lastActivityAt = turn.startedAt;
     task.pendingTurn = undefined;
+    task.interrupted = undefined;
     task.held = false;
     task.retry = undefined;
     task.lastPrompt = preview(prompt);
@@ -1163,14 +1208,43 @@ export class AgentTaskService implements ProjectTasks {
       });
     } catch (err) {
       end = { error: errorMessage(err) };
+      if (await this.cutByRestart(task, turn, err)) end.interrupted = true;
     }
     await this.endTurn(task, turn, end);
+  }
+
+  /** A project's turn nobody stopped, in a sandbox that still runs. */
+  private mayResume(task: TaskRecord, turn: TaskTurn): boolean {
+    return (
+      !!task.projectId &&
+      !task.closed &&
+      !task.held &&
+      !turn.cancelRequested &&
+      this.deps.runtime.getStatus(task.sandboxId) === "running"
+    );
+  }
+
+  /** Whether a sent prompt failed because its acp run ended under it. */
+  private async cutByRestart(
+    task: TaskRecord,
+    turn: TaskTurn,
+    err: unknown,
+  ): Promise<boolean> {
+    // An error the agent answered with is its own.
+    if (err instanceof RequestError || !task.pendingTurn) return false;
+    for (let asked = 0; asked < RESTART_ASKS; asked++) {
+      if (!this.mayResume(task, turn)) return false;
+      const restarted = await task.handle?.restarted();
+      if (restarted !== undefined) return restarted;
+      await Bun.sleep(this.recoveryRetryMs);
+    }
+    return false;
   }
 
   private async endTurn(
     task: TaskRecord,
     turn: TaskTurn,
-    { stopReason, error }: TurnEnd,
+    { stopReason, error, interrupted }: TurnEnd,
   ): Promise<void> {
     if (turn.status !== "running" || turn.ending) return;
     turn.ending = true;
@@ -1199,6 +1273,7 @@ export class AgentTaskService implements ProjectTasks {
         ? reply.slice(0, STORED_REPLY_CHARS)
         : reply.slice(-STORED_REPLY_CHARS);
     task.lastError = turn.error;
+    const command = task.pendingTurn?.command?.text;
     task.pendingTurn = undefined;
     // The agent drops what it was sent but hadn't read, and doesn't say what.
     if (turn.status === "cancelled" || failed) {
@@ -1207,6 +1282,18 @@ export class AgentTaskService implements ProjectTasks {
         turn.index,
         new Date(turn.startedAt).toISOString(),
       );
+    }
+    if (interrupted) {
+      const spoke = this.deps.store
+        .queuedMessages(task.id)
+        .some((m) => m.actor.kind === "user");
+      task.restarts = spoke ? 0 : (task.restarts ?? 0) + 1;
+      task.interrupted = {
+        ...(command && { command }),
+        at: new Date(turn.endedAt).toISOString(),
+      };
+    } else if (turn.status === "completed") {
+      task.restarts = undefined;
     }
     if (!task.closed) this.questions.endTurn(task.id, failed);
     this.persist(task);
@@ -1234,6 +1321,7 @@ export class AgentTaskService implements ProjectTasks {
 
   private async stopTurn(task: TaskRecord): Promise<void> {
     const turn = task.turns.at(-1);
+    if (turn) turn.cancelRequested = true;
     const until = Date.now() + CANCEL_SETTLE_MS;
     do {
       await this.cancelInFlight(task);
@@ -1294,6 +1382,36 @@ export class AgentTaskService implements ProjectTasks {
     const turn = task.turns.at(-1);
     if (turn?.status !== "running") return;
     if (this.capture(turn, update)) task.updatedAt = Date.now();
+    this.trackCommand(task, update);
+  }
+
+  /** Stored while it runs: a restarted server has no other way to know. */
+  private trackCommand(task: TaskRecord, update: SessionUpdate): void {
+    const sent = task.pendingTurn;
+    if (
+      !sent ||
+      (update.sessionUpdate !== "tool_call" &&
+        update.sessionUpdate !== "tool_call_update")
+    ) {
+      return;
+    }
+    const { toolCallId: id, status, kind, title, rawInput } = update;
+    if (status === "completed" || status === "failed") {
+      if (sent.command?.id !== id) return;
+      sent.command = undefined;
+    } else {
+      const raw = (rawInput as { command?: unknown } | undefined)?.command;
+      const command =
+        typeof raw === "string" ? raw : kind === "execute" ? title : undefined;
+      if (!command) return;
+      const line = redactAgentUrl(command)
+        .replace(/[\s\p{Cc}]+/gu, " ")
+        .trim();
+      const text = line.slice(0, COMMAND_CHARS);
+      if (sent.command?.text === text) return;
+      sent.command = { id, text };
+    }
+    this.persist(task);
   }
 
   /** Whether the update was one of those a turn keeps. */
@@ -1581,6 +1699,8 @@ export class AgentTaskService implements ProjectTasks {
       persistedAt: Date.now(),
       costUsd: stored.costUsd,
       pendingTurn,
+      restarts: stored.restarts,
+      interrupted: stored.interrupted,
       baseStatus: stored.status,
       held: stored.held,
       turnOffset: stored.turnCount - interrupted.length,
@@ -1623,6 +1743,8 @@ export class AgentTaskService implements ProjectTasks {
       costUsd: task.costUsd,
       pendingTurn: task.pendingTurn,
       held: task.held,
+      restarts: task.restarts,
+      interrupted: task.interrupted,
     };
   }
 

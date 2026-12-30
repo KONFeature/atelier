@@ -254,7 +254,10 @@ describe("recoverTurns", () => {
     const { agent, sent } = await interrupted();
     agent.state.run = { pid: 2, startedAt: "t2" };
     const { result } = await recover(agent, sent);
-    expect(result).toEqual({ gone: expect.stringContaining("restarted") });
+    expect(result).toEqual({
+      gone: expect.stringContaining("restarted"),
+      interrupted: true,
+    });
     expect(agent.attaches).toHaveLength(1);
   });
 

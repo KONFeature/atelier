@@ -77,6 +77,13 @@ describe("describeEvent", () => {
   });
 });
 
+test("a restart is told in one sentence, not with the message sent", () => {
+  const data = { restart: true, text: "the message" };
+  expect(describeEvent(event("message", data)).text).toBe(
+    "The sandbox restarted, and the agent was told to go on.",
+  );
+});
+
 test("only a github.com repo is shortened", () => {
   expect(repoLabel("https://github.com/acme/shop.git")).toBe("acme/shop");
   expect(repoLabel("git@github.com:acme/shop")).toBe("acme/shop");

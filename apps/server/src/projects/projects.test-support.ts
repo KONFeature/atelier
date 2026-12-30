@@ -45,7 +45,7 @@ class FakeTasks implements ProjectTasks {
   readonly answers: Parameters<ProjectTasks["answer"]>[0][] = [];
   startError?: Error;
   deliverError?: Error;
-  private readonly listeners = new Set<(taskId: string) => void>();
+  readonly listeners = new Set<(taskId: string) => void>();
 
   add(task: Partial<TaskSnapshot> & { taskId: string }): TaskSnapshot {
     const now = new Date().toISOString();
@@ -142,7 +142,11 @@ class FakeTasks implements ProjectTasks {
     }
     this.delivered.push(input);
     const { turnCount } = this.tasks.get(input.taskId) as TaskSnapshot;
-    this.set(input.taskId, { state: "running", turnCount: turnCount + 1 });
+    this.set(input.taskId, {
+      state: "running",
+      turnCount: turnCount + 1,
+      interrupted: undefined,
+    });
     return "prompted";
   }
 
@@ -228,6 +232,17 @@ class FakeSandboxes implements ProjectSandboxes {
 
   isRunning(id: string): boolean {
     return this.states.get(id)?.kind === "ready";
+  }
+
+  /** Those whose agent doesn't run yet. */
+  readonly booting = new Set<string>();
+
+  async agentRuns(id: string) {
+    return !this.booting.has(id);
+  }
+
+  memoryMb(): number | undefined {
+    return 8192;
   }
 
   async destroy(id: string) {
@@ -469,6 +484,8 @@ export function createHarness(overrides: Partial<ProjectsDeps> = {}) {
   };
   /** A server process over the same database, sessions and sandboxes. */
   const boot = () => {
+    // The process before it is gone: it hears nothing more.
+    tasks.listeners?.clear();
     const container = createProjectsContainer(deps);
     container.supervisor.start();
     return container;

@@ -16,6 +16,8 @@ export interface TurnEnd {
   error?: string;
   /** The connection dropped first: the turn may still run. */
   lost?: true;
+  /** The sandbox or its agent process restarted under it. */
+  interrupted?: true;
 }
 
 function endOf(response: AnyMessage): TurnEnd {

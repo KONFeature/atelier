@@ -495,6 +495,7 @@ describe("AgentDispatch × session/list", () => {
     acp.run = { pid: 11, startedAt: "t2" }; // crashed, restarted by the supervisor
 
     await expect(turn).rejects.toThrow(/agent process \(acp\) restarted/);
+    expect(await session.restarted()).toBe(true);
     expect(session.live).toBe(false);
     expect(dispatch.workFor(SANDBOX_ID)).toEqual({ turns: 0 });
   });

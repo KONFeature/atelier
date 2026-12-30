@@ -45,6 +45,7 @@ export interface ProjectSandboxesDeps {
     | "exec"
     | "get"
     | "getLabels"
+    | "getMemoryMb"
     | "getStatus"
     | "list"
     | "listPrebuilds"
@@ -251,6 +252,14 @@ done`,
     },
 
     isRunning: (sandboxId) => runtime.getStatus(sandboxId) === "running",
+
+    async agentRuns(sandboxId) {
+      if (runtime.getStatus(sandboxId) !== "running") return false;
+      const { processes } = await runtime.get(sandboxId);
+      return processes.some((p) => p.name === "acp" && p.running);
+    },
+
+    memoryMb: (sandboxId) => runtime.getMemoryMb(sandboxId),
 
     async destroy(sandboxId, ownerId) {
       if (runtime.getStatus(sandboxId) === undefined) return;
