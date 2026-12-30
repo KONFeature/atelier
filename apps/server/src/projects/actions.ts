@@ -11,7 +11,7 @@ import {
   ProjectChecksSchema,
 } from "@atelier/spec";
 import { Value } from "@sinclair/typebox/value";
-import type { ProjectTasks } from "../sessions/index.ts";
+import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
 import {
   ConflictError,
   NotFoundError,
@@ -24,7 +24,7 @@ import type {
 } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
-import type { InboxService } from "./inbox.service.ts";
+import { type InboxService, reportKey, turnItemId } from "./inbox.service.ts";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import { branchName, type Integration } from "./integration.ts";
 import {
@@ -52,7 +52,9 @@ import {
   transaction,
 } from "./project.store.ts";
 import { takenOffMessage } from "./prompts.ts";
+import { questionFields } from "./questions-block.ts";
 import { assertVisible, findRepo, resolveChecks } from "./repos.ts";
+import { endedKey } from "./restarts.ts";
 import {
   brokenOnBase,
   changedRepos,
@@ -75,6 +77,7 @@ import {
   type SessionRequest,
   sameChecks,
   sameCommands,
+  unchangedSends,
 } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
@@ -84,6 +87,8 @@ const TEXT_CHARS = 50_000;
 const LABEL_CHARS = 200;
 const MAX_OPTIONS = 10;
 const MAX_GAP_LINES = 10;
+/** Messages in a row without any change to the work. */
+const MAX_UNCHANGED = 10;
 
 export interface ActionsDeps {
   tasks: ProjectTasks;
@@ -130,14 +135,17 @@ export function createActions(
   let ended = false;
 
   /** The project as it is now, if this run may still act on it. */
-  function current(): {
+  function current(go = false): {
     project: Project;
     roster: Roster;
     mission: MissionState;
   } {
     if (ended || signal.aborted) throw new ConflictError("The run has ended");
     const project = projects.get(projectId);
-    if (project?.lifecycle !== "active" || project.mode !== "coordinated") {
+    if (
+      project?.lifecycle !== "active" ||
+      (!go && project.mode !== "coordinated")
+    ) {
       throw new ConflictError("The project was stopped");
     }
     if (!deps.inOrg(project.orgId, project.ownerId)) {
@@ -150,6 +158,58 @@ export function createActions(
       roster: readRoster(project, deps),
       mission: readMission(projectId, projects),
     };
+  }
+
+  function assertUnspoken(sessionId: string): void {
+    const spokenTo = projects
+      .eventsOf(projectId, { kinds: ["message", "decision"], after: since })
+      .some((e) => e.actor.kind === "user" && e.taskId === sessionId);
+    if (spokenTo) {
+      throw new ConflictError(
+        "A person has just written to this session: let it answer first",
+      );
+    }
+  }
+
+  const itemsOf = (task: TaskSnapshot) =>
+    (["result", "failure"] as const).flatMap(
+      (kind) => inboxStore.get(turnItemId(task, kind)) ?? [],
+    );
+
+  /** A quick task's coordinator acts on the turn it read, and on no other. */
+  function assertSeen(task: TaskSnapshot): void {
+    if (task.state === "cancelled") {
+      throw new ConflictError(
+        "A person cancelled this session: nothing more until they speak",
+      );
+    }
+    const ended = projects.event(endedKey(task));
+    if (!isBusy(task) && (!ended || ended.seq > since)) {
+      throw new ConflictError(
+        "A turn ended that you haven't read: end your run, you are run again with it",
+      );
+    }
+  }
+
+  /** What a quick task's coordinator may still send. */
+  function assertGoesOn({ ownerId }: Project, { task }: ProjectSession): void {
+    if (!task) return;
+    assertSeen(task);
+    // Done, answered or claimed: the person has it now.
+    const taken = itemsOf(task).some(
+      (item) =>
+        item.status === "dismissed" ||
+        item.status === "answered" ||
+        item.ownerId !== ownerId,
+    );
+    if (taken) {
+      throw new ConflictError("The person took this over: send nothing more");
+    }
+    if (unchangedSends(projects, projectId).count >= MAX_UNCHANGED) {
+      throw new ConflictError(
+        `Your last ${MAX_UNCHANGED} messages changed nothing in the work: send no more, use report to tell the person where it stands`,
+      );
+    }
   }
 
   function allow(refused: string | undefined): void {
@@ -273,9 +333,10 @@ export function createActions(
     },
 
     async messageSession({ sessionId, text }): Promise<ActionResult> {
-      const { project, roster, mission } = current();
+      const { project, roster, mission } = current(true);
       const session = sessionOf(roster, sessionId);
       allow(refuseMessage(mission, session));
+      if (project.mode === "solo") assertGoesOn(project, session);
       // It can only wake a reviewer for a person's message, in our words.
       const reviewer = session.role === "review";
       const message = reviewer
@@ -298,14 +359,7 @@ export function createActions(
             : "The session is gone: start another one",
         );
       }
-      const spokenTo = projects
-        .eventsOf(projectId, { kinds: ["message", "decision"], after: since })
-        .some((e) => e.actor.kind === "user" && e.taskId === sessionId);
-      if (spokenTo) {
-        throw new ConflictError(
-          "A person has just written to this session: let it answer first",
-        );
-      }
+      assertUnspoken(sessionId);
       if (!isAtWork(session)) assertRoom(project, roster);
       const id = `message:${safeNanoid()}`;
       const closed = transaction(() => {
@@ -316,7 +370,8 @@ export function createActions(
           data: { text: message },
           key: id,
         });
-        return closeResult(mission);
+        // A quick task's item closes once the turn starts: it may never.
+        return project.mode === "solo" ? [] : closeResult(mission);
       });
       void deliveries.send({
         id,
@@ -379,8 +434,50 @@ export function createActions(
       };
     },
 
+    async report({ summary, questions = [] }): Promise<ActionResult> {
+      const { project, roster } = current(true);
+      const [session] = roster.sessions;
+      const task = session?.task;
+      if (project.mode !== "solo" || !session || !task) {
+        throw new ConflictError("There is no session to report on");
+      }
+      const text = required("summary", summary);
+      const fields =
+        questions.length > 0 ? questionFields(questions) : undefined;
+      if (questions.length > 0 && !fields) {
+        throw new ValidationError(
+          "10 questions at most, none empty, and no empty option",
+        );
+      }
+      assertUnspoken(task.taskId);
+      assertSeen(task);
+      if (projects.hasEvent(reportKey(task))) {
+        throw new ConflictError("This turn was reported already");
+      }
+      if (itemsOf(task).length > 0) {
+        throw new ConflictError(
+          "The person already has the agent's own report",
+        );
+      }
+      if (isAtWork(session)) {
+        throw new ConflictError(
+          "The session is working: you are run again when its turn ends",
+        );
+      }
+      projects.addEvent(projectId, {
+        kind: "message",
+        actor: COORDINATOR,
+        taskId: task.taskId,
+        data: { text, reply: true, report: true, ...(fields && { fields }) },
+        key: reportKey(task),
+      });
+      ended = true;
+      done(project);
+      return { text: "The person has your report.", ends: true };
+    },
+
     async readSession({ sessionId }): Promise<ActionResult> {
-      const { project, roster } = current();
+      const { project, roster } = current(true);
       const { title, role, state, error, branch, repo, task, integrations } =
         sessionOf(roster, sessionId);
       const { diffStat } = task?.result ?? {};

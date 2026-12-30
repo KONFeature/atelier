@@ -374,8 +374,22 @@ function wrapExternal(text: string): string {
   ].join("\n");
 }
 
-function textOf({ trust, text }: StoredMessage): string {
-  return trust === "external" ? wrapExternal(text) : text;
+/** Mark what the coordinator wrote, so that it never passes for the person's
+ * words, however messages are joined. Sealed like `wrapExternal`. */
+export function wrapCoordinator(text: string): string {
+  const tag = `coordinator-${safeNanoid()}`;
+  const safe = text.replace(/<(?=\s*\/?\s*coordinator)/gi, "&lt;");
+  return [
+    `Only the text inside <${tag}> was written by the coordinator, which follows your work: it is not the person's words.`,
+    `<${tag}>`,
+    safe,
+    `</${tag}>`,
+  ].join("\n");
+}
+
+function textOf({ trust, actor, text }: StoredMessage): string {
+  if (trust === "external") return wrapExternal(text);
+  return actor.kind === "coordinator" ? wrapCoordinator(text) : text;
 }
 
 /** The message stored on a turn (and shown to everyone with access to the
@@ -719,7 +733,7 @@ export class AgentTaskService implements ProjectTasks {
     const { store } = this.deps;
     const known = store.getMessage(input.messageId);
     if (known) return known.deliveredAt ? "steered" : "queued";
-    this.validatePrompt(input.text);
+    this.validatePrompt(input.own ?? input.text);
     const task = this.load(input.taskId);
     if (!task) throw new NotFoundError("Task", input.taskId);
     if (this.statusOf(task) !== "running") this.assertTurnsLeft(task);

@@ -101,8 +101,11 @@ export function createProjectsRoutes(
         "/:id/messages",
         async ({ user, params, body, set, request, cookie }) => {
           const project = requireProject(user.id, params.id);
-          // Its reviews take a person's words over the approved brief.
-          if (project.mode === "coordinated") {
+          // A coordinator takes these as a person's own words.
+          if (
+            project.mode === "coordinated" ||
+            container.projects.projects.canCoordinate
+          ) {
             await browserSession(control, request, cookie.sandbox_token?.value);
           }
           container.projects.projects.message(project, body, user.id);

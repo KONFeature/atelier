@@ -197,7 +197,13 @@ export function readRoster(
     sentBack: false,
   };
   const byId = new Map<string, ProjectSession>();
-  const add = (event: ProjectEvent, taskId: string, data: SessionRequest) => {
+  const add = (
+    event: ProjectEvent,
+    taskId: string,
+    data: Pick<SessionRequest, "title" | "text" | "builder" | "repo"> & {
+      role: TaskRole;
+    },
+  ) => {
     const task = tasks.snapshot(taskId);
     const session: ProjectSession = {
       taskId,
@@ -237,7 +243,8 @@ export function readRoster(
     const session = taskId ? byId.get(taskId) : undefined;
     if (kind === "created" && taskId) {
       const { title, prompt } = project;
-      add(event, taskId, { role: "explore", title, text: prompt });
+      const role = project.mode === "solo" ? "solo" : "explore";
+      add(event, taskId, { role, title, text: prompt });
     } else if (kind === "message" && taskId && key === requestKey(taskId)) {
       add(event, taskId, data as SessionRequest);
     } else if (kind === "approved") {
@@ -302,6 +309,36 @@ export function readRoster(
     }
   }
   return roster;
+}
+
+/** The coordinator's latest messages in a row that left the work as it was,
+ * and what the turns they started cost. A person's word starts over. */
+export function unchangedSends(projects: ProjectStore, projectId: string) {
+  let count = 0;
+  let sent = 0;
+  let work: unknown;
+  let cost = 0;
+  let from = 0;
+  const events = projects.eventsOf(projectId, {
+    kinds: ["message", "decision", "session_ended"],
+  });
+  for (const { kind, actor, taskId, data } of events) {
+    if (actor.kind === "user") {
+      count = 0;
+      sent = 0;
+    } else if (kind === "session_ended") {
+      // Work that couldn't be read may have advanced.
+      const unchanged = data.work !== undefined && data.work === work;
+      count = unchanged ? count + sent : 0;
+      sent = 0;
+      work = data.work;
+      cost = Number(data.costUsd ?? cost);
+      if (count === 0) from = cost;
+    } else if (actor.kind === "coordinator" && taskId && !data.report) {
+      sent++;
+    }
+  }
+  return { count, costUsd: count ? cost - from : 0 };
 }
 
 /** What a person wrote in an event, without what an agent put before them. */

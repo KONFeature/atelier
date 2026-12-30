@@ -266,11 +266,17 @@ function stateBlock(c: CoordinatorContext): string {
   const cut = (s: (typeof sessions)[number], text: string) =>
     s.role === "review"
       ? clip(text, s === lastReview ? LIMITS.text : LIMITS.lastReply)
-      : clipStart(text, LIMITS.lastReply);
+      : clipStart(text, c.go ? LIMITS.text : LIMITS.lastReply);
   return [
     "<state>",
-    `phase: ${c.phase}`,
-    `brief and checks approved: ${c.approved ? "yes" : "no"}`,
+    ...(c.go
+      ? [
+          `your messages in a row that changed nothing in the work: ${c.go.unchanged}, which cost $${c.go.costUsd.toFixed(2)}`,
+        ]
+      : [
+          `phase: ${c.phase}`,
+          `brief and checks approved: ${c.approved ? "yes" : "no"}`,
+        ]),
     `spent: ${money(c.spentUsd, "unknown")}, budget: ${money(c.budgetUsd, "none")}`,
     `events with seq above ${c.cursor} are new since your last run`,
     ...(c.repos ?? []).map((r, i) =>
@@ -285,8 +291,12 @@ function stateBlock(c: CoordinatorContext): string {
       ),
     ),
     c.mission ? missionBlock(c.mission, c) : "",
-    wrap("plan", c.plan),
-    wrap("checks", c.checks ? JSON.stringify(c.checks) : ""),
+    ...(c.go
+      ? []
+      : [
+          wrap("plan", c.plan),
+          wrap("checks", c.checks ? JSON.stringify(c.checks) : ""),
+        ]),
     hidden > 0 ? `${hidden} older sessions are not shown.` : "",
     ...sessions.map((s) => {
       const integration = s.integration
@@ -324,7 +334,10 @@ export interface Prompt {
 }
 
 export function buildContext(c: CoordinatorContext): Prompt {
-  const intro = [wrap("request", c.prompt), wrap("brief", c.brief)];
+  const intro = [
+    wrap("request", c.prompt),
+    ...(c.go ? [] : [wrap("brief", c.brief)]),
+  ];
   const state = clip(stateBlock(c), LIMITS.total - LIMITS.history);
   const room = LIMITS.history - intro.reduce((sum, b) => sum + b.length, 0);
   const history = [...intro, ...fitEvents(c.events, room)];

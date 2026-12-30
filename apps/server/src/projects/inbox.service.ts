@@ -16,7 +16,12 @@ import {
   ValidationError,
 } from "../shared/errors.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
-import { answerId, type Deliveries, type Delivery } from "./deliveries.ts";
+import {
+  answerId,
+  type Deliveries,
+  type Delivery,
+  replyText,
+} from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import { isBrief } from "./items.ts";
@@ -28,12 +33,34 @@ import {
   transaction,
 } from "./project.store.ts";
 import { answersMessage, readQuestions } from "./questions-block.ts";
-import { endedKey, failureText, isResuming, MAX_RESTARTS } from "./restarts.ts";
+import {
+  endedKey,
+  failureText,
+  isRecovering,
+  isResuming,
+  MAX_RESTARTS,
+} from "./restarts.ts";
 import { pullsOf, storeStop } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
-import { assertCanWork, isBusy } from "./status.ts";
+import { assertCanWork, isBusy, isOverBudget, spent } from "./status.ts";
 
 const log = createChildLogger("inbox");
+
+/** How long a turn's report waits for the coordinator. */
+const HOLD_MS = 5 * 60_000;
+
+/** The event holding what the coordinator told of one turn. */
+export function reportKey({
+  taskId,
+  turnCount,
+}: Pick<TaskSnapshot, "taskId" | "turnCount">): string {
+  return `report:${taskId}:${turnCount}`;
+}
+
+type TurnItem = Pick<
+  NewItem,
+  "id" | "kind" | "dedupeKey" | "title" | "body" | "details"
+>;
 
 /** Starts the dedupe key of items that hold a person's undelivered text: only
  * a person closes those. */
@@ -82,6 +109,12 @@ export interface InboxServiceDeps {
   wake: (projectId: string) => void;
   /** The coordinator runs, or code merges or checks. */
   isWorking: (projectId: string) => boolean;
+  /** A quick task's coordinator runs, will, or has a message on its way. */
+  isComing: (project: Project) => boolean;
+  /** It only has a count when a budget can't see what its runs cost. */
+  isOutOfRuns: (project: Project) => boolean;
+  /** Set when quick tasks have a coordinator. */
+  coordinator?: unknown;
   notify: (
     userIds: string[],
     payload: { title: string; path: string; tag: string },
@@ -145,7 +178,12 @@ export class InboxService {
   // ── items follow sessions ────────────────────────────────────────────────
 
   /** Make the open items of a session match its state. */
-  sync(task: TaskSnapshot, project?: Project): void {
+  sync(
+    task: TaskSnapshot,
+    project?: Project,
+    /** For a quick task: what its work holds now, when it could be read. */
+    work?: string,
+  ): void {
     const { inbox, projects, tasks, sandboxes } = this.deps;
     const orgId = project?.orgId ?? sandboxes.orgOf(task.sandboxId);
     // Nobody can follow up on a session whose sandbox is gone.
@@ -183,8 +221,14 @@ export class InboxService {
     }));
     // How a turn ended is for the coordinator, when there is one.
     const coordinated = project?.mode === "coordinated";
-    const resuming = !!project && isResuming(this.deps, project, task);
-    const ended =
+    /** A quick task whose coordinator sees each turn end first. */
+    const follows =
+      project?.mode === "solo" && this.deps.coordinator !== undefined;
+    // Once told as ended, its coordinator has a restart like any failure.
+    const resuming =
+      !!project &&
+      (follows ? isRecovering : isResuming)(this.deps, project, task);
+    const raw =
       coordinated || resuming ? undefined : this.turnItem(task, project);
     // A turn that ended to wait for an answer has nothing else to say, not
     // even once the answer is on its way: its item is stored closed.
@@ -193,6 +237,42 @@ export class InboxService {
       const status = inbox.get(`itm_${q.questionId}`)?.status;
       return status !== "answered" && status !== "dismissed";
     });
+    // Before the item: whether it is held back depends on it.
+    if (project && !isBusy(task) && !resuming && task.turnCount > 0) {
+      const cut = task.interrupted;
+      const usedUp = cut && cut.restarts > MAX_RESTARTS;
+      // A turn that has its item already is old news: it wakes nobody.
+      const wake =
+        follows &&
+        raw &&
+        !asked &&
+        !inbox.get(turnItemId(task, "result")) &&
+        !inbox.get(turnItemId(task, "failure"));
+      projects.addEvent(project.id, {
+        kind: "session_ended",
+        actor: { kind: "agent", taskId: task.taskId },
+        taskId: task.taskId,
+        data: {
+          state: task.state,
+          costUsd: task.costUsd,
+          ...(follows && { work, ...(wake && { wake }) }),
+          // The command is the agent's text: apart from Atelier's words.
+          ...(usedUp && {
+            error: failureText({
+              ...task,
+              interrupted: { ...cut, command: undefined },
+            }),
+            cutCommand: cut.command,
+          }),
+          ...(coordinated &&
+            task.role === "build" &&
+            task.state === "idle" &&
+            questions.length === 0 && { mergeFollows: true }),
+        },
+        key: endedKey(task),
+      });
+    }
+    const ended = follows && raw ? this.followed(task, project, raw) : raw;
     // A report's own questions are never silenced: nothing else holds them.
     const silent = asked &&
       ended &&
@@ -212,32 +292,6 @@ export class InboxService {
         inbox.close(silent.id, "resolved");
       }
       const outcomes = wanted.map((item) => ({ item, was: inbox.put(item) }));
-      if (project && !isBusy(task) && !resuming && task.turnCount > 0) {
-        const cut = task.interrupted;
-        const usedUp = cut && cut.restarts > MAX_RESTARTS;
-        projects.addEvent(project.id, {
-          kind: "session_ended",
-          actor: { kind: "agent", taskId: task.taskId },
-          taskId: task.taskId,
-          data: {
-            state: task.state,
-            costUsd: task.costUsd,
-            // The command is the agent's text: apart from Atelier's words.
-            ...(usedUp && {
-              error: failureText({
-                ...task,
-                interrupted: { ...cut, command: undefined },
-              }),
-              cutCommand: cut.command,
-            }),
-            ...(coordinated &&
-              task.role === "build" &&
-              task.state === "idle" &&
-              questions.length === 0 && { mergeFollows: true }),
-          },
-          key: endedKey(task),
-        });
-      }
       return {
         stale,
         created: outcomes.filter((o) => o.was === "created").map((o) => o.item),
@@ -275,7 +329,8 @@ export class InboxService {
   undelivered(delivery: Delivery, reason: string): void {
     const { inbox, projects } = this.deps;
     if (!("text" in delivery) || delivery.actor.kind !== "user") return;
-    const { id, taskId, projectId, orgId, actor, text } = delivery;
+    const { id, taskId, projectId, orgId, actor } = delivery;
+    const text = delivery.own ?? delivery.text;
     if (projectId && !projects.get(projectId)) return;
     const item: NewItem = {
       id: `itm_${id}`,
@@ -299,12 +354,67 @@ export class InboxService {
     this.push(item);
   }
 
+  /** The item of a turn a coordinator follows: its report when there is one,
+   * nothing while one may still come, else the agent's own. */
+  private followed(
+    task: TaskSnapshot,
+    project: Project,
+    item: TurnItem,
+  ): TurnItem | undefined {
+    const { projects, inbox, isComing, now = Date.now, tasks } = this.deps;
+    const costUsd = spent(project, [task]);
+    const { state } = task;
+    const details = {
+      ...item.details,
+      costUsd,
+      ...((state === "failed" || state === "incomplete") && { ended: state }),
+    };
+    const told = projects.event(reportKey(task))?.data;
+    if (told) {
+      const fields = told.fields as QuestionField[] | undefined;
+      // The agent's questions give way to the coordinator's.
+      const { report: _report, fields: _fields, why, ...rest } = details;
+      return {
+        ...item,
+        kind: fields
+          ? "question"
+          : why || state !== "idle"
+            ? item.kind
+            : "result",
+        body: String(told.text),
+        details: {
+          ...rest,
+          agentMessage: task.lastReply,
+          ...(fields && { report: true as const, fields }),
+        },
+      };
+    }
+    const own = { ...item, details };
+    const turn = projects.event(endedKey(task));
+    if (!turn) return own;
+    // One that was shown is never taken back.
+    const held =
+      !inbox.get(item.id) &&
+      now() - Date.parse(turn.at) < HOLD_MS &&
+      isComing(project);
+    if (held) return;
+    const run = projects
+      .eventsOf(project.id, { kinds: ["attempt"], after: turn.seq })
+      .at(-1)?.data.outcome;
+    const snapshots = tasks.snapshots({ projectId: project.id });
+    const ownReport =
+      isOverBudget(project, snapshots) || this.deps.isOutOfRuns(project)
+        ? ("budget" as const)
+        : run === "error" || run === "turn_cap"
+          ? ("coordinator_failed" as const)
+          : undefined;
+    return { ...own, details: { ...details, ...(ownReport && { ownReport }) } };
+  }
+
   private turnItem(
     task: TaskSnapshot,
     project?: Project,
-  ):
-    | Pick<NewItem, "id" | "kind" | "dedupeKey" | "title" | "body" | "details">
-    | undefined {
+  ): TurnItem | undefined {
     const title = project?.title ?? task.title;
     const { branch, headSha, diffStat, commitsAhead = 0 } = task.result ?? {};
     const git = { branch, headSha, diffStat, costUsd: task.costUsd };
@@ -418,9 +528,12 @@ export class InboxService {
       const asked = item.details.fields ?? [];
       checkAnswer(asked, answer.values);
       fields = answeredFields(asked, answer.values);
-      delivery = { ...base, text: answersMessage(asked, answer.values) };
+      const fromCoordinator = item.details.agentMessage !== undefined;
+      const text = answersMessage(asked, answer.values, fromCoordinator);
+      delivery = { ...base, text };
     } else if (answer.kind === "message") {
-      delivery = { ...base, text: answer.text };
+      const text = replyText(item, answer.text);
+      delivery = { ...base, text, own: answer.text };
     } else {
       throw new ValidationError(`A ${item.kind} doesn't take this answer`);
     }

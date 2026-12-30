@@ -1,4 +1,4 @@
-/** The seven tools of the coordinator, over one project's actions. */
+/** The coordinator's tools, over one project's actions. */
 import { ProjectChecksSchema } from "@atelier/spec";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import { type Static, type TSchema, Type } from "@sinclair/typebox";
@@ -22,6 +22,8 @@ const text = Type.String({ minLength: 1 });
 export function createTools(
   actions: CoordinatorActions,
   onEnd: () => void,
+  /** A quick task gets those that follow its session. */
+  go = false,
 ): AgentTool[] {
   const tool = <T extends TSchema>(
     name: string,
@@ -52,7 +54,7 @@ export function createTools(
     },
   });
 
-  return [
+  const all = [
     tool(
       "start_session",
       "Start an agent session. It knows only its prompt. A review needs none: it is written for you from the brief and what the person said since.",
@@ -137,5 +139,25 @@ export function createTools(
       Type.Object({ summary: text }),
       (input) => actions.finish(input),
     ),
+    tool(
+      "report",
+      "Tell the person where the work stands, with questions when a decision is theirs. Ends your run.",
+      Type.Object({
+        summary: text,
+        questions: Type.Optional(
+          Type.Array(
+            Type.Object({
+              question: text,
+              options: Type.Optional(Type.Array(text)),
+            }),
+          ),
+        ),
+      }),
+      (input) => actions.report(input),
+    ),
   ];
+  const names = go
+    ? ["message_session", "read_session", "report"]
+    : all.map((t) => t.name).filter((name) => name !== "report");
+  return all.filter((t) => names.includes(t.name));
 }

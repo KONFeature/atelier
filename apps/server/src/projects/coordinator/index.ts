@@ -14,6 +14,7 @@ import type {
   CoordinatorSettings,
   RunCoordinator,
 } from "./contract.ts";
+import { GO_PROMPT } from "./go-prompt.ts";
 import { SYSTEM_PROMPT } from "./system-prompt.ts";
 import { createTools } from "./tools.ts";
 
@@ -80,7 +81,11 @@ export function createCoordinator(
       let capped = false;
       const messages = await runAgentLoop(
         [
-          { role: "system", content: SYSTEM_PROMPT, timestamp: 0 },
+          {
+            role: "system",
+            content: context.go ? GO_PROMPT : SYSTEM_PROMPT,
+            timestamp: 0,
+          },
           {
             role: "user",
             content: [...history, state].map((text) => ({
@@ -92,9 +97,13 @@ export function createCoordinator(
         ],
         {
           messages: [],
-          tools: createTools(actions, () => {
-            ended = true;
-          }),
+          tools: createTools(
+            actions,
+            () => {
+              ended = true;
+            },
+            context.go !== undefined,
+          ),
         },
         {
           model: describeModel(settings),

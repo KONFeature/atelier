@@ -307,6 +307,7 @@ export class ProjectService {
               state: this.stateShown(project, s.state, s),
             })),
             openItems,
+            supervisor.coordinated.isComing(project),
           ),
       ...(project.phase && { phase: project.phase as ProjectPhase }),
       orgId: project.orgId,
@@ -541,6 +542,8 @@ export class ProjectService {
       });
     });
     for (const item of closed) inbox.changed(item);
+    // A run that began while it was a quick task has nothing to say now.
+    supervisor.coordinated.abort(id);
     hints.emit("projects", project);
     void supervisor.wake(id);
   }
@@ -633,7 +636,11 @@ export class ProjectService {
   sandboxPaused(sandboxId: string, userId?: string): void {
     const project = this.deps.projects
       .list({ lifecycle: "active" })
-      .find((p) => p.sandboxId === sandboxId && p.mode === "coordinated");
+      .find(
+        (p) =>
+          p.sandboxId === sandboxId &&
+          (p.mode === "coordinated" || this.canCoordinate),
+      );
     if (!project || this.summary(project).status !== "running") return;
     this.stop(project, userId ?? project.ownerId).catch((err) =>
       log.warn({ projectId: project.id, err }, "Stop on pause failed"),
@@ -654,6 +661,8 @@ export class ProjectService {
           tasks.cancelTurn(s.taskId, coordinated ? "hold" : undefined),
         ),
     );
+    // No tick steps a stopped project: a report held back shows now.
+    void supervisor.wake(project.id);
   }
 
   /** Safe to call again after a failure half way. */

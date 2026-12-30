@@ -1,7 +1,7 @@
 /**
  * A turn the sandbox or its agent process restarted under is Atelier's to
- * repair, once the sandbox is back: a solo session is told to go on, and a
- * coordinated one is its coordinator's to tell. No person hears of it.
+ * repair, once the sandbox is back: a session with a coordinator is its
+ * coordinator's to tell, another is told to go on. No person hears of it.
  */
 import {
   type ProjectTasks,
@@ -61,7 +61,7 @@ export function isRecovering(
   );
 }
 
-/** For a solo session, once per interrupted turn: its event is what `restore`
+/** Without a coordinator, once per interrupted turn: its event is what `restore`
  * sends again. */
 export function resume(
   deps: ResumeDeps & {
@@ -93,7 +93,7 @@ export function resume(
   void deps.deliveries.send({ id, taskId, projectId, orgId, actor, text });
 }
 
-/** For a coordinated session, once per interrupted turn and only once its
+/** With a coordinator, once per interrupted turn and only once its
  * agent runs again: the end of the turn wakes the coordinator. */
 export async function reportRestart(
   deps: ResumeDeps & {
@@ -102,6 +102,8 @@ export async function reportRestart(
   },
   projectId: string,
   taskId: string,
+  /** For a quick task, which wakes its coordinator: what its work holds. */
+  workOf?: (project: Project, task: TaskSnapshot) => Promise<unknown>,
 ): Promise<void> {
   /** As things stand now: the question to the sandbox takes a while. */
   const due = () => {
@@ -117,6 +119,8 @@ export async function reportRestart(
   if (!before || !(await deps.sandboxes.agentRuns(before.task.sandboxId))) {
     return;
   }
+  const project = deps.projects.get(projectId);
+  const work = project && (await workOf?.(project, before.task));
   const now = due();
   if (!now) return;
   const { task, cut } = now;
@@ -128,6 +132,7 @@ export async function reportRestart(
     data: {
       state: task.state,
       costUsd: task.costUsd,
+      ...(workOf && { wake: true, work }),
       facts:
         `${restartFacts(cut.restarts, memoryMb)} Message the session and it ` +
         `goes on in the same conversation. ${ADVICE}`,

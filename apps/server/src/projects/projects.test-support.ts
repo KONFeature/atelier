@@ -330,6 +330,16 @@ class FakeIntegration implements Integration {
     return this.checkout;
   }
 
+  /** What each folder holds; without one, it can't be read. */
+  readonly work = new Map<string, string>();
+
+  async workHash({ repoDir }: ProjectRepo): Promise<Outcome<"workHash">> {
+    const hash = this.work.get(repoDir);
+    return hash === undefined
+      ? { outcome: "environment", step: "hash work", detail: "no" }
+      : { outcome: "ready", hash };
+  }
+
   async checkoutHead(repo: ProjectRepo): Promise<Outcome<"checkoutHead">> {
     if (repo.repoDir === MAIN_DIR) return this.start;
     return (
@@ -483,10 +493,10 @@ export function createHarness(overrides: Partial<ProjectsDeps> = {}) {
     ...overrides,
   };
   /** A server process over the same database, sessions and sandboxes. */
-  const boot = () => {
+  const boot = (patch: Partial<ProjectsDeps> = {}) => {
     // The process before it is gone: it hears nothing more.
     tasks.listeners?.clear();
-    const container = createProjectsContainer(deps);
+    const container = createProjectsContainer({ ...deps, ...patch });
     container.supervisor.start();
     return container;
   };

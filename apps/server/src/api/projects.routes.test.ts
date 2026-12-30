@@ -352,6 +352,21 @@ test("an API key can't speak for a person in a coordinated project", async () =>
   }
 });
 
+test("nor in a quick task, once it has a coordinator", async () => {
+  const { ProjectStore } = await import("../projects/project.store.ts");
+  new ProjectStore().update(seeded.id, { mode: "solo" });
+  const withModel = { configurable: true, get: () => true };
+  Object.defineProperty(server.projects, "canCoordinate", withModel);
+  const body = { text: "hi", taskId: seeded.taskId };
+  const path = `/api/projects/${seeded.id}/messages`;
+  const statusFor = async (who: Who) =>
+    (await call(who, "POST", path, body)).status;
+  expect(await statusFor("ownerKey")).toBe(403);
+  expect(await statusFor("owner")).toBe(204);
+  Reflect.deleteProperty(server.projects, "canCoordinate");
+  expect(await statusFor("ownerKey")).toBe(204);
+});
+
 describe("answers", () => {
   test("the second of two people gets a 409", async () => {
     const path = `/api/inbox/${seeded.itemId}/answer`;

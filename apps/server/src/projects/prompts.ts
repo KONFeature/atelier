@@ -1,5 +1,6 @@
 /** What code tells the sessions of a coordinated project. */
 import type { RepoChecks } from "@atelier/spec";
+import { wrapCoordinator } from "../sessions/index.ts";
 import { clipStart } from "./coordinator/context.ts";
 import { branchName, type CheckFailure, quote } from "./integration.ts";
 import type { Project } from "./project.store.ts";
@@ -56,7 +57,7 @@ export function firstExplorePrompt(
 }
 
 export function explorePrompt(prompt: string): string {
-  return [prompt.trimEnd(), READ_ONLY].join("\n\n");
+  return [wrapCoordinator(prompt.trimEnd()), READ_ONLY].join("\n\n");
 }
 
 export function buildPrompt(
@@ -69,7 +70,7 @@ export function buildPrompt(
 ): string {
   const main = branchName(project.id, "main");
   return [
-    prompt.trimEnd(),
+    wrapCoordinator(prompt.trimEnd()),
     `You work in your own git worktree, on the branch ${branchName(project.id, builder)}. ` +
       "Stay on it and commit all your work there before you end your turn: " +
       `it is then merged into ${main} and checked. ` +

@@ -136,6 +136,7 @@ function fakeActions(fail?: Error) {
     askHuman: run("ask", true),
     updateBrief: run("brief"),
     finish: run("finish", true),
+    report: run("report", true),
   };
   return { actions, log };
 }
@@ -193,6 +194,29 @@ describe("createCoordinator", () => {
       signal(),
     );
     expect(second.costUsd).toBe(2);
+  });
+
+  test("a quick task has its own prompt and tools", async () => {
+    const { settings, bodies } = fakeApi([{}]);
+    const go = { unchanged: 3, costUsd: 1.5 };
+    await createCoordinator(settings)(
+      context({ go }),
+      fakeActions().actions,
+      signal(),
+    );
+    const body = bodies[0] as unknown as {
+      system: { text: string }[];
+      tools: { name: string }[];
+    };
+    expect(body.system[0]?.text).toContain("You follow one coding agent");
+    expect(body.tools.map((t) => t.name)).toEqual([
+      "message_session",
+      "read_session",
+      "report",
+    ]);
+    expect(JSON.stringify(bodies[0]?.messages)).toContain(
+      "changed nothing in the work: 3, which cost $1.50",
+    );
   });
 
   test("a review is started without a prompt", async () => {

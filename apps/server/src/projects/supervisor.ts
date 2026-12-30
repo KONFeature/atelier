@@ -27,7 +27,7 @@ import {
 } from "./project.store.ts";
 import { firstExplorePrompt } from "./prompts.ts";
 import { isPullOf, type PullRequests } from "./pull-requests.ts";
-import { resume } from "./restarts.ts";
+import { endedKey, isRecovering, reportRestart, resume } from "./restarts.ts";
 import {
   type Checkout,
   pullsOf,
@@ -229,11 +229,38 @@ export class Supervisor {
         await tasks.cancelTurn(taskId);
       }
     }
-    resume(this.deps, project, tasks.snapshot(taskId) ?? task);
+    const follows = this.coordinated.follows(project);
+    if (follows) {
+      await reportRestart(this.deps, projectId, taskId, (p, t) =>
+        this.coordinated.workOf(p, t),
+      );
+    } else resume(this.deps, project, tasks.snapshot(taskId) ?? task);
+    const ended = tasks.snapshot(taskId) ?? task;
+    // Read in the sandbox before the turn is told as ended.
+    const work =
+      follows &&
+      active &&
+      !isBusy(ended) &&
+      ended.turnCount > 0 &&
+      !projects.hasEvent(endedKey(ended)) &&
+      // Not told as ended yet: it would be read again at every step.
+      !isRecovering(this.deps, project, ended)
+        ? await this.coordinated.workOf(project, ended)
+        : undefined;
+    // Stop may have come while it was read.
+    const fresh = projects.get(projectId);
+    if (!fresh) return;
     const current = tasks.snapshot(taskId) ?? task;
-    inbox.sync(current, project);
+    inbox.sync(current, fresh, work);
+    if (follows) this.coordinated.followSolo(fresh, current);
     const { state, turnCount, costUsd, queuedMessages } = current;
-    this.announce(project, [state, turnCount, costUsd, queuedMessages]);
+    this.announce(project, [
+      state,
+      turnCount,
+      costUsd,
+      queuedMessages,
+      this.coordinated.isWorking(projectId),
+    ]);
     const { repoUrl } = project;
     if (active && repoUrl && !isBusy(current)) {
       const { sandboxId, cwd, result } = current;

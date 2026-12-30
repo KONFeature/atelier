@@ -98,6 +98,8 @@ export interface MessageInput {
   messageId: string;
   taskId: string;
   text: string;
+  /** The sender's own words, when `text` holds more: the length limit's. */
+  own?: string;
   actor: Actor;
   /** `external` text (a PR comment) is wrapped and marked as data. */
   trust: "instruction" | "external";

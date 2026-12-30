@@ -38,6 +38,7 @@ import {
   readRoster,
   repoName,
   reposOf,
+  unchangedSends,
 } from "./roster.ts";
 import { spent } from "./status.ts";
 
@@ -70,6 +71,11 @@ export interface WakesDeps {
   inOrg: (orgId: string, userId: string) => boolean;
   now: () => number;
 }
+
+/** A quick task's coordinator hears only of turns ending: what a person says
+ * goes to the session. */
+const endsGoTurn = ({ kind, data }: ProjectEvent) =>
+  kind === "session_ended" && data.wake === true;
 
 /** Whether the coordinator has to hear of it. */
 function wakes(event: ProjectEvent): boolean {
@@ -144,11 +150,11 @@ export class Wakes {
   }
 
   /** Something it has not seen waits for it. */
-  isDue({ id, coordinatorCursor }: Project): boolean {
+  isDue({ id, mode, coordinatorCursor }: Project): boolean {
     const { projects } = this.deps;
     const due = projects
       .eventsOf(id, { after: coordinatorCursor })
-      .filter(wakes);
+      .filter(mode === "solo" ? endsGoTurn : wakes);
     // Code starts the rounds of an approved brief. It counts again without a
     // mission, which a person may remove before the first one.
     return (
@@ -163,13 +169,30 @@ export class Wakes {
     const person = lastStart(this.deps.projects, project.id);
     const attempts = this.attemptsSince(project.id, person);
     return (
-      attempts.length < this.maxRuns(project.id) &&
+      attempts.length < this.maxRuns(project) &&
       errorsAtEnd(attempts) < MAX_ERRORS
     );
   }
 
-  private maxRuns(projectId: string): number {
-    const { round } = readMission(projectId, this.deps.projects);
+  /** No further run until a person speaks. */
+  isOutOfRuns(project: Project): boolean {
+    const person = lastStart(this.deps.projects, project.id);
+    const runs = this.attemptsSince(project.id, person).length;
+    return runs >= this.maxRuns(project);
+  }
+
+  private maxRuns({ id, mode, budgetUsd }: Project): number {
+    if (mode === "solo") {
+      // A quick task stops on work that no longer changes, not on a count,
+      // unless its budget can't see what the runs cost.
+      const last = this.deps.projects
+        .eventsOf(id, { kinds: ["attempt"] })
+        .at(-1);
+      return budgetUsd !== null && last?.data.costUsd === null
+        ? MAX_RUNS
+        : Number.POSITIVE_INFINITY;
+    }
+    const { round } = readMission(id, this.deps.projects);
     return round?.mission.measure ? MAX_ROUND_RUNS : MAX_RUNS;
   }
 
@@ -191,8 +214,11 @@ export class Wakes {
     if (paused?.person === person && paused.until > this.deps.now()) return;
     const attempts = this.attemptsSince(id, person);
     if (errorsAtEnd(attempts) >= MAX_ERRORS) return;
-    if (attempts.length >= this.maxRuns(id)) {
-      this.askToGoOn(project, person, attempts.length);
+    if (attempts.length >= this.maxRuns(project)) {
+      // A quick task shows the agent's own report instead.
+      if (project.mode !== "solo") {
+        this.askToGoOn(project, person, attempts.length);
+      }
       return;
     }
     const abort = new AbortController();
@@ -290,7 +316,8 @@ export class Wakes {
       const person = lastStart(projects, id);
       const errors = errorsAtEnd(this.attemptsSince(id, person));
       this.pause(id, person, errors);
-      if (errors < MAX_ERRORS) return undefined;
+      // A quick task has the agent's report to say it on.
+      if (errors < MAX_ERRORS || current.mode === "solo") return undefined;
       const failure = projectItem(current, {
         id: `itm_${id}_errors_${person}`,
         kind: "failure",
@@ -314,7 +341,11 @@ export class Wakes {
     const roster = readRoster(project, this.deps);
     const { sessions, checkouts } = roster;
     const mission = missionContext(readMission(id, projects));
+    const loop = project.mode === "solo" && unchangedSends(projects, id);
     return {
+      ...(loop && {
+        go: { unchanged: loop.count, costUsd: loop.costUsd },
+      }),
       prompt: project.prompt,
       brief: project.brief,
       plan: project.plan,

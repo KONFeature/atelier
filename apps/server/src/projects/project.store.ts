@@ -178,13 +178,16 @@ export class ProjectStore {
   }
 
   hasEvent(key: string): boolean {
-    return (
-      getDatabase()
-        .select({ seq: projectEvents.seq })
-        .from(projectEvents)
-        .where(eq(projectEvents.key, key))
-        .get() !== undefined
-    );
+    return this.event(key) !== undefined;
+  }
+
+  event(key: string): ProjectEvent | undefined {
+    const row = getDatabase()
+      .select()
+      .from(projectEvents)
+      .where(eq(projectEvents.key, key))
+      .get();
+    return row && toEvent(row);
   }
 
   /** The latest `limit` events, oldest first, for people and the coordinator:

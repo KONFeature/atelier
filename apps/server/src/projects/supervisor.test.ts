@@ -572,7 +572,7 @@ describe("questions at the end of a turn", () => {
     server = h.boot();
     await server.supervisor.settled();
     expect(h.tasks.delivered.map((m) => m.text)).toEqual([
-      "Answers to the questions at the end of your report:\n\nQuestion: Push?\nAnswer: Later\n\nNot answered, so not decided. Leave those as they are and don't ask again:\n- Name?",
+      'Answers to the questions at the end of your report:\n\nQuestion: "Push?"\nAnswer: Later\n\nNot answered, so not decided. Leave those as they are and don\'t ask again:\n- "Name?"',
     ]);
     const decision = detail(id).events.find((e) => e.kind === "decision");
     expect(decision?.data.fields).toEqual([{ key: "q1", label: "Push?" }]);

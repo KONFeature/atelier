@@ -24,7 +24,7 @@ import {
   type ProjectEvent,
   transaction,
 } from "./project.store.ts";
-import { isRecovering, reportRestart } from "./restarts.ts";
+import { endedKey, isRecovering, reportRestart } from "./restarts.ts";
 import {
   baseEvent,
   changedRepos,
@@ -93,6 +93,79 @@ export class CoordinatedProjects {
     return (
       this.workshop.isWorking(projectId) || this.wakes.isRunning(projectId)
     );
+  }
+
+  /** A quick task has one too, when the server has a model. */
+  follows({ mode }: Project): boolean {
+    return mode === "solo" && this.deps.coordinator !== undefined;
+  }
+
+  /** A quick task's coordinator runs, will, or has a message on its way. */
+  isComing(project: Project): boolean {
+    if (!this.follows(project)) return false;
+    const { tasks, projects, deliveries, inOrg } = this.deps;
+    const { id, orgId, ownerId } = project;
+    const taskId = projects.soloTaskId(id);
+    const task = tasks.snapshot(taskId);
+    // A turn that ended and isn't told yet: its work is being read.
+    const untold =
+      !!task &&
+      !isBusy(task) &&
+      task.turnCount > 0 &&
+      !projects.hasEvent(endedKey(task));
+    return (
+      project.lifecycle === "active" &&
+      inOrg(orgId, ownerId) &&
+      !isOverBudget(project, tasks.snapshots({ projectId: id })) &&
+      task?.state !== "cancelled" &&
+      (untold ||
+        this.wakes.isRunning(id) ||
+        this.wakes.willRun(project) ||
+        deliveries.isPending(taskId) ||
+        (task?.queuedMessages ?? 0) > 0)
+    );
+  }
+
+  /** A quick task's coordinator was stopped by its count of runs. */
+  isOutOfRuns(project: Project): boolean {
+    return this.wakes.isOutOfRuns(project);
+  }
+
+  /** One hash per checkout of a quick task; undefined when one can't be read,
+   * which counts as changed. */
+  async workOf(
+    project: Project,
+    { sandboxId, cwd }: TaskSnapshot,
+  ): Promise<string | undefined> {
+    const { integration, sandboxes } = this.deps;
+    if (!sandboxes.isRunning(sandboxId)) return;
+    const { checkouts } = readRoster(project, this.deps);
+    const read = await Promise.all(
+      [cwd, ...checkouts.map((c) => c.dir)].map((repoDir) =>
+        integration.workHash({ sandboxId, projectId: project.id, repoDir }),
+      ),
+    );
+    const hashes = read.flatMap((r) => (r.outcome === "ready" ? [r.hash] : []));
+    if (hashes.length === read.length) return hashes.join();
+  }
+
+  /** The part of a quick task's step that is its coordinator's. */
+  followSolo({ id }: Project, task: TaskSnapshot): void {
+    const { tasks, projects, deliveries, inOrg } = this.deps;
+    const project = projects.get(id);
+    if (!project) return;
+    const over = isOverBudget(project, tasks.snapshots({ projectId: id }));
+    if (project.lifecycle !== "active" || over) this.wakes.abort(id);
+    // A turn under way ends with another wake. One that was cancelled waits
+    // for the person.
+    else if (
+      inOrg(project.orgId, project.ownerId) &&
+      !isBusy(task) &&
+      task.state !== "cancelled" &&
+      !deliveries.isPending(task.taskId)
+    ) {
+      this.wakes.kick(project);
+    }
   }
 
   /** End the coordinator's run. A merge under way ends by itself. */

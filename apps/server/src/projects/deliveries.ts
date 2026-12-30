@@ -3,11 +3,15 @@
  * first (an event or an answered item), so a delivery that fails is retried,
  * and one a restart lost is found again. Sessions ignore a repeat.
  */
-import type { Actor, QuestionAnswer } from "@atelier/spec";
-import type { ProjectTasks } from "../sessions/index.ts";
+import {
+  type Actor,
+  OPEN_PULL_REQUEST,
+  type QuestionAnswer,
+} from "@atelier/spec";
+import { type ProjectTasks, wrapCoordinator } from "../sessions/index.ts";
 import { ConflictError, SandboxError } from "../shared/errors.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
-import type { InboxStore } from "./inbox.store.ts";
+import type { InboxItem, InboxStore } from "./inbox.store.ts";
 import type { ProjectStore } from "./project.store.ts";
 import { answersMessage } from "./questions-block.ts";
 
@@ -25,7 +29,14 @@ export type Delivery = {
   actor: Actor;
   /** Queued again at start: it may have arrived before the restart. */
   restored?: true;
-} & ({ text: string } | { questionId: string; values: QuestionAnswer });
+} & (
+  | {
+      text: string;
+      /** What the person typed, when `text` holds more. */
+      own?: string;
+    }
+  | { questionId: string; values: QuestionAnswer }
+);
 
 export interface DeliveriesDeps {
   tasks: ProjectTasks;
@@ -94,7 +105,8 @@ export class Deliveries {
         restored: true as const,
       };
       if (answer.kind === "message") {
-        this.pending.set(base.id, { ...base, text: answer.text });
+        const text = replyText(item, answer.text);
+        this.pending.set(base.id, { ...base, text, own: answer.text });
       } else if (answer.kind === "fields" && questionId) {
         this.pending.set(base.id, {
           ...base,
@@ -102,7 +114,11 @@ export class Deliveries {
           values: answer.values,
         });
       } else if (answer.kind === "fields" && item.details.report) {
-        const text = answersMessage(item.details.fields ?? [], answer.values);
+        const text = answersMessage(
+          item.details.fields ?? [],
+          answer.values,
+          item.details.agentMessage !== undefined,
+        );
         this.pending.set(base.id, { ...base, text });
       }
     }
@@ -132,6 +148,7 @@ export class Deliveries {
           messageId: id,
           taskId,
           text: delivery.text,
+          own: delivery.own,
           actor,
           trust: "instruction",
         });
@@ -153,6 +170,20 @@ export class Deliveries {
       if (refused) onRefused(delivery, err.message);
     }
   }
+}
+
+/** A person's free reply, as the session gets it: what a coordinator wrote on
+ * the item goes along, since the session never saw it. */
+export function replyText(item: InboxItem, text: string): string {
+  const { agentMessage, fields = [] } = item.details;
+  // The button's own words ask the same whatever the item says.
+  if (agentMessage === undefined || text === OPEN_PULL_REQUEST) return text;
+  const shown = [item.body, ...fields.map((f) => `- ${f.label}`)].join("\n");
+  return [
+    "The person replies to a summary that you didn't see.",
+    wrapCoordinator(shown),
+    `The person's reply:\n\n${text}`,
+  ].join("\n\n");
 }
 
 export function answerId(itemId: string): string {

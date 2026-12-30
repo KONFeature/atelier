@@ -53,12 +53,15 @@ const isText = (value: unknown): value is string =>
   typeof value === "string" && value.trim() !== "";
 
 function parseList(json: string) {
-  let list: unknown;
   try {
-    list = JSON.parse(json);
+    return questionFields(JSON.parse(json));
   } catch {
     return undefined;
   }
+}
+
+/** The fields of a list of `{question, options?}`, when it is within limits. */
+export function questionFields(list: unknown): QuestionField[] | undefined {
   if (!Array.isArray(list) || !list.length || list.length > MAX_QUESTIONS) {
     return undefined;
   }
@@ -69,7 +72,7 @@ function parseList(json: string) {
     if (!options.every(isText)) return undefined;
     asked.push({ question, options });
   }
-  return asked;
+  return listedFields(asked);
 }
 
 /** The reply without its block, and what the block asks; `undefined` when
@@ -80,28 +83,37 @@ export function readQuestions(
   const lines = reply.split("\n");
   const block = lastBlock(lines);
   if (!block) return undefined;
-  const asked = parseList(lines.slice(block.start + 1, block.end).join("\n"));
-  const fields = asked && listedFields(asked);
+  const fields = parseList(lines.slice(block.start + 1, block.end).join("\n"));
   if (!fields) return undefined;
   lines.splice(block.start, block.end - block.start + 1);
   return { body: lines.join("\n").trim(), fields };
 }
 
+/** Words an agent wrote, so that they can't pass for a line of the message. */
+const quoted = (text: string) =>
+  JSON.stringify(text.replace(/[\s\u0085]+/g, " "));
+
 /** One message: each question with its answer, then those left out. */
 export function answersMessage(
   fields: QuestionField[],
   values: QuestionAnswer,
+  /** The session didn't write them. */
+  fromCoordinator = false,
 ): string {
   const answered: string[] = [];
   const left: string[] = [];
   for (const { key, label, options } of fields) {
     const value = String(values[key] ?? "").trim();
-    const shown = options?.find((o) => o.value === values[key])?.label ?? value;
-    if (value) answered.push(`Question: ${label}\nAnswer: ${shown}`);
-    else left.push(`- ${label}`);
+    const chosen = options?.find((o) => o.value === values[key])?.label;
+    // What the person typed stays as it is.
+    const shown = chosen === undefined ? value : quoted(chosen);
+    if (value) answered.push(`Question: ${quoted(label)}\nAnswer: ${shown}`);
+    else left.push(`- ${quoted(label)}`);
   }
   return [
-    "Answers to the questions at the end of your report:",
+    fromCoordinator
+      ? "The person's answers to questions the coordinator asked about your work:"
+      : "Answers to the questions at the end of your report:",
     ...answered,
     ...(left.length > 0
       ? [

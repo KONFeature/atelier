@@ -149,12 +149,22 @@ export interface PullRequestView {
   checks: "pending" | "passing" | "failing" | "none" | "unknown";
 }
 
+/** What the console's button sends to a session. */
+export const OPEN_PULL_REQUEST =
+  "Commit your work on a new branch, push it and open a pull request.";
+
 /** What an item needs to be handled without opening the sandbox. */
 export interface InboxDetails {
   /** `question`: what to fill in. */
   fields?: QuestionField[];
   /** `question`: the turn is over, and the body is its report. */
   report?: true;
+  /** A coordinator wrote the body: what the agent itself said, whole. */
+  agentMessage?: string;
+  /** The body is the agent's own, though a coordinator follows: why. */
+  ownReport?: "coordinator_failed" | "budget";
+  /** The turn didn't end well, whatever the body says. */
+  ended?: "failed" | "incomplete";
   /** `failure`: why it was made, when that changes what to say. `launch` and
    * `error`: the body is a raw error. `undelivered`: a refused message. */
   why?: "silent" | "stalled" | "budget" | "launch" | "error" | "undelivered";

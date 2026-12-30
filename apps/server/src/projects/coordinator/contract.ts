@@ -30,6 +30,12 @@ export interface CoordinatorSettings {
 
 /** What a run knows, rebuilt from the database each time. */
 export interface CoordinatorContext {
+  /** A quick task: one session, followed. With the loop's facts. */
+  go?: {
+    /** Your messages in a row that changed nothing, and what they cost. */
+    unchanged: number;
+    costUsd: number;
+  };
   /** What the person asked for. */
   prompt: string;
   brief: string;
@@ -120,6 +126,10 @@ export interface CoordinatorActions {
     proposedChecks?: ProjectChecks;
   }): Promise<ActionResult>;
   finish(input: { summary: string }): Promise<ActionResult>;
+  report(input: {
+    summary: string;
+    questions?: { question: string; options?: string[] }[];
+  }): Promise<ActionResult>;
 }
 
 export interface CoordinatorRun {

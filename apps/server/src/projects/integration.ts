@@ -21,6 +21,41 @@ const OUTPUT_CHARS = 4_000;
 const MAX_FILES = 50;
 const FILE_NAME_CHARS = 200;
 const OID = /^[0-9a-f]{40,64}$/;
+const HASH_TIMEOUT_MS = 30_000;
+
+/**
+ * One hash of what a folder holds: in git the commit, the diff and the
+ * untracked files; elsewhere path, size and time of each file. It fails past
+ * 10,000 files or 200 MB, and where git can't tell what changed: a repository
+ * inside one, or a submodule with uncommitted work.
+ */
+const HASH_WORK = `set -o pipefail
+# GNU first; BSD for the tests.
+stats='stat -c "%s %.Y %n" -- "$@" 2>/dev/null || stat -f "%z %Fm %N" -- "$@"'
+measure() { xargs -0 -r sh -c "$stats" sh | awk '{ print; n++; s += $1 } END { if (n > 10000 || s > 200000000) exit 3 }'; }
+if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+  cd "$(git rev-parse --show-toplevel)"
+  base=$(git rev-parse -q --verify HEAD || git hash-object -t tree /dev/null)
+  list() { git ls-files -z --others --exclude-standard; }
+  if list | tr '\\0' '\\n' | awk '/\\/$/ { f = 1 } END { exit !f }'; then exit 3; fi
+  list | measure >/dev/null
+  if git status --porcelain=v2 --ignore-submodules=none |
+    awk '$1 ~ /^[12u]$/ && $3 ~ /^S/ && substr($3, 3) != ".." { f = 1 } END { exit !f }'
+  then exit 3; fi
+  each() { list | xargs -0 -r sh -c "$1" sh; }
+  {
+    echo "$base"
+    git diff --no-ext-diff --no-textconv --full-index --ignore-submodules=none "$base"
+    list
+    # A link counts by its target's path: what it points at may never end.
+    each 'for f; do if [ -L "$f" ]; then readlink "$f"; fi; done'
+    each 'for f; do if [ -f "$f" ] && ! [ -L "$f" ]; then printf "%s\\000" "$f"; fi; done' |
+      xargs -0 -r git hash-object --no-filters --
+  } | git hash-object --stdin
+else
+  find . \\( -type d \\( -name '.?*' -o -name node_modules \\) -prune \\) -o -type f -print0 |
+    measure | LC_ALL=C sort | git hash-object --stdin
+fi`;
 
 /** What counts as a test file, as git pathspecs. */
 const TEST_FILES = [
@@ -329,6 +364,24 @@ git status --porcelain=v1 --untracked-files=normal | head -n 1`,
         ...(branch && { branch }),
         ...(change && { dirty: true }),
       };
+    });
+  }
+
+  /** Changes when what the folder holds does. */
+  workHash(repo: ProjectRepo) {
+    return attempt(async () => {
+      const step = "hash work";
+      const { exitCode, stdout, stderr } = await this.run(
+        repo,
+        step,
+        repo.repoDir,
+        `( ${SAFE_GIT}${HASH_WORK}\n)`,
+        HASH_TIMEOUT_MS,
+      );
+      if (exitCode !== 0) {
+        throw new StepError(step, `${stderr}\nexit ${exitCode}`);
+      }
+      return { outcome: "ready" as const, hash: oid(stdout.trim(), step) };
     });
   }
 
