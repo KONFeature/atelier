@@ -78,9 +78,11 @@ describe("which changes trigger the audit", () => {
   });
 });
 
-test("every model audits, in one call, in 70% of the time", () => {
+test("every model audits from one task file, in one call, in 70% of the time", () => {
+  const task =
+    "Read /home/dev/security-task.md in full first: it is your task.";
   expect(prompt()).toContain(
-    'subagent({ async: false, timeoutMs: 840000, tasks: [{ agent: "reviewer", model: "p/m-1", task: "..." }, { agent: "reviewer", model: "q/m-2", task: "..." }] })',
+    `subagent({ async: false, timeoutMs: 840000, tasks: [{ agent: "reviewer", model: "p/m-1", task: "${task}" }, { agent: "reviewer", model: "q/m-2", task: "${task}" }] })`,
   );
 });
 
