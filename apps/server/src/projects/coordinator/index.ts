@@ -14,8 +14,8 @@ import type {
   CoordinatorSettings,
   RunCoordinator,
 } from "./contract.ts";
-import { GO_PROMPT } from "./go-prompt.ts";
-import { SYSTEM_PROMPT } from "./system-prompt.ts";
+import { goPrompt } from "./go-prompt.ts";
+import { systemPrompt } from "./system-prompt.ts";
 import { createTools } from "./tools.ts";
 
 const log = createChildLogger("coordinator");
@@ -83,7 +83,7 @@ export function createCoordinator(
         [
           {
             role: "system",
-            content: context.go ? GO_PROMPT : SYSTEM_PROMPT,
+            content: (context.go ? goPrompt : systemPrompt)(context.autonomy),
             timestamp: 0,
           },
           {

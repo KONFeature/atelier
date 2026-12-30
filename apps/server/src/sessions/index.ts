@@ -7,7 +7,6 @@
 export { AgentDispatch } from "./acp/agent-dispatch.ts";
 export type {
   Delivery,
-  Interruption,
   MessageInput,
   ProjectTasks,
   StartTaskInput,

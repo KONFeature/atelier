@@ -48,7 +48,10 @@ beforeEach(async () => {
   fake = makeFake({ annotations: { "atelier.dev/harness": "pi" } });
   configured = true;
   await boot();
-  id = server.projects.launch({ prompt: "Fix it", start: "go" }, OWNER).id;
+  id = server.projects.launch(
+    { prompt: "Fix it", autonomy: "medium" },
+    OWNER,
+  ).id;
   await settle();
 });
 

@@ -82,7 +82,8 @@ export function buildPrompt(
     `You work in your own git worktree, on the branch ${branchName(project.id, builder)}. ` +
       "Stay on it and commit all your work there before you end your turn: " +
       `it is then merged into ${main} and checked. ` +
-      "Don't merge into other branches yourself.",
+      "Don't merge into other branches yourself. " +
+      "Don't push or open a pull request unless the person asks for it.",
     ...(place
       ? [
           `This is the repository ${place.name}. Another one is only changed by a ` +
@@ -101,7 +102,7 @@ export function buildPrompt(
             "you can't work without it, end your turn and say so.",
         ]
       : []),
-    `The brief of the whole project, approved by its owner:\n\n${project.brief}`,
+    `The brief of the whole project:\n\n${project.brief}`,
   ].join("\n\n");
 }
 
@@ -115,7 +116,7 @@ export function reviewPrompt(
   project: Pick<Project, "id" | "brief">,
   base: string,
   checks: RepoChecks,
-  /** The person's own, since the brief was written. Oldest first. */
+  /** The person's own that the brief may not hold. Oldest first. */
   words: string[],
   /** Commits of the project come before `base`, nobody knows from where. */
   more = false,
@@ -127,7 +128,7 @@ export function reviewPrompt(
     `The brief it has to meet:\n\n${project.brief}`,
     ...(words.length > 0
       ? [
-          "What the person said after the brief was written, oldest first. " +
+          "What the person said that the brief may not hold, oldest first. " +
             "It wins over the brief, so work it asks for was " +
             `asked for:\n\n${clipStart(list(words), WORDS_CHARS)}`,
         ]
@@ -197,7 +198,7 @@ export function checkFailedMessage(
 /** For the session of a quick task whose plan was approved. */
 export function commitMessage(files: string[]): string {
   return (
-    "The person approved a plan to go on with this work, and it starts from what " +
+    "A plan to go on with this work is approved, and it starts from what " +
     `you committed. These files aren't committed:\n${list(files)}\n\n` +
     "Commit what belongs to the task, and leave secrets out. Don't delete " +
     "anything: list what should stay out of git in .git/info/exclude, or end " +

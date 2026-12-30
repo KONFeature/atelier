@@ -101,7 +101,7 @@ test("a mission keeps the number of a merge a crash cut short, and only measured
 
   commit(repoDir, { "size.txt": "100\n" });
   const { id } = server.projects.launch(
-    { prompt: "Shrink it", start: "plan", repoUrl: "https://github.com/a/b" },
+    { prompt: "Shrink it", autonomy: "low", repoUrl: "https://github.com/a/b" },
     { ownerId: "owner", orgId: "org" },
   );
   await wait();
@@ -209,7 +209,7 @@ test("two repos, each with its branch, checks and worktrees, from where they wer
     await wait();
   };
   const { id } = server.projects.launch(
-    { prompt: "Both", start: "plan", repoUrl: "https://github.com/a/web" },
+    { prompt: "Both", autonomy: "low", repoUrl: "https://github.com/a/web" },
     { ownerId: "owner", orgId: "org" },
   );
   await wait();
@@ -320,7 +320,7 @@ async function launchApp(libDir?: string) {
   let server = h.boot();
   const wait = () => server.supervisor.settled();
   const { id } = server.projects.launch(
-    { prompt: "Both", start: "plan", repoUrl: "https://github.com/a/app" },
+    { prompt: "Both", autonomy: "low", repoUrl: "https://github.com/a/app" },
     { ownerId: "owner", orgId: "org" },
   );
   await wait();
@@ -374,7 +374,7 @@ async function launchApp(libDir?: string) {
   };
   /** The coordinator finishes, once its checks ran. */
   const finish = async () => {
-    const turn = (a: CoordinatorActions) => a.finish({ summary: "Done" });
+    const turn = (a: CoordinatorActions) => a.finish({ outcome: "Done" });
     script.push(turn);
     await run(turn);
     script.length = 0;
@@ -716,7 +716,7 @@ test("two builders, a failed check and a conflict fixed, one branch", async () =
   };
 
   const { id } = server.projects.launch(
-    { prompt: "Extend it", start: "plan", repoUrl: "https://github.com/a/b" },
+    { prompt: "Extend it", autonomy: "low", repoUrl: "https://github.com/a/b" },
     { ownerId: "owner", orgId: "org" },
   );
   await wait();
@@ -784,7 +784,7 @@ test("two builders, a failed check and a conflict fixed, one branch", async () =
   expect(git("rev-parse HEAD")).toBe(base);
   expect(existsSync(join(one.cwd, "../merge"))).toBe(false);
 
-  script.push((a) => a.finish({ summary: "Extended" }));
+  script.push((a) => a.finish({ outcome: "Extended" }));
   server.projects.message(project, { text: "finish" }, "owner");
   await wait();
   expect(failures).toEqual([]);

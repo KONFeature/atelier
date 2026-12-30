@@ -10,6 +10,7 @@ import type {
   RunCoordinator,
 } from "./coordinator/contract.ts";
 import { createHarness, useProjectsDatabase } from "./projects.test-support.ts";
+import { brokenOnBase, type Roster, repoOf } from "./roster.ts";
 
 type Turn = (actions: CoordinatorActions) => Promise<unknown>;
 
@@ -37,6 +38,22 @@ beforeEach(() => {
 });
 
 const settled = () => server.supervisor.settled();
+
+test("a check that failed on the adopted head is still nobody's to fix", () => {
+  const checks = { commands: ["lint"] };
+  const roster = { repos: new Map(), sessions: [] } as unknown as Roster;
+  Object.assign(repoOf(roster), { base: "c1", before: "c0", adopted: true });
+  repoOf(roster).checkRuns.push({
+    state: "checked",
+    reason: "baseline",
+    checks,
+    head: "c1",
+    failing: ["lint"],
+    text: "",
+    seq: 1,
+  });
+  expect(brokenOnBase(roster, checks)).toEqual(["lint"]);
+});
 const items = () => server.inbox.open();
 const project = (id: string) => {
   const found = server.projects.get(id);
@@ -53,7 +70,7 @@ function openItem() {
 
 async function launch(repoUrl: string | undefined = REPO, budgetUsd?: number) {
   const { id } = server.projects.launch(
-    { prompt: "Build it", start: "go", repoUrl, budgetUsd },
+    { prompt: "Build it", autonomy: "medium", repoUrl, budgetUsd },
     { ownerId: "owner", orgId: "org" },
   );
   await settled();
@@ -143,7 +160,7 @@ describe("a brief of a quick task", () => {
     expect(detail(id)).toMatchObject({
       mode: "coordinated",
       phase: "build",
-      sessions: [{ taskId, role: "explore" }, { role: "build" }],
+      sessions: [{ taskId, role: "solo" }, { role: "build" }],
     });
     expect(
       detail(id).events.find((e) => e.data.state === "base")?.data,
@@ -152,6 +169,27 @@ describe("a brief of a quick task", () => {
     expect(detail(id).costUsd).toBeGreaterThan(0);
     expect(items()).toEqual([]);
   });
+
+  test.each(["start", undefined])(
+    "once planned, a review covers the agent's own commits, from: %s",
+    async (start) => {
+      h.integration.start = start
+        ? { outcome: "ready", head: start }
+        : { outcome: "environment", step: "read checkout", detail: "no" };
+      const { taskId } = await launch();
+      // What the checkout says once an agent worked there doesn't count.
+      h.integration.start = { outcome: "ready", head: "moved" };
+      turns.push(propose());
+      await endTurn(taskId);
+      turns.push(act((a) => a.startSession({ role: "review", title: "R" })));
+      await approve();
+      await settled();
+      expect(refused).toEqual([]);
+      const prompt = h.tasks.started.at(-1)?.prompt ?? "";
+      expect(prompt).toContain(` --text ${start ?? "c0"} `);
+      expect(prompt.includes(" log --format=medium c0")).toBe(!start);
+    },
+  );
 
   test("approving twice is refused", async () => {
     await proposed();
@@ -187,7 +225,9 @@ describe("a brief of a quick task", () => {
     expect(openItem()).toMatchObject({
       title: "The coordinator answered: Build it",
       body: "Because of X.",
+      details: { why: "answer" },
     });
+    expect(h.pushes.at(-1)?.payload.title).toBe("The coordinator answered");
     expect(detail(id).mode).toBe("solo");
     expect(delivered()).toEqual([]);
     turns.push(propose("Again"));
@@ -253,7 +293,7 @@ describe("a brief of a quick task", () => {
         await a.updateBrief({ brief: BRIEF });
       }),
       act(async (a) => {
-        await a.report({ summary: "Done." });
+        await a.report({ outcome: "Done." });
       }),
     );
     await endTurn(taskId);
@@ -275,7 +315,7 @@ describe("a brief of a quick task", () => {
     server.projects.message(project(id), { text: "Commit more" }, "owner");
     await settled();
     await endTurn(taskId, "a2");
-    expect(() => approve()).toThrow("work changed since this brief");
+    expect(() => approve()).toThrow("work changed since this plan");
     turns.push(propose("Rewritten"));
     await comment("Again");
     await approve();
@@ -352,7 +392,7 @@ describe("an approved brief", () => {
   });
 
   const COMMIT_ITEM = "The plan can't start: Build it";
-  const STOPPED = "you stopped the agent before the plan started";
+  const STOPPED = "you stopped the agent before it started";
 
   test.each([
     ["a dirty tree", dirty],

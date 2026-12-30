@@ -1,11 +1,15 @@
 import { describe, expect, test } from "bun:test";
-import type { ProjectEventView } from "@atelier/spec";
+import type { InboxItemView, ProjectEventView } from "@atelier/spec";
 import {
   checksDraft,
   describeEvent,
   draftedChecks,
+  isMachinery,
   isQuietRun,
+  lastRecap,
   mergeState,
+  noteLines,
+  planStarts,
   pullRequestRepo,
   repoLabel,
 } from "./projects.ts";
@@ -43,8 +47,8 @@ describe("describeEvent", () => {
     ).toEqual({ who: "Atelier", what: "changed the checks" });
     const mission = (mission: unknown) =>
       describeEvent(event("decision", { mission })).what;
-    expect(mission({ maxAttempts: 3 })).toBe("set the mission");
-    expect(mission(null)).toBe("removed the mission");
+    expect(mission({ maxAttempts: 3 })).toBe("set the repeat");
+    expect(mission(null)).toBe("removed the repeat");
   });
 
   test("names a started session without printing its prompt", () => {
@@ -55,7 +59,7 @@ describe("describeEvent", () => {
       "t1",
     );
     expect(describeEvent(started)).toMatchObject({
-      what: "asked for a new session",
+      what: "asked for a new agent",
       text: "API",
     });
   });
@@ -82,6 +86,61 @@ test("a restart is told in one sentence, not with the message sent", () => {
   expect(describeEvent(event("message", data)).text).toBe(
     "The sandbox restarted, and the agent was told to go on.",
   );
+});
+
+test("what the coordinator does reads as who did what, without a time", () => {
+  const sessions = [{ taskId: "t1", title: "Fix CI", role: "solo" as const }];
+  const said = (data: Record<string, unknown>, actor = coordinator) =>
+    describeEvent(event("message", data, actor, "t1"), sessions);
+  expect(said({ reply: true, report: true, text: "Done." }).what).toBe(
+    "sent a recap",
+  );
+  expect(said({ text: "Run the tests" }).what).toBe("wrote to the agent");
+  expect(
+    said({ alert: true, questionId: "q", asked: { question: "Which\nport?" } }),
+  ).toMatchObject({
+    what: "saw the agent ask a question",
+    text: "Which port?",
+  });
+  expect(
+    said({ report: true, outcome: "Fixed\nit.", text: "Fixed it.\n- a" }).text,
+  ).toBe("Fixed it.");
+  const silent = describeEvent(
+    event(
+      "message",
+      { alert: true, since: "2026-12-30T10:00:00Z", text: "gone silent" },
+      { kind: "supervisor" },
+      "t1",
+    ),
+    sessions,
+  );
+  expect(silent.what).toBe("saw the agent go silent");
+  expect(silent.text).toStartWith("Nothing since ");
+  expect(silent.text).not.toContain("T10:00");
+  expect(describeEvent(event("approved", {}), sessions).what).toBe(
+    "approved the plan",
+  );
+  expect(describeEvent(event("approved", {}, coordinator)).what).toBe(
+    "started the plan on its own",
+  );
+  expect(
+    describeEvent(
+      event("session_ended", { facts: "…" }, { kind: "agent", taskId: "t1" }),
+    ),
+  ).toEqual({ who: "Atelier", what: "saw the sandbox restart" });
+  expect(
+    describeEvent(
+      event(
+        "session_ended",
+        { state: "failed", error: "exit 137" },
+        { kind: "agent", taskId: "t1" },
+      ),
+    ),
+  ).toEqual({
+    who: "The agent",
+    what: "stopped on an error",
+    text: "exit 137",
+  });
 });
 
 test("only a github.com repo is shortened", () => {
@@ -135,6 +194,65 @@ test("mergeState says when nothing more happens by itself", () => {
     "Merge conflict, given up",
   );
   expect(mergeState({ givenUp: true })?.label).toBe("Left out");
+});
+
+test("an approved plan isn't about to start while the person is waited for", () => {
+  const starts = (items: { taskId: string; kind: string }[]) =>
+    planStarts({
+      mode: "solo",
+      status: "running",
+      approvedAt: "2026-01-01",
+      sessions: [{ taskId: "main", role: "solo" }],
+      items: items.map((i) => ({ ...i, details: {} })),
+    } as Parameters<typeof planStarts>[0]);
+  expect(starts([{ taskId: "other", kind: "failure" }])).toBe(true);
+  for (const kind of ["question", "result", "failure"]) {
+    expect(starts([{ taskId: "main", kind }])).toBe(false);
+  }
+});
+
+test("only an agent's question reads as asked and answered, on one line each", () => {
+  const data = { title: "Which\nport?", detail: "80" };
+  expect(noteLines({ ...data, questionId: "q" })).toEqual({
+    title: "The agent asked: Which port?",
+    detail: "Answered: 80",
+  });
+  expect(noteLines(data)).toEqual({ title: "Which port?", detail: "80" });
+});
+
+test("the default timeline leaves turns, merges and checks to the deep dive", () => {
+  expect(isMachinery(event("session_ended", {}))).toBe(true);
+  expect(isMachinery(event("integration", { state: "merged" }))).toBe(true);
+  expect(isMachinery(event("message", { text: "go" }, coordinator, "t"))).toBe(
+    true,
+  );
+  expect(isMachinery(event("note", {}, coordinator, "t"))).toBe(false);
+  expect(
+    isMachinery(event("message", { finished: true }, coordinator, "t")),
+  ).toBe(false);
+});
+
+test("the last recap is the open result's, then what its event kept", () => {
+  const events = [
+    event("message", {
+      finished: true,
+      outcome: "Done.",
+      text: "Done.\n\n**Work left out:** API",
+    }),
+  ];
+  const item = {
+    kind: "result",
+    status: "open",
+    body: "Body",
+    details: { deepDive: "Long" },
+  } as InboxItemView;
+  expect(lastRecap({ events, items: [item] })).toMatchObject({
+    body: "Body",
+    deepDive: "Long",
+  });
+  expect(lastRecap({ events, items: [] })?.body).toBe(
+    "Done.\n\n**Work left out:** API",
+  );
 });
 
 test("an answer and a closed question read as such", () => {

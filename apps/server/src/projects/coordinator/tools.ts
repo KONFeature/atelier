@@ -18,6 +18,26 @@ const role = Type.Unsafe<"explore" | "build" | "review">({
 });
 const sessionId = Type.String({ minLength: 1 });
 const text = Type.String({ minLength: 1 });
+const note = Type.Unsafe<"decision" | "progress">({
+  type: "string",
+  enum: ["decision", "progress"],
+});
+// Lengths are checked by the action, whose refusal says the limit.
+const recap = {
+  outcome: Type.String({
+    minLength: 1,
+    description: "One sentence, 200 characters at most",
+  }),
+  points: Type.Optional(
+    Type.Array(text, {
+      description:
+        "4 at most, one line of 200 characters each: what is done, what is untested, what is left",
+    }),
+  ),
+  deep_dive: Type.Optional(
+    Type.String({ description: "The long version, in markdown" }),
+  ),
+};
 
 export function createTools(
   actions: CoordinatorActions,
@@ -130,7 +150,7 @@ export function createTools(
     ),
     tool(
       "update_brief",
-      "Write the brief, the plan or the checks. A new brief or new checks go to the person for approval; the plan does not. Other repos the work changes go in proposed_done_when.others, as owner/name, each with its own commands.",
+      "Write the brief, the plan or the checks. A new brief or new checks go to the person for approval (at high autonomy the first one is in force at once); the plan does not. Other repos the work changes go in proposed_done_when.others, as owner/name, each with its own commands.",
       Type.Object({
         brief: Type.Optional(Type.String({ description: "Markdown" })),
         plan: Type.Optional(Type.String({ description: "Markdown" })),
@@ -140,16 +160,35 @@ export function createTools(
         actions.updateBrief({ ...input, proposedChecks: proposed_done_when }),
     ),
     tool(
+      "note",
+      "Add a line to the person's timeline: a choice made without them, or a real step reached. Doesn't end your run.",
+      Type.Object({
+        note,
+        title: Type.String({
+          minLength: 1,
+          description: "What was asked, or achieved. One line of 200 at most",
+        }),
+        detail: Type.Optional(
+          Type.String({
+            minLength: 1,
+            description: "What was decided, or how. One line of 200 at most",
+          }),
+        ),
+      }),
+      (input) => actions.note(input),
+    ),
+    tool(
       "finish",
-      "Close the project with a summary for the person.",
-      Type.Object({ summary: text }),
-      (input) => actions.finish(input),
+      "Close the project with a recap for the person.",
+      Type.Object(recap),
+      ({ deep_dive, ...input }) =>
+        actions.finish({ ...input, deepDive: deep_dive }),
     ),
     tool(
       "report",
       "Tell the person where the work stands, with questions when a decision is theirs. Ends your run.",
       Type.Object({
-        summary: text,
+        ...recap,
         questions: Type.Optional(
           Type.Array(
             Type.Object({
@@ -159,7 +198,8 @@ export function createTools(
           ),
         ),
       }),
-      (input) => actions.report(input),
+      ({ deep_dive, ...input }) =>
+        actions.report({ ...input, deepDive: deep_dive }),
     ),
   ];
   const names = go
@@ -169,6 +209,7 @@ export function createTools(
         "read_session",
         "answer_session",
         "update_brief",
+        "note",
         "report",
       ]
     : all.map((t) => t.name).filter((name) => name !== "report");

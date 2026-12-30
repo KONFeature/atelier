@@ -4,9 +4,11 @@
  * one project and enforce every rule themselves.
  */
 import type {
+  Autonomy,
   MissionRoundView,
   ProjectChecks,
   ProjectMission,
+  ProjectNote,
   ProjectPhase,
   TaskRole,
 } from "@atelier/spec";
@@ -39,12 +41,13 @@ export interface CoordinatorContext {
   /** A planned project: your starts and messages in a row since anything
    * moved, and what the turns since cost. */
   idle?: { unchanged: number; costUsd: number };
+  autonomy: Autonomy;
   /** What the person asked for. */
   prompt: string;
   brief: string;
   plan: string;
   phase: ProjectPhase;
-  /** A person approved `brief` and `checks`. */
+  /** `brief` and `checks` are in force. */
   approved: boolean;
   checks?: ProjectChecks;
   /** Until the coordinator wrapped it up. */
@@ -96,6 +99,15 @@ interface CoordinatorSession {
   inPlay?: boolean;
 }
 
+/** What a person reads of the work: one sentence, a few points, and the long
+ * version for who wants it. */
+export interface Recap {
+  outcome: string;
+  points?: string[];
+  /** Markdown. */
+  deepDive?: string;
+}
+
 /** `text` goes to the model. A refusal is thrown, and its message goes too. */
 export interface ActionResult {
   text: string;
@@ -134,11 +146,13 @@ export interface CoordinatorActions {
     plan?: string;
     proposedChecks?: ProjectChecks;
   }): Promise<ActionResult>;
-  finish(input: { summary: string }): Promise<ActionResult>;
-  report(input: {
-    summary: string;
-    questions?: { question: string; options?: string[] }[];
-  }): Promise<ActionResult>;
+  note(input: ProjectNote): Promise<ActionResult>;
+  finish(input: Recap): Promise<ActionResult>;
+  report(
+    input: Recap & {
+      questions?: { question: string; options?: string[] }[];
+    },
+  ): Promise<ActionResult>;
 }
 
 export interface CoordinatorRun {

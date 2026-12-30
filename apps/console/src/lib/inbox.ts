@@ -6,7 +6,17 @@ import type {
   QuestionAnswer,
   QuestionField,
 } from "@atelier/spec";
+import { lexer } from "marked";
 import type { BadgeVariant } from "@/components/ui/badge";
+
+/** A recap's lines, each made a paragraph. Code, lists and tables stay. */
+export function eachLine(recap: string): string {
+  return lexer(recap)
+    .map(({ type, raw }) =>
+      type === "paragraph" ? raw.replace(/\n\s*(?=\S)/g, "\n\n") : raw,
+    )
+    .join("");
+}
 
 /** The values to send, or undefined while a required one is missing. Keys the
  * question no longer has are dropped. */
@@ -28,28 +38,51 @@ export function answerValues(
 }
 
 const WHY = {
-  silent: "Quiet for a while",
   stalled: "Stopped moving",
   budget: "Budget reached",
 };
 
+/** Items that read their own way, however the turn went. */
+const OWN_WORDS = {
+  silent: { label: "No activity", action: "Reply", prefill: "" },
+  silent_explorer: { label: "No activity", action: "Reply", prefill: "" },
+  adopt: { label: "Plan not started", action: "Reply", prefill: "" },
+  runs: { label: "Coordinator paused", action: "Reply", prefill: "Go on." },
+  checks: {
+    label: "Checks can't run",
+    action: "Retry",
+    prefill: "Try again.",
+  },
+};
+
 /** How a failure item reads. One made before items said why is "Failed". */
-export function failureWords({ why, message }: InboxDetails) {
-  const mild = why === "silent" || why === "stalled" || why === "budget";
-  // Nothing broke: the person writes, rather than retries.
-  const reply = why === "silent" || why === "stalled";
+export function failureWords({
+  why,
+  message,
+  ended,
+  agentMessage,
+}: InboxDetails) {
+  if (why && why in OWN_WORDS) {
+    const words = OWN_WORDS[why as keyof typeof OWN_WORDS];
+    return { ...words, mild: true, summary: undefined };
+  }
+  const named = why === "stalled" || why === "budget" ? WHY[why] : undefined;
+  const early = ended === "incomplete" ? "Stopped early" : undefined;
+  // Nothing broke, or the recap says what did: the person writes.
+  const reply =
+    why === "stalled" || (!!ended && !message && agentMessage !== undefined);
   return {
-    label: mild ? WHY[why] : "Failed",
-    mild,
+    label: named ?? early ?? "Failed",
+    mild: !!(named ?? early),
     action: reply ? "Reply" : message ? "Send again" : "Retry",
     /** What the box holds before the person writes. */
     prefill: reply ? "" : (message ?? "Try again."),
     /** The plain sentence above a body that is a raw error. */
     summary:
       why === "launch"
-        ? "The project couldn't start."
+        ? "The mission couldn't start."
         : why === "error"
-          ? "The session stopped on an error."
+          ? "The agent stopped on an error."
           : undefined,
   };
 }
@@ -62,7 +95,9 @@ export function closedText(
     details,
     updatedAt,
   }: Pick<InboxItemView, "status" | "answeredWith" | "details" | "updatedAt">,
-  project: Pick<ProjectDetail, "status" | "events" | "approvedAt"> | undefined,
+  project:
+    | Pick<ProjectDetail, "status" | "events" | "approvedAt" | "mode">
+    | undefined,
 ): string | undefined {
   if (status === "open") return undefined;
   if (status === "dismissed") return "This was dismissed.";
@@ -82,13 +117,13 @@ export function closedText(
       ? "This was answered."
       : "Sent. The new version will arrive in your inbox.";
   }
-  return answeredWith === "approve" && details.proposedChecks
-    ? "Approved. The work starts."
-    : "Sent. The agent goes on from your answer.";
+  if (answeredWith !== "approve" || !details.proposedChecks) {
+    return "Sent. The agent goes on from your answer.";
+  }
+  return project.mode === "solo"
+    ? "Approved. The plan is about to start."
+    : "Approved. The work starts.";
 }
-
-export const OPEN_PULL_REQUEST =
-  "Commit your work on a new branch, push it and open a pull request.";
 
 /** What is known about the checks. CI wins over the sandbox, whose result the
  * agent could have made up, so that case says where they ran. */

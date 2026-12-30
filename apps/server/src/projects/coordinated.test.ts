@@ -1,7 +1,7 @@
 /** Coordinated projects from launch to merge, over fake sessions, sandboxes
  * and merges, and a coordinator that follows a script. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { InboxAnswer } from "@atelier/spec";
+import { type InboxAnswer, OPEN_PULL_REQUEST } from "@atelier/spec";
 import type { ProjectsContainer } from "./container.ts";
 import { buildContext } from "./coordinator/context.ts";
 import type {
@@ -14,6 +14,7 @@ import { ProjectStore } from "./project.store.ts";
 import { createHarness, useProjectsDatabase } from "./projects.test-support.ts";
 import { buildPrompt, explorePrompt } from "./prompts.ts";
 import type { PullRequestState } from "./pull-requests.ts";
+import { decisionsSince, wordsSinceBrief } from "./roster.ts";
 
 const OWNER = { ownerId: "owner", orgId: "org" };
 const REPO = "https://github.com/a/b";
@@ -125,7 +126,7 @@ function review() {
 /** Launched, with the first session at work. */
 async function plan(input: { budgetUsd?: number } = {}) {
   const { id } = server.projects.launch(
-    { prompt: "Add billing", start: "plan", repoUrl: REPO, ...input },
+    { prompt: "Add billing", autonomy: "low", repoUrl: REPO, ...input },
     OWNER,
   );
   await settled();
@@ -296,7 +297,7 @@ test("the whole path: explore, brief, two builders, a conflict, review, pull req
     mergedAt: null,
   };
   script.push(async (a) => {
-    expect((await a.finish({ summary: "Billing works." })).ends).toBe(true);
+    expect((await a.finish({ outcome: "Billing works." })).ends).toBe(true);
   });
   await endTurn(explorer, "Opened.");
   const [result, ...others] = server.inbox.open();
@@ -317,11 +318,98 @@ test("the whole path: explore, brief, two builders, a conflict, review, pull req
     pullRequests: [PULL],
   });
 
-  Object.assign(pull, { state: "merged", mergedAt: "2999-01-01T00:00:00Z" });
+  Object.assign(pull, {
+    state: "merged",
+    mergedAt: new Date().toISOString(),
+  });
   h.clock.now += 3 * 60_000;
   await server.supervisor.tick();
   expect(detail(id).status).toBe("done");
   expect(server.inbox.open()).toEqual([]);
+});
+
+test.each(["merged", "closed"] as const)(
+  "work merged after the pull request is %s is offered another",
+  async (state) => {
+    const { id, builders } = await building(1);
+    await endTurn(builders[0]);
+    pull = {
+      url: PULL,
+      number: 1,
+      state: "open",
+      checks: "passing",
+      mergedAt: null,
+    };
+    const finish = () => run(id, (a) => a.finish({ outcome: "Works." }).then());
+    const poll = async () => {
+      h.clock.now += 6 * 60_000;
+      await server.supervisor.tick();
+      await settled();
+    };
+    const offered = () =>
+      server.inbox.open().find((i) => i.kind === "result")?.details
+        .offerPullRequest;
+    await finish();
+    await poll();
+    expect(detail(id).pullRequests).toEqual([PULL]);
+    expect(offered()).toBeUndefined();
+    await Bun.sleep(5);
+    Object.assign(pull, {
+      state,
+      ...(state === "merged" && { mergedAt: new Date().toISOString() }),
+    });
+    await poll();
+    await Bun.sleep(5);
+    await run(id, async (a) => {
+      await a.startSession({ role: "build", title: "More", prompt: "More" });
+    });
+    await endTurn(h.tasks.started.at(-1)?.taskId ?? "");
+    await finish();
+    await finish();
+    expect(offered()).toBe(true);
+    await poll();
+    expect(offered()).toBe(true);
+  },
+);
+
+test("a reopened pull request is offered no other", async () => {
+  const { id, builders } = await building(1);
+  await endTurn(builders[0]);
+  pull = {
+    url: PULL,
+    number: 1,
+    state: "open",
+    checks: "passing",
+    mergedAt: null,
+  };
+  const finish = () => run(id, (a) => a.finish({ outcome: "ok" }).then());
+  const poll = () => later(6);
+  await finish();
+  await poll();
+  pull.state = "closed";
+  await poll();
+  pull.state = "open";
+  await Bun.sleep(5);
+  await run(id, async (a) => {
+    await a.startSession({ role: "build", title: "More", prompt: "More" });
+  });
+  await endTurn(h.tasks.started.at(-1)?.taskId ?? "");
+  await finish();
+  await finish();
+  await poll();
+  const result = server.inbox.open().find((i) => i.kind === "result");
+  expect(result?.details.pullRequests).toMatchObject([{ state: "open" }]);
+  expect(result?.details.offerPullRequest).toBeUndefined();
+});
+
+test("a failure during a build stays in the inbox", async () => {
+  const { id } = await building(1);
+  h.sandboxes.states.set(project(id).sandboxId ?? "", { kind: "gone" });
+  await later(1);
+  expect(detail(id).status).toBe("failed");
+  expect(server.inbox.open()).toMatchObject([
+    { kind: "failure", body: "The sandbox was deleted." },
+  ]);
 });
 
 describe("a builder whose sandbox restarted", () => {
@@ -418,7 +506,7 @@ test("a pull request merged before the coordinator wraps up ends the project", a
   };
   await Bun.sleep(5);
   // The first asks for the checks on the branch, the second has them.
-  const finish: Turn = (a) => a.finish({ summary: "Works." }).then();
+  const finish: Turn = (a) => a.finish({ outcome: "Works." }).then();
   script.push(finish, finish);
   await endTurn(explorer, "Opened.");
   h.clock.now += 3 * 60_000;
@@ -448,13 +536,14 @@ test("pausing the sandbox stops a project at work, not one that waits", async ()
 });
 
 describe("launch", () => {
-  test("planning needs a model and a repository", () => {
-    const launch = () =>
-      server.projects.launch({ prompt: "x", start: "plan" }, OWNER);
-    expect(launch).toThrow("needs a repository");
+  test("low plans first only with a repository and a model", () => {
+    const mode = (repoUrl?: string) =>
+      server.projects.launch({ prompt: "x", autonomy: "low", repoUrl }, OWNER)
+        .mode;
+    expect(mode(REPO)).toBe("coordinated");
+    expect(mode()).toBe("solo");
     server = createHarness().boot();
-    expect(launch).toThrow("isn't available");
-    expect(server.projects.canCoordinate).toBe(false);
+    expect(mode(REPO)).toBe("solo");
   });
 
   test("a crash between a start and its record starts nothing twice", async () => {
@@ -509,71 +598,8 @@ describe("launch", () => {
     await server.supervisor.tick();
     expect(detail(id)).toMatchObject({
       status: "failed",
-      error: "The session was deleted.",
+      error: "The agent was deleted.",
     });
-  });
-});
-
-describe("promote", () => {
-  async function solo() {
-    const { id } = server.projects.launch(
-      { prompt: "Try it", start: "go", repoUrl: REPO },
-      OWNER,
-    );
-    await settled();
-    return { id, taskId: h.tasks.started.at(-1)?.taskId ?? "" };
-  }
-
-  test("the session becomes an explorer, and the coordinator starts", async () => {
-    const { id, taskId } = await solo();
-    await expect(server.projects.promote(project(id), "owner")).rejects.toThrow(
-      "ended its turn",
-    );
-    await endTurn(taskId);
-    expect(server.inbox.open()).toHaveLength(1);
-    await server.projects.promote(project(id), "owner");
-    await settled();
-    expect(detail(id)).toMatchObject({
-      mode: "coordinated",
-      phase: "explore",
-      sessions: [{ taskId, role: "explore" }],
-    });
-    expect(asked()).toEqual([]);
-    expect(woken()).toHaveLength(1);
-  });
-
-  test.each(["start", undefined])(
-    "a review covers the session's own commits, from: %s",
-    async (start) => {
-      const detail = "not a repository";
-      h.integration.start = start
-        ? { outcome: "ready", head: start }
-        : { outcome: "environment", step: "read checkout", detail };
-      const { id, taskId } = await solo();
-      // What the checkout says once an agent worked there doesn't count.
-      h.integration.start = { outcome: "ready", head: "moved" };
-      await endTurn(taskId);
-      script.push((a) => a.updateBrief({ brief: "Do it" }).then());
-      await server.projects.promote(project(id), "owner");
-      await settled();
-      await answer({ kind: "approve" });
-      await run(id, (a) =>
-        a.startSession({ role: "review", title: "R" }).then(),
-      );
-      const prompt = h.tasks.started.at(-1)?.prompt ?? "";
-      expect(prompt).toContain(` --text ${start ?? "c0"} `);
-      expect(prompt.includes(" log --format=medium c0")).toBe(!start);
-    },
-  );
-
-  test("is refused with uncommitted changes, and changes nothing", async () => {
-    const { id, taskId } = await solo();
-    await endTurn(taskId);
-    h.integration.checkout = { outcome: "dirty", files: ["a.ts"] };
-    await expect(server.projects.promote(project(id), "owner")).rejects.toThrow(
-      "a.ts",
-    );
-    expect(detail(id).mode).toBe("solo");
   });
 });
 
@@ -584,7 +610,7 @@ describe("refusals", () => {
     for (const role of ["build", "review"] as const) {
       const start = { role, title: "B", prompt: "x" };
       expect(await refusal(id, (a) => a.startSession(start))).toContain(
-        "approved by a person",
+        "needs an approved brief",
       );
     }
     expect(h.tasks.started).toHaveLength(1);
@@ -689,7 +715,7 @@ describe("refusals", () => {
     expect(await refusal(id, (a) => a.updateBrief({ brief: "x" }))).toContain(
       "one question at a time",
     );
-    expect(await refusal(id, (a) => a.finish({ summary: "x" }))).toContain(
+    expect(await refusal(id, (a) => a.finish({ outcome: "x" }))).toContain(
       "waits for a person",
     );
     await run(id, (a) =>
@@ -734,13 +760,13 @@ describe("refusals", () => {
 
   test("finish: busy, not merged, stopped", async () => {
     const { id, builders } = await building(1);
-    const finish = (a: CoordinatorActions) => a.finish({ summary: "ok" });
+    const finish = (a: CoordinatorActions) => a.finish({ outcome: "ok" });
     expect(await refusal(id, finish)).toContain("still working");
     await set(builders[0], { state: "failed", lastError: "boom" });
     expect(await refusal(id, finish)).toContain("isn't merged");
     await run(id, async (a) => {
       await a.stopSession({ sessionId: builders[0] });
-      await a.finish({ summary: "Without it." });
+      await a.finish({ outcome: "Without it." });
     });
     const [item] = server.inbox.open();
     expect(item).toMatchObject({ kind: "result" });
@@ -757,12 +783,12 @@ describe("refusals", () => {
     let message = "";
     script.push(
       async (a) => {
-        expect((await a.finish({ summary: "ok" })).text).toContain("run now");
+        expect((await a.finish({ outcome: "ok" })).text).toContain("run now");
         return undefined;
       },
       async (a) => {
         message = await a
-          .finish({ summary: "ok" })
+          .finish({ outcome: "ok" })
           .then(({ text }) => text, String);
         return undefined;
       },
@@ -851,7 +877,7 @@ describe("nobody is left waiting", () => {
     script.push(
       async (a) => {
         server.projects.message(project(id), { text: "And X" }, "owner");
-        await a.finish({ summary: "ok" });
+        await a.finish({ outcome: "ok" });
         return undefined;
       },
       (a) =>
@@ -871,16 +897,16 @@ describe("nobody is left waiting", () => {
     const { checkProjectBranch } = h.integration;
     h.integration.checkProjectBranch = async () =>
       ({ outcome: "environment", step: "setup", detail: "no" }) as never;
-    await run(id, (a) => a.finish({ summary: "x" }).then());
+    await run(id, (a) => a.finish({ outcome: "x" }).then());
     script.push(
-      (a) => a.finish({ summary: "x" }).then(),
+      (a) => a.finish({ outcome: "x" }).then(),
       (a) =>
         a.startSession({ role: "build", title: "Fix", prompt: "x" }).then(),
     );
     await later(5, 8);
     expect(asked().map((i) => i.dedupeKey)).toContain(`checks:${id}`);
     h.integration.checkProjectBranch = checkProjectBranch;
-    script.push((a) => a.finish({ summary: "done" }).then());
+    script.push((a) => a.finish({ outcome: "done" }).then());
     await endTurn(h.tasks.started.at(-1)?.taskId ?? "");
     expect(server.inbox.open().map((i) => i.kind)).toEqual(["result"]);
   });
@@ -1036,7 +1062,7 @@ describe("merges", () => {
     );
     expect(detail(id).sessions[1]?.givenUp).toBe(true);
     expect(asked()).toEqual([]);
-    await run(id, (a) => a.finish({ summary: "ok" }).then());
+    await run(id, (a) => a.finish({ outcome: "ok" }).then());
     expect(asked()[0]?.body).toContain(
       "**Work left out:** B1: it isn't committed",
     );
@@ -1048,7 +1074,7 @@ describe("merges", () => {
     await endTurn(builders[0]);
     await endTurn(builders[0]);
     expect(detail(id).sessions[1]?.givenUp).toBe(true);
-    await run(id, (a) => a.finish({ summary: "Nothing to do." }).then());
+    await run(id, (a) => a.finish({ outcome: "Nothing to do." }).then());
     expect(asked()).toMatchObject([{ body: "Nothing to do." }]);
   });
 
@@ -1059,7 +1085,7 @@ describe("merges", () => {
     h.integration.builders.set(1, { outcome: "no_commits", head: "c0" });
     await endTurn(builders[0]);
     expect(detail(id).sessions[1]?.givenUp).toBe(true);
-    await run(id, (a) => a.finish({ summary: "Nothing to do." }).then());
+    await run(id, (a) => a.finish({ outcome: "Nothing to do." }).then());
     expect(asked()).toMatchObject([
       { body: expect.stringContaining("Work left out") },
     ]);
@@ -1128,7 +1154,7 @@ describe("merges", () => {
     expect(woken().at(-1)?.events.at(-1)?.data.text).toContain(
       "already failed before: bun lint",
     );
-    await run(id, (a) => a.finish({ summary: "ok" }).then());
+    await run(id, (a) => a.finish({ outcome: "ok" }).then());
     const [item] = server.inbox.open();
     expect(item?.details.checksPassed).toBe(false);
     expect(item?.body).toContain("bun lint");
@@ -1384,7 +1410,7 @@ describe("nothing is happening", () => {
     );
     await endTurn(builders[0]);
     const summary: Turn = async () => ({ said: "All is merged and pushed." });
-    script.push(summary, (a) => a.finish({ summary: "Billing works." }).then());
+    script.push(summary, (a) => a.finish({ outcome: "Billing works." }).then());
     const runs = contexts.length;
     await endTurn(explorer);
     expect(contexts).toHaveLength(runs + 2);
@@ -1508,7 +1534,7 @@ describe("nothing is happening", () => {
 
   test("a result, even dismissed, leaves nothing to say", async () => {
     const { explorer } = await plan();
-    script.push((a) => a.finish({ summary: "ok" }).then());
+    script.push((a) => a.finish({ outcome: "ok" }).then());
     await endTurn(explorer);
     await dismiss("result:");
     await later(60, 2);
@@ -1532,7 +1558,7 @@ describe("nothing is happening", () => {
     let message = "";
     const finish: Turn = async (a) => {
       message = await a
-        .finish({ summary: "ok" })
+        .finish({ outcome: "ok" })
         .then(({ text }) => text, String);
       return undefined;
     };
@@ -1675,7 +1701,7 @@ describe("nothing is happening", () => {
     await endTurn(builders[0]);
     h.integration.head = 7;
     h.integration.failing = ["bun test"];
-    const finish: Turn = (a) => a.finish({ summary: "ok" }).then();
+    const finish: Turn = (a) => a.finish({ outcome: "ok" }).then();
     await run(id, finish);
     h.integration.failing = [];
     script.push(finish, finish);
@@ -1696,7 +1722,7 @@ describe("nothing is happening", () => {
     })) as never;
     const refused: string[] = [];
     const finish: Turn = async (a) => {
-      await a.finish({ summary: "ok" }).catch((e) => refused.push(e.message));
+      await a.finish({ outcome: "ok" }).catch((e) => refused.push(e.message));
       return undefined;
     };
     script.push(finish, finish, finish);
@@ -1765,20 +1791,6 @@ describe("nothing is happening", () => {
     release();
     await settled();
   });
-
-  test("promote keeps a question its session still asks", async () => {
-    const { id } = server.projects.launch(
-      { prompt: "x", start: "go", repoUrl: REPO },
-      OWNER,
-    );
-    await settled();
-    const taskId = h.tasks.started[0]?.taskId ?? "";
-    h.tasks.ask(taskId, "q1");
-    await endTurn(taskId);
-    await server.projects.promote(project(id), "owner");
-    await settled();
-    expect(server.inbox.open()).toMatchObject([{ kind: "question" }]);
-  });
 });
 
 describe("what the person said", () => {
@@ -1846,7 +1858,7 @@ describe("what the person said", () => {
       state: "open",
       mergedAt: null,
     };
-    script.push((a) => a.finish({ summary: "Built." }).then());
+    script.push((a) => a.finish({ outcome: "Built." }).then());
     await endTurn(explorer);
     await run(id, async () => ({ said: "Yes." }));
     expect(server.inbox.open()).toMatchObject([{ body: "Built." }]);
@@ -2068,7 +2080,7 @@ describe("hostile input", () => {
             .then(() => "sent", String),
         );
       }
-      results.push(await a.finish({ summary: "ok" }).then(() => "", String));
+      results.push(await a.finish({ outcome: "ok" }).then(() => "", String));
       return undefined;
     });
     expect(results.slice(0, 3)).toEqual(["sent", "sent", "sent"]);
@@ -2112,6 +2124,264 @@ describe("hostile input", () => {
       "40 older sessions are not shown.",
     );
   }, 30_000);
+});
+
+describe("autonomy", () => {
+  const propose = (a: CoordinatorActions) =>
+    a.updateBrief({ brief: "# Bill", proposedChecks: CHECKS });
+  const raise = (id: string) =>
+    server.projects.update(project(id), { autonomy: "high" }, "owner");
+  const approvals = (id: string) =>
+    detail(id).events.filter((e) => e.kind === "approved");
+
+  test("high, read at the call, puts the first brief in force once", async () => {
+    const { id, explorer } = await plan();
+    script.push(async (a) => {
+      // Raised while the run is under way.
+      raise(id);
+      await propose(a);
+      return undefined;
+    });
+    await endTurn(explorer);
+    expect(approvals(id).map((e) => e.actor)).toEqual([
+      { kind: "coordinator" },
+    ]);
+    expect(detail(id)).toMatchObject({ checks: CHECKS, phase: "build" });
+    expect(asked()).toEqual([]);
+    // It hears of its own approval, and the reviewer of the request.
+    expect(contexts.at(-1)?.approved).toBe(true);
+    expect(wordsSinceBrief(new ProjectStore(), id)).toEqual(["Add billing"]);
+
+    await run(id, async (a) => {
+      await a.updateBrief({ brief: "# Bill and refunds" });
+    });
+    expect(approvals(id)).toHaveLength(1);
+    // Nobody had approved anything.
+    expect(review().details.replacesApproved).toBeUndefined();
+  });
+
+  test("without a check command, high still asks", async () => {
+    const { id, explorer } = await plan();
+    raise(id);
+    script.push((a) =>
+      a
+        .updateBrief({ brief: "# Bill", proposedChecks: { commands: [] } })
+        .then(),
+    );
+    await endTurn(explorer);
+    expect(approvals(id)).toEqual([]);
+    expect(review().status).toBe("open");
+  });
+
+  test("a raise leaves an open brief to the person", async () => {
+    const { id, explorer } = await plan();
+    script.push((a) => propose(a).then());
+    await endTurn(explorer);
+    const before = review();
+    raise(id);
+    await settled();
+    expect(review()).toMatchObject({
+      id: before.id,
+      revision: before.revision,
+    });
+    expect(approvals(id)).toEqual([]);
+    expect(detail(id).autonomy).toBe("high");
+  });
+
+  test("a high plan doesn't go into force over a message just written", async () => {
+    const { id, explorer } = await plan();
+    raise(id);
+    let refused = "";
+    script.push(async (a) => {
+      server.projects.message(project(id), { text: "Wait for me" }, "owner");
+      refused = await propose(a).then(String, (err) => err.message);
+      return undefined;
+    });
+    await endTurn(explorer);
+    expect(refused).toContain("end your run");
+    // The next run has read it.
+    expect(approvals(id)).toEqual([]);
+  });
+
+  test("nor over an answer just given to a session", async () => {
+    const { id, explorer } = await plan();
+    raise(id);
+    h.tasks.ask(explorer, "q1");
+    await settled();
+    const [item] = asked();
+    if (!item) throw new Error("no item");
+    let refused = "";
+    await run(id, async (a) => {
+      const answer = { kind: "fields" as const, values: { pick: "a" } };
+      server.inbox.answer(item, { revision: item.revision, answer }, "owner");
+      refused = await propose(a).then(String, (err) => err.message);
+    });
+    expect(refused).toContain("end your run");
+    expect(approvals(id)).toEqual([]);
+  });
+
+  test.each([" ", "# later"])(
+    "the check %p is none for a plan on its own",
+    async (command) => {
+      const { id, explorer } = await plan();
+      raise(id);
+      script.push(async (a) => {
+        const proposedChecks = { commands: [command] };
+        await a.updateBrief({ brief: "# Bill", proposedChecks });
+        return undefined;
+      });
+      await endTurn(explorer);
+      expect(approvals(id)).toEqual([]);
+      expect(review().details.proposedChecks).toBeDefined();
+    },
+  );
+
+  test("the run that puts its own plan in force ends as any other", async () => {
+    server.projects.launch(
+      { prompt: "Add billing", autonomy: "high", repoUrl: REPO },
+      OWNER,
+    );
+    await settled();
+    const { taskId, projectId } = h.tasks.started.at(-1) ?? {};
+    script.push(async (a) => {
+      await propose(a);
+      // Time for the step the approval sets off.
+      await Bun.sleep(20);
+      return undefined;
+    });
+    await endTurn(taskId ?? "");
+    const [attempt] = new ProjectStore().eventsOf(projectId ?? "", {
+      kinds: ["attempt"],
+    });
+    expect(attempt?.data.outcome).not.toBe("aborted");
+  });
+
+  test("a high quick task goes on as planned on its own brief", async () => {
+    const { id } = server.projects.launch(
+      { prompt: "Add billing", autonomy: "high", repoUrl: REPO },
+      OWNER,
+    );
+    await settled();
+    script.push((a) => propose(a).then());
+    await endTurn(h.tasks.started.at(-1)?.taskId ?? "");
+    await later(0);
+    expect(detail(id).mode).toBe("coordinated");
+    expect(approvals(id).map((e) => e.actor.kind)).toEqual(["coordinator"]);
+    expect(detail(id).startedAlone).toBe(true);
+    expect(asked()).toEqual([]);
+  });
+});
+
+describe("timeline and recap", () => {
+  test("a note pushes nothing, and its decision is on the result", async () => {
+    const { id } = await approved();
+    expect(detail(id).startedAlone).toBeUndefined();
+    await run(id, async (a) => {
+      const before = [h.pushes.length, server.inbox.open().length];
+      await a.note({ note: "decision", title: "Which DB?", detail: "SQLite" });
+      const sent = await a.note({ note: "progress", title: "API done" });
+      expect(sent.ends).toBeUndefined();
+      expect([h.pushes.length, server.inbox.open().length]).toEqual(before);
+    });
+    expect(detail(id).lastNote).toMatchObject({
+      note: "progress",
+      title: "API done",
+    });
+    // The person spoke since those: only what comes after is listed.
+    await run(id, async (a) => {
+      await a.note({ note: "decision", title: "Which port?", detail: "80" });
+      await a.finish({
+        outcome: "Billing works.",
+        points: ["Done: invoices", "Untested: refunds"],
+        deepDive: "## How",
+      });
+    });
+    const [item] = server.inbox.open();
+    expect(item).toMatchObject({
+      body: "Billing works.\n\n- Done: invoices\n- Untested: refunds",
+      details: {
+        deepDive: "## How",
+        decisions: [{ note: "decision", title: "Which port?", detail: "80" }],
+      },
+    });
+    expect(detail(id).events.find((e) => e.data.finished)?.data).toMatchObject({
+      text: item?.body,
+      outcome: "Billing works.",
+      points: ["Done: invoices", "Untested: refunds"],
+      deepDive: "## How",
+    });
+  });
+
+  test.each([
+    [{ outcome: "x".repeat(201) }, "over 200 characters"],
+    [{ outcome: "a\nb" }, "one line"],
+    [{ outcome: "ok", points: ["1", "2", "3", "4", "5"] }, "4 points"],
+    [{ outcome: "ok", points: ["x".repeat(201)] }, "over 200 characters"],
+  ])("a recap too long is refused with the limit", async (recap, limit) => {
+    const { id } = await approved();
+    expect(await refusal(id, (a) => a.finish(recap))).toContain(limit);
+  });
+
+  test("changing the checks is not the person speaking of what was decided", async () => {
+    const { id } = await approved();
+    await run(id, async (a) => {
+      await a.note({ note: "decision", title: "Which port?", detail: "80" });
+      return undefined;
+    });
+    const checks = { commands: ["bun lint"] };
+    server.projects.update(project(id), { checks }, "owner");
+    await settled();
+    expect(decisionsSince(new ProjectStore(), id)).toHaveLength(1);
+  });
+
+  test.each([
+    ["a note", { note: "decision" as const, title: "\u2800" }],
+    ["a detail", { note: "progress" as const, title: "a", detail: "a\u202eb" }],
+  ])("%s with an invisible character is refused", async (_, note) => {
+    const { id } = await approved();
+    expect(await refusal(id, (a) => a.note(note))).toContain("invisible");
+  });
+
+  test.each<Parameters<CoordinatorActions["finish"]>[0]>([
+    { outcome: "a\u200bb" },
+    { outcome: "ok", points: ["a\u202eb"] },
+    { outcome: "ok", deepDive: "a\u{e0041}b" },
+  ])("a recap with an invisible character is refused", async (recap) => {
+    const { id } = await approved();
+    expect(await refusal(id, (a) => a.finish(recap))).toContain("invisible");
+  });
+
+  test("asking for the pull request keeps what was decided", async () => {
+    const { id } = await approved();
+    const decisions = () => server.inbox.open()[0]?.details.decisions;
+    await run(id, async (a) => {
+      await a.note({ note: "decision", title: "Which port?", detail: "80" });
+      await a.finish({ outcome: "ok" });
+    });
+    expect(decisions()).toHaveLength(1);
+    script.push((a) => a.finish({ outcome: "Opened." }).then());
+    server.projects.message(project(id), { text: OPEN_PULL_REQUEST }, "owner");
+    await settled();
+    expect(decisions()).toMatchObject([{ title: "Which port?" }]);
+  });
+
+  test("merged work without a pull request offers one", async () => {
+    const { id, builders } = await building(1);
+    await endTurn(builders[0]);
+    await run(id, (a) => a.finish({ outcome: "ok" }).then());
+    const [item] = server.inbox.open();
+    expect(item?.details.offerPullRequest).toBe(true);
+    expect(detail(id).offerPullRequest).toBeUndefined();
+    server.inbox.dismiss(item as NonNullable<typeof item>, "owner");
+    await settled();
+    expect(detail(id).offerPullRequest).toBe(true);
+    // The click is the coordinator's to act on.
+    server.projects.message(project(id), { text: OPEN_PULL_REQUEST }, "owner");
+    await settled();
+    expect(contexts.at(-1)?.events.map((e) => e.data.text)).toContain(
+      OPEN_PULL_REQUEST,
+    );
+  });
 });
 
 test("the coordinator's part of a first prompt is marked, code's isn't", () => {

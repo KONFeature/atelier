@@ -75,19 +75,36 @@ export function questionFields(list: unknown): QuestionField[] | undefined {
   return listedFields(asked);
 }
 
-/** The reply without its block, and what the block asks; `undefined` when
- * there is none that can be read, so the text stays as it is. */
-export function readQuestions(
+/** The reply with its block replaced by `written`; `undefined` when there is
+ * none that can be read, so the text stays as it is. */
+function replaceBlock(
   reply: string,
+  written: (fields: QuestionField[]) => string[],
 ): { body: string; fields: QuestionField[] } | undefined {
   const lines = reply.split("\n");
   const block = lastBlock(lines);
   if (!block) return undefined;
   const fields = parseList(lines.slice(block.start + 1, block.end).join("\n"));
   if (!fields) return undefined;
-  lines.splice(block.start, block.end - block.start + 1);
+  lines.splice(block.start, block.end - block.start + 1, ...written(fields));
   return { body: lines.join("\n").trim(), fields };
 }
+
+/** The reply without its block, and what the block asks. */
+export const readQuestions = (reply: string) => replaceBlock(reply, () => []);
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ");
+
+/** A reply as a person reads it where no item holds its questions. */
+export const listQuestions = (reply: string): string =>
+  replaceBlock(reply, (fields) => [
+    "",
+    ...fields.map(({ label, options }) => {
+      const offered = options?.map((o) => oneLine(o.label)).join(" / ");
+      return `- ${oneLine(label)}${offered ? ` (${offered})` : ""}`;
+    }),
+    "",
+  ])?.body ?? reply;
 
 /** Words an agent wrote, so that they can't pass for a line of the message. */
 const quoted = (text: string) =>

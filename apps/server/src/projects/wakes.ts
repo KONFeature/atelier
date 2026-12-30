@@ -11,6 +11,7 @@ import type {
   CoordinatorRun,
   RunCoordinator,
 } from "./coordinator/contract.ts";
+import type { Hints } from "./hints.ts";
 import type { InboxService } from "./inbox.service.ts";
 import type { InboxStore } from "./inbox.store.ts";
 import { brokenChecksId, projectItem } from "./items.ts";
@@ -69,6 +70,7 @@ export interface WakesDeps {
   ) => CoordinatorActions;
   merging: (projectId: string) => string | undefined;
   wake: (projectId: string) => Promise<void>;
+  hints: Hints;
   inOrg: (orgId: string, userId: string) => boolean;
   now: () => number;
 }
@@ -85,6 +87,8 @@ const wakesGo = ({ kind, actor, taskId, data }: ProjectEvent) =>
 /** Whether the coordinator has to hear of it. */
 function wakes(event: ProjectEvent): boolean {
   const { kind, actor, taskId, data } = event;
+  // Its own too: at high autonomy it puts the first plan in force itself.
+  if (kind === "approved") return true;
   if (actor.kind === "coordinator") return false;
   if (data.alert === true || startsWork(event)) return true;
   // Code follows both: a mission that was set, and what became of its rounds.
@@ -102,9 +106,7 @@ function wakes(event: ProjectEvent): boolean {
   }
   return (
     actor.kind === "user" &&
-    (kind === "decision" ||
-      kind === "approved" ||
-      (kind === "message" && taskId === null))
+    (kind === "decision" || (kind === "message" && taskId === null))
   );
 }
 
@@ -199,6 +201,7 @@ export class Wakes {
 
   /** No further run until a person speaks. */
   isOutOfRuns(project: Project): boolean {
+    if (this.maxRuns(project) === Number.POSITIVE_INFINITY) return false;
     const person = lastStart(this.deps.projects, project.id);
     const runs = this.attemptsSince(project.id, person).length;
     return runs >= this.maxRuns(project);
@@ -206,10 +209,9 @@ export class Wakes {
 
   /** No count of runs stops it, unless its budget can't see what they cost. */
   private maxRuns({ id, budgetUsd }: Project): number {
+    if (budgetUsd === null) return Number.POSITIVE_INFINITY;
     const last = this.deps.projects.eventsOf(id, { kinds: ["attempt"] }).at(-1);
-    return budgetUsd !== null && last?.data.costUsd === null
-      ? MAX_RUNS
-      : Number.POSITIVE_INFINITY;
+    return last?.data.costUsd === null ? MAX_RUNS : Number.POSITIVE_INFINITY;
   }
 
   abort(projectId: string): void {
@@ -247,6 +249,8 @@ export class Wakes {
       })
       .then(() => {
         this.runs.delete(id);
+        // The page says a run is under way.
+        this.deps.hints.emit("projects", project);
         void this.deps.wake(id);
       });
     this.runs.set(id, { abort, done });
@@ -274,6 +278,13 @@ export class Wakes {
     if (!project || signal.aborted) return;
     const events = projects.events(id, CONTEXT_EVENTS);
     const seen = events.at(-1)?.seq ?? project.coordinatorCursor;
+    // What the person wrote is never pushed out before it was read.
+    const from = events[0]?.seq ?? 0;
+    events.unshift(
+      ...projects
+        .eventsOf(id, { after: project.coordinatorCursor })
+        .filter((e) => e.actor.kind === "user" && e.seq < from),
+    );
     const context = this.context(
       project,
       events.filter((e) => e.kind !== "attempt"),
@@ -337,6 +348,7 @@ export class Wakes {
           dedupeKey: `answer:${id}`,
           title: `The coordinator answered: ${current.title}`,
           body: String(said),
+          details: { why: "answer" },
         });
         return this.deps.inboxStore.put(answer) === "created"
           ? answer
@@ -380,6 +392,7 @@ export class Wakes {
       ...(idle && {
         idle: { unchanged: idle.count, costUsd: idle.costUsd },
       }),
+      autonomy: project.autonomy,
       prompt: project.prompt,
       brief: project.brief,
       plan: project.plan,
@@ -430,6 +443,7 @@ export class Wakes {
       kind: "failure",
       dedupeKey: `runs:${project.id}`,
       title: `Cost unknown: ${project.title}`,
+      details: { why: "runs" },
       body: `The coordinator ran ${runs} times without a word from you. What its runs cost is unknown, so your budget can't hold them, and it stopped. Answer to let it go on, or tell it what to change.`,
     });
     if (transaction(() => this.deps.inboxStore.put(item)) === "created") {

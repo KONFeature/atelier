@@ -5,6 +5,7 @@ import {
   checksLabel,
   closedText,
   costLabel,
+  eachLine,
   failureWords,
   ownPath,
   QUOTE_CHARS,
@@ -26,7 +27,25 @@ test("an item made before items said why still reads Failed, with Retry", () => 
     prefill: "Try again.",
     summary: undefined,
   });
-  expect(failureWords({ why: "silent" }).label).toBe("Quiet for a while");
+});
+
+test("an item reads by what it says it is about", () => {
+  expect(failureWords({ why: "silent" }).label).toBe("No activity");
+  expect(failureWords({ why: "adopt" }).label).toBe("Plan not started");
+  expect(failureWords({ why: "runs" }).action).toBe("Reply");
+  expect(failureWords({ why: "checks" }).label).toBe("Checks can't run");
+});
+
+test("a turn that stopped early doesn't read as failed", () => {
+  expect(failureWords({ ended: "incomplete" }).label).toBe("Stopped early");
+  expect(failureWords({ ended: "failed", agentMessage: "…" })).toMatchObject({
+    action: "Reply",
+    prefill: "",
+  });
+  expect(failureWords({ ended: "failed" }).action).toBe("Retry");
+  expect(eachLine("One.\nTwo.\n\n```\na\nb\n```\n")).toBe(
+    "One.\n\nTwo.\n\n```\na\nb\n```\n",
+  );
 });
 
 test("a refused message is sent again as it was written", () => {
@@ -148,6 +167,7 @@ test("a sent-back plan promises a new version only until one came", () => {
   };
   const after = (kinds: "brief"[], approvedAt?: string) =>
     closedText(item, {
+      mode: "coordinated",
       approvedAt,
       status: "running",
       events: ["2026-01-01", ...kinds.map(() => "2026-01-03")].map(

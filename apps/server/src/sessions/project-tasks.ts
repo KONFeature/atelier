@@ -29,7 +29,7 @@ export const RESTART_KEY = "message:restart:";
 export const RESTART_WAIT_MS = 15 * 60_000;
 
 /** A turn the sandbox or its agent process restarted under. */
-export interface Interruption {
+interface Interruption {
   /** In a row; 0 once a person wrote, whose message then goes on. */
   restarts: number;
   /** Untrusted agent text, one line. */

@@ -266,7 +266,7 @@ function ChecksForm({
         ))
       )}
       <p className="text-xs text-muted-foreground">
-        Saving puts these commands in force. It doesn't approve the brief.
+        Saving puts these commands in force. It doesn't approve the plan.
       </p>
       <div className="flex justify-end gap-2">
         <Button variant="ghost" size="touch" onClick={onDone}>
@@ -292,7 +292,7 @@ export function Checks({ project }: { project: ProjectDetail }) {
         <ChecksView checks={project.checks} repo={project.repoUrl} />
       ) : (
         <p className="text-sm text-muted-foreground">
-          None yet. Approving a brief sets them.
+          None yet. Approving a plan sets them.
         </p>
       )}
       <Button variant="outline" size="touch" onClick={() => setEditing(true)}>

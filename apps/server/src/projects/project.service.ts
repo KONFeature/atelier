@@ -23,7 +23,6 @@ import {
 } from "../shared/errors.ts";
 import { safeNanoid } from "../shared/lib/id.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
-import { readAdoption, storeAdoption } from "./adoption.ts";
 import type { RunCoordinator } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
@@ -53,7 +52,9 @@ import { isRecovering } from "./restarts.ts";
 import {
   awaitsApproval,
   checksOf,
+  hasUnopenedWork,
   isGivenUp,
+  noteOf,
   type ProjectSession,
   pullsOf,
   readRoster,
@@ -150,6 +151,9 @@ export class ProjectService {
       plan: project.plan,
       ...(project.checks && { checks: checksOf(project) }),
       ...(project.approvedAt && { approvedAt: project.approvedAt }),
+      ...(project.approvedAt &&
+        projects.eventsOf(project.id, { kinds: ["approved"] }).at(-1)?.actor
+          .kind === "coordinator" && { startedAlone: true as const }),
       ...(project.mission && {
         mission: JSON.parse(project.mission) as ProjectMission,
       }),
@@ -162,6 +166,10 @@ export class ProjectService {
       ...(this.offersPullRequest(project, sessions) && {
         offerPullRequest: true as const,
       }),
+      ...(project.mode === "solo" &&
+        this.deps.supervisor.coordinated.isDeciding(project) && {
+          deciding: true as const,
+        }),
       sessions:
         project.mode === "coordinated"
           ? readRoster(project, this.deps).sessions.map((s) =>
@@ -214,13 +222,14 @@ export class ProjectService {
     return {
       taskId,
       title,
-      role,
+      // The session of an adopted quick task didn't explore.
+      role: task?.role ?? role,
       state: this.stateShown(project, state, task),
       ...(branch && { branch }),
       ...(repo && { repoUrl: repo }),
       ...(integration && { integration }),
       ...(isGivenUp(session) && { givenUp: true }),
-      // No item holds a promoted session's questions, so they stay readable.
+      // No item holds a planned session's questions, so they stay readable.
       lastReply: task?.lastReply ?? "",
       ...(error && { error }),
       queuedMessages: task?.queuedMessages ?? 0,
@@ -236,7 +245,9 @@ export class ProjectService {
     project: Project,
     sessions: TaskSnapshot[],
   ): boolean {
-    if (project.mode !== "solo") return false;
+    if (project.mode !== "solo") {
+      return this.missionOffersPullRequest(project, sessions);
+    }
     const first = this.deps.projects.soloTaskId(project.id);
     const session = sessions.find((s) => s.taskId === first);
     if (
@@ -254,6 +265,30 @@ export class ProjectService {
       item?.status === "dismissed" &&
       !!item.details.offerPullRequest &&
       !inbox.open({ projectId: project.id }).some((i) => i.kind === "question")
+    );
+  }
+
+  private missionOffersPullRequest(
+    project: Project,
+    sessions: TaskSnapshot[],
+  ): boolean {
+    const { projects, inbox, supervisor } = this.deps;
+    const { id } = project;
+    const finished = projects
+      .eventsOf(id, { kinds: ["message"] })
+      .filter((e) => e.data.finished)
+      .at(-1);
+    const item = finished && inbox.get(String(finished.data.itemId));
+    return (
+      project.lifecycle === "active" &&
+      // Answered by the click itself, which may have led to nothing.
+      (item?.status === "dismissed" || item?.status === "answered") &&
+      !isOverBudget(project, sessions) &&
+      !sessions.some((s) => isBusy(s) || s.queuedMessages > 0) &&
+      !supervisor.coordinated.isWorking(id) &&
+      !supervisor.coordinated.isDeciding(project) &&
+      inbox.open({ projectId: id }).length === 0 &&
+      hasUnopenedWork(project, readRoster(project, this.deps))
     );
   }
 
@@ -282,10 +317,15 @@ export class ProjectService {
     const over = isOverBudget(project, sessions);
     const { others } = checksOf(project);
     const pullRequests = pullsOf(project);
+    const note = this.deps.projects.lastNote(project.id);
     return {
       id: project.id,
       title: project.title,
       mode: project.mode,
+      autonomy: project.autonomy,
+      ...(note && {
+        lastNote: { ...noteOf(note), seq: note.seq, at: note.at },
+      }),
       status: coordinated
         ? projectStatus(
             project,
@@ -340,18 +380,14 @@ export class ProjectService {
     input: CreateProjectRequest,
     { ownerId, orgId }: { ownerId: string; orgId: string },
   ): Project {
-    const plan = input.start === "plan";
-    if (plan && !this.canCoordinate) {
-      throw new ConflictError("Planning first isn't available on this server");
-    }
+    const { autonomy } = input;
     if (!input.prompt.trim()) throw new ValidationError("The prompt is empty");
     if (input.branch && !input.repoUrl) {
       throw new ValidationError("A branch needs a repository");
     }
     const repoUrl = input.repoUrl?.trim() || null;
-    if (plan && !repoUrl) {
-      throw new ValidationError("Planning first needs a repository");
-    }
+    // A plan needs a repository and someone to write it.
+    const plan = autonomy === "low" && repoUrl !== null && this.canCoordinate;
     if (repoUrl && /^https?:/i.test(repoUrl)) {
       const url = URL.parse(repoUrl);
       if (!url || url.username || url.password) {
@@ -370,6 +406,7 @@ export class ProjectService {
       title: input.title?.trim() || titleOf(input.prompt, "Untitled project"),
       prompt: input.prompt,
       mode: plan ? "coordinated" : "solo",
+      autonomy,
       lifecycle: "active",
       phase: plan ? "explore" : null,
       sandboxId: null,
@@ -396,6 +433,7 @@ export class ProjectService {
       plan ? firstExplorePrompt(project.prompt) : project.prompt,
       attachments,
       plan,
+      autonomy,
     );
     if (length > PROJECT_LIMITS.promptChars) {
       throw new ValidationError("The prompt is too long");
@@ -416,7 +454,7 @@ export class ProjectService {
 
   update(project: Project, patch: UpdateProjectRequest, userId: string): void {
     const { projects, hints, inbox, inboxStore, supervisor } = this.deps;
-    const { title, budgetUsd, mission } = patch;
+    const { title, budgetUsd, mission, autonomy } = patch;
     const coordinated = project.mode === "coordinated";
     if (!coordinated && (patch.checks || mission !== undefined)) {
       throw new ConflictError("Checks and missions need a coordinated project");
@@ -436,8 +474,17 @@ export class ProjectService {
       projects.update(project.id, {
         ...(title !== undefined && { title }),
         ...(budgetUsd !== undefined && { budgetUsd }),
+        ...(autonomy !== undefined && { autonomy }),
         ...(checks !== undefined && { checks: JSON.stringify(checks) }),
       });
+      // Not a `decision`: it answers nothing and asks for nothing.
+      if (autonomy !== undefined && autonomy !== project.autonomy) {
+        projects.addEvent(project.id, {
+          kind: "lifecycle",
+          actor: { kind: "user", userId },
+          data: { autonomy, text: `Set the autonomy to ${autonomy}` },
+        });
+      }
       if (budgetUsd !== undefined) {
         projects.addEvent(project.id, {
           kind: "budget",
@@ -477,60 +524,6 @@ export class ProjectService {
     if (coordinated) void supervisor.wake(project.id);
   }
 
-  /** Give a solo project a coordinator, from what its session committed. */
-  async promote(project: Project, userId: string): Promise<void> {
-    const { projects, tasks, inbox, inOrg, supervisor, hints } = this.deps;
-    const { sandboxes } = this.deps;
-    if (!this.canCoordinate) {
-      throw new ConflictError("This server has no coordinator model");
-    }
-    const { id } = project;
-    const closed = await supervisor.exclusive(id, async () => {
-      const idle = () => {
-        const current = projects.get(id);
-        if (!current) throw new NotFoundError("Project", id);
-        if (current.mode !== "solo") {
-          throw new ConflictError("This project has a coordinator already");
-        }
-        if (!current.repoUrl) {
-          throw new ConflictError("A coordinator needs a repository");
-        }
-        assertCanWork(current, tasks, inOrg);
-        const task = tasks.snapshot(projects.soloTaskId(id));
-        if (task?.state !== "idle" || task.queuedMessages > 0) {
-          throw new ConflictError("Wait until the session has ended its turn");
-        }
-        return task;
-      };
-      const task = idle();
-      await sandboxes.prepare(task.sandboxId, []);
-      const result = await readAdoption(this.deps, project, task);
-      if (result.outcome === "dirty") {
-        throw new ConflictError(
-          `Commit or drop the changes in ${result.files.join(", ")} first`,
-        );
-      }
-      if (result.outcome === "environment") {
-        throw new ConflictError(`${result.step}: ${result.detail}`);
-      }
-      if (idle().turnCount !== task.turnCount) {
-        throw new ConflictError("The session went on meanwhile: try again");
-      }
-      return transaction(() =>
-        storeAdoption({ projects, inbox }, project, result, {
-          actor: { kind: "user", userId },
-          phase: "explore",
-          said: "Gave it a coordinator",
-        }),
-      );
-    });
-    for (const item of closed) inbox.changed(item);
-    // A run that began while it was a quick task has nothing to say now.
-    supervisor.coordinated.abort(id);
-    hints.emit("projects", project);
-    void supervisor.wake(id);
-  }
-
   message(
     project: Project,
     { text, taskId }: ProjectMessageRequest,
@@ -550,8 +543,8 @@ export class ProjectService {
     if (!target) {
       throw new ConflictError(
         project.lifecycle === "stopped"
-          ? "The project was stopped before its session started: launch it again"
-          : "The session hasn't started yet: try again soon",
+          ? "The mission was stopped before its agent started: launch it again"
+          : "The agent hasn't started yet: try again soon",
       );
     }
     const actor = { kind: "user" as const, userId };
@@ -633,11 +626,12 @@ export class ProjectService {
     const first = coordinated
       ? undefined
       : this.deps.projects.soloTaskId(project.id);
+    // The first one also forgets what no person wrote: it was stopped.
     await Promise.all(
       this.sessions(project.id)
-        .filter((s) => s.taskId !== first || isBusy(s))
+        .filter((s) => s.taskId !== first || isBusy(s) || s.queuedMessages > 0)
         .map((s) =>
-          tasks.cancelTurn(s.taskId, s.taskId === first ? undefined : "hold"),
+          tasks.cancelTurn(s.taskId, s.taskId === first ? "drop" : "hold"),
         ),
     );
     // No tick steps a stopped project: a report held back shows now.
@@ -660,7 +654,7 @@ export class ProjectService {
         sandboxes.state(ownerId, sandboxId).kind === "starting"
       ) {
         throw new ConflictError(
-          "The sandbox is still starting: delete the project once it runs",
+          "The sandbox is still starting: delete the mission once it runs",
         );
       }
       for (const session of this.sessions(project.id)) {

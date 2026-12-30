@@ -4,6 +4,7 @@
  */
 import type {
   Actor,
+  Autonomy,
   ProjectEventKind,
   ProjectLifecycle,
   ProjectMode,
@@ -21,6 +22,7 @@ type Row = typeof projects.$inferSelect;
 
 export interface Project extends Row {
   mode: ProjectMode;
+  autonomy: Autonomy;
   lifecycle: ProjectLifecycle;
 }
 
@@ -207,6 +209,22 @@ export class ProjectStore {
       .all()
       .reverse()
       .map(toEvent);
+  }
+
+  lastNote(projectId: string): ProjectEvent | undefined {
+    const row = getDatabase()
+      .select()
+      .from(projectEvents)
+      .where(
+        and(
+          eq(projectEvents.projectId, projectId),
+          eq(projectEvents.kind, "note"),
+        ),
+      )
+      .orderBy(desc(projectEvents.seq))
+      .limit(1)
+      .get();
+    return row && toEvent(row);
   }
 
   /** Oldest first. */

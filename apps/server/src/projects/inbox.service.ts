@@ -5,7 +5,7 @@
 import type {
   AnswerInboxItemRequest,
   InboxItemView,
-  InboxKind,
+  ProjectNote,
   QuestionAnswer,
   QuestionField,
 } from "@atelier/spec";
@@ -32,7 +32,11 @@ import {
   type ProjectStore,
   transaction,
 } from "./project.store.ts";
-import { answersMessage, readQuestions } from "./questions-block.ts";
+import {
+  answersMessage,
+  listQuestions,
+  readQuestions,
+} from "./questions-block.ts";
 import {
   endedKey,
   failureText,
@@ -81,12 +85,39 @@ type TurnItem = Pick<
 const UNDELIVERED = "undelivered:";
 
 /** Fixed text: a push never carries an agent's words. */
-const PUSH_TITLES: Record<InboxKind, string> = {
-  question: "A session has a question for you",
-  review: "A proposal is waiting for you",
-  result: "A session finished",
-  failure: "A session needs you",
-};
+function pushTitle({ kind, details }: NewItem, quick: boolean): string {
+  const who = quick ? "The agent" : "An agent";
+  switch (details.why) {
+    case "silent":
+      return `${who} has gone silent`;
+    case "silent_explorer":
+      return "An agent has gone silent";
+    case "stalled":
+      return "Nothing is happening";
+    case "budget":
+      return "Budget reached";
+    case "adopt":
+      return "The plan can't start";
+    case "answer":
+      return "The coordinator answered";
+    case "runs":
+      return "The coordinator stopped";
+    case "checks":
+      return "The checks can't run";
+    case "undelivered":
+      return "Your message wasn't delivered";
+  }
+  switch (kind) {
+    case "question":
+      return `${who} has a question for you`;
+    case "review":
+      return `A ${details.proposedChecks ? "plan" : "proposal"} is waiting for you`;
+    case "result":
+      return "The agent finished";
+    case "failure":
+      return `${who} needs you`;
+  }
+}
 
 /** The item about how one turn ended: at most one of each per turn. */
 export function turnItemId(
@@ -316,10 +347,13 @@ export class InboxService {
         ? openReview(inbox, project.id)
         : undefined;
     const brief =
-      review && review.details.agentMessage !== task.lastReply
+      review && review.details.agentMessage !== listQuestions(task.lastReply)
         ? {
             ...review,
-            details: { ...review.details, agentMessage: task.lastReply },
+            details: {
+              ...review.details,
+              agentMessage: listQuestions(task.lastReply),
+            },
           }
         : undefined;
     // A report's own questions are never silenced: nothing else holds them.
@@ -330,7 +364,10 @@ export class InboxService {
     const keep = new Set([
       ...questions.map((q) => `itm_${q.questionId}`),
       ...(coordinated ? [] : [turnItemId(task, "result")]),
-      turnItemId(task, "failure"),
+      // A planned project only has one for itself, once it failed.
+      ...(coordinated && project.lifecycle !== "failed"
+        ? []
+        : [turnItemId(task, "failure")]),
       turnItemId(task, "adopt"),
     ]);
     const { stale, news, touched } = transaction(() => {
@@ -368,6 +405,8 @@ export class InboxService {
       };
     });
     for (const item of [...stale, ...touched]) this.changed(item);
+    // What shows as a person stops the project is no news to them.
+    if (project?.lifecycle === "stopped") return;
     for (const item of news) this.push(item);
   }
 
@@ -522,6 +561,8 @@ export class InboxService {
       const fields = told.fields as QuestionField[] | undefined;
       // The agent's questions give way to the coordinator's.
       const { report: _report, fields: _fields, why, ...rest } = details;
+      const decisions = told.decisions as ProjectNote[] | undefined;
+      const deepDive = told.deepDive as string | undefined;
       return {
         ...item,
         kind: fields
@@ -532,7 +573,9 @@ export class InboxService {
         body: String(told.text),
         details: {
           ...rest,
-          agentMessage: task.lastReply,
+          ...(decisions?.length && { decisions }),
+          ...(deepDive && { deepDive }),
+          agentMessage: listQuestions(task.lastReply),
           ...(fields && { report: true as const, fields }),
         },
       };
@@ -554,9 +597,10 @@ export class InboxService {
       .eventsOf(project.id, { kinds: ["attempt"], after: turn.seq })
       .at(-1)?.data.outcome;
     const snapshots = tasks.snapshots({ projectId: project.id });
-    const ownReport =
-      isOverBudget(project, snapshots) || this.deps.isOutOfRuns(project)
-        ? ("budget" as const)
+    const ownReport = isOverBudget(project, snapshots)
+      ? ("budget" as const)
+      : this.deps.isOutOfRuns(project)
+        ? ("runs" as const)
         : run === "error" || run === "turn_cap"
           ? ("coordinator_failed" as const)
           : undefined;
@@ -633,8 +677,8 @@ export class InboxService {
       title,
       body:
         task.state === "failed"
-          ? (failureText(task) ?? "The session failed.")
-          : `The session stopped before it was done.\n\n${task.lastReply}`,
+          ? (failureText(task) ?? "The agent failed.")
+          : `The agent stopped before it was done.\n\n${task.lastReply}`,
       details:
         task.state === "failed" && task.lastError
           ? { ...git, why: "error" }
@@ -654,7 +698,10 @@ export class InboxService {
     if (!item.projectId || !this.deps.inOrg(item.orgId, item.ownerId)) return;
     this.deps
       .notify([item.ownerId], {
-        title: PUSH_TITLES[item.kind],
+        title: pushTitle(
+          item,
+          this.deps.projects.get(item.projectId)?.mode === "solo",
+        ),
         path: `/inbox/${item.id}`,
         tag: item.dedupeKey,
       })
@@ -680,13 +727,13 @@ export class InboxService {
       return;
     }
     const task = item.taskId ? tasks.snapshot(item.taskId) : undefined;
-    if (!task) throw new ConflictError("There is no session to answer");
+    if (!task) throw new ConflictError("There is no agent to answer");
     if (project) {
       assertCanWork(project, tasks, inOrg);
       assertOpen(project, task.taskId, this.deps);
     } else if (!inOrg(item.orgId, task.ownerId)) {
       throw new ConflictError(
-        "The session's owner is no longer in the organization",
+        "The agent's owner is no longer in the organization",
       );
     }
     const { questionId } = item;
@@ -833,7 +880,7 @@ export class InboxService {
     const { work } = turn?.data ?? {};
     if (turn && (work === undefined || work !== brief?.data.work)) {
       throw new ConflictError(
-        "The work changed since this brief was written: send it back to have it written again",
+        "The work changed since this plan was written: send it back to have it written again",
       );
     }
   }
@@ -878,7 +925,12 @@ export class InboxService {
           actor,
           // Without one, a quick task's coordinator is woken.
           ...(item.taskId && !withdraws && { taskId: item.taskId }),
-          data: { itemId: item.id, title: item.title, dismissed: true },
+          data: {
+            itemId: item.id,
+            title: item.title,
+            dismissed: true,
+            ...(item.details.why && { why: item.details.why }),
+          },
         });
       } else if (
         item.kind === "failure" &&

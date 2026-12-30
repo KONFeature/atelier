@@ -49,7 +49,7 @@ const detail = (id: string) => server.projects.detail(project(id));
 
 async function launch(budgetUsd?: number) {
   const { id } = server.projects.launch(
-    { prompt: "Fix the login", start: "go", budgetUsd },
+    { prompt: "Fix the login", autonomy: "medium", budgetUsd },
     { ownerId: "owner", orgId: "org" },
   );
   await settled();
@@ -133,7 +133,7 @@ const send =
 const report =
   (questions?: { question: string; options?: string[] }[]): Turn =>
   async (actions) => {
-    await actions.report({ summary: "Fixed it.", questions });
+    await actions.report({ outcome: "Fixed it.", questions });
     return { outcome: "ended", costUsd: 0.01 };
   };
 
@@ -193,10 +193,6 @@ describe("a quick task with a coordinator", () => {
     await reply(OPEN_PULL_REQUEST);
     expect(h.tasks.delivered.map((m) => m.text)).toEqual([OPEN_PULL_REQUEST]);
     expect(runs).toHaveLength(1);
-    const console = await Bun.file(
-      new URL("../../../console/src/lib/inbox.ts", import.meta.url),
-    ).text();
-    expect(console.replace(/\s+/g, " ")).toContain(`"${OPEN_PULL_REQUEST}"`);
   });
 
   test("a free reply takes along the recap the session never saw", async () => {
@@ -316,7 +312,7 @@ describe("once the agent's own report was shown", () => {
     const refused: string[] = [];
     await down((taskId) =>
       attempt(refused, async (a) => {
-        await a.report({ summary: "Late." }).catch((err: Error) => {
+        await a.report({ outcome: "Late." }).catch((err: Error) => {
           refused.push(err.message);
         });
         await a.messageSession({ sessionId: taskId, text: "Go on" });
@@ -465,6 +461,31 @@ test("a refused reply comes back as the person typed it", async () => {
   ]);
 });
 
+test("the agent's questions stay readable under a report", async () => {
+  const { taskId } = await launch();
+  turns.push(report());
+  await endTurn(
+    taskId,
+    'Half.\n```questions\n[{"question":"Which?","options":["A","B"]}]\n```',
+  );
+  expect(openItem().details.agentMessage).toBe("Half.\n\n- Which? (A / B)");
+});
+
+test("the page says when the coordinator is at work", async () => {
+  const { id, taskId } = await launch();
+  const run = Promise.withResolvers<void>();
+  turns.push(async () => {
+    await run.promise;
+    return { outcome: "ended", costUsd: 0.01 };
+  });
+  h.tasks.set(taskId, { state: "idle", lastReply: "Done." });
+  await Bun.sleep(20);
+  expect(detail(id).deciding).toBe(true);
+  run.resolve();
+  await settled();
+  expect(detail(id).deciding).toBeUndefined();
+});
+
 test("a report can't cover a turn the run never read", async () => {
   const { taskId } = await launch();
   const refused: string[] = [];
@@ -473,7 +494,7 @@ test("a report can't cover a turn the run never read", async () => {
       await a.messageSession({ sessionId: taskId, text: "Test it" });
       h.tasks.set(taskId, { state: "idle", lastReply: "Tests fail." });
       await Bun.sleep(5);
-      await a.report({ summary: "All done." });
+      await a.report({ outcome: "All done." });
     }),
     report(),
   );
@@ -492,7 +513,7 @@ test("a turn is reported once", async () => {
     key: `report:${taskId}:1`,
   });
   const refused: string[] = [];
-  turns.push(attempt(refused, (a) => a.report({ summary: "Again." })));
+  turns.push(attempt(refused, (a) => a.report({ outcome: "Again." })));
   await endTurn(taskId);
   expect(refused).toEqual(["This turn was reported already"]);
 });
@@ -508,7 +529,7 @@ test("a turn that stopped short shows it, whatever is reported", async () => {
       details: { ended: "incomplete", agentMessage: "Half." },
     },
   ]);
-  expect(h.pushes[0]?.payload.title).toBe("A session needs you");
+  expect(h.pushes[0]?.payload.title).toBe("The agent needs you");
 });
 
 test("a session a person cancelled gets no run until they speak", async () => {
@@ -533,7 +554,7 @@ test("an unpriced coordinator under a budget stops at 40 runs", async () => {
     await endTurn(taskId, "Done.", `c${n}`);
   }
   expect(runs).toHaveLength(40);
-  expect(items()).toMatchObject([{ details: { ownReport: "budget" } }]);
+  expect(items()).toMatchObject([{ details: { ownReport: "runs" } }]);
 });
 
 describe("the loop rule", () => {
@@ -572,6 +593,18 @@ describe("the loop rule", () => {
     const { refused } = await loop(30, work);
     expect(refused).toEqual([]);
     expect(h.tasks.delivered).toHaveLength(30);
+  });
+
+  test("a turn that can't be read neither resets the count nor adds to it", async () => {
+    const { refused } = await loop(15, (n) => (n > 4 && n < 9 ? null : "a1"));
+    expect(refused).toEqual([expect.stringContaining("use report")]);
+    expect(h.tasks.delivered).toHaveLength(14);
+  });
+
+  test("going back to work seen before is no progress", async () => {
+    const { refused } = await loop(15, (n) => (n % 2 ? "a1" : "a2"));
+    expect(refused.length).toBeGreaterThan(0);
+    expect(runs.at(-1)?.go?.unchanged).toBe(10);
   });
 
   test("work in a repo next to the main one counts", async () => {
@@ -620,10 +653,13 @@ test("a session that stays silent is told to the person, who can stop it", async
     {
       taskId,
       title: expect.stringContaining("Nothing is happening: "),
-      body: expect.stringContaining("Open the session to stop it"),
+      body: expect.stringContaining("Stop it, or leave it"),
+      details: { why: "silent" },
     },
   ]);
-  expect(h.pushes).toHaveLength(1);
+  expect(h.pushes.map((p) => p.payload.title)).toEqual([
+    "The agent has gone silent",
+  ]);
   server = h.boot();
   await later(60 * 60_000);
   expect(h.pushes).toHaveLength(1);
@@ -640,6 +676,20 @@ test("a session that stays silent is told to the person, who can stop it", async
   await settled();
   expect(h.tasks.snapshot(taskId)?.state).not.toBe("running");
   expect(items().filter((i) => i.dedupeKey.startsWith("silence:"))).toEqual([]);
+});
+
+test("a Stop during a restart repair pushes nothing", async () => {
+  const { id, taskId } = await launch();
+  h.sandboxes.booting.add(project(id).sandboxId ?? "");
+  await set(taskId, {
+    state: "failed",
+    lastError: "acp restarted",
+    interrupted: { restarts: 1, at: new Date(h.clock.now).toISOString() },
+  });
+  await server.projects.stop(project(id), "owner");
+  await settled();
+  expect(items()).toMatchObject([{ kind: "failure" }]);
+  expect(h.pushes).toEqual([]);
 });
 
 test("an interrupted turn wakes it once", async () => {

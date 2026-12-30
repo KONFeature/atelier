@@ -13,7 +13,7 @@ export const Route = createFileRoute("/inbox/$itemId")({
   component: InboxItemPage,
 });
 
-/** What became of a closed item, and where its project is. */
+/** What became of a closed item, and where its mission is. */
 function Closed({ item }: { item: InboxItemView }) {
   const { data: project } = useQuery({
     ...projectDetailQuery(item.projectId ?? ""),
@@ -28,7 +28,7 @@ function Closed({ item }: { item: InboxItemView }) {
           params={{ projectId: item.projectId }}
           className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-2 pointer-fine:min-h-0"
         >
-          Open the project
+          Open the mission
         </Link>
       ) : null}
     </div>

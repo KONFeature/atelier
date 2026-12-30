@@ -137,10 +137,10 @@ export class Deliveries {
     const { id, taskId, actor } = delivery;
     try {
       const task = tasks.snapshot(taskId);
-      if (!task) throw new ConflictError("The session no longer exists");
+      if (!task) throw new ConflictError("The agent no longer exists");
       if (!inOrg(delivery.orgId, task.ownerId)) {
         throw new ConflictError(
-          "The session's owner is no longer in the organization",
+          "The agent's owner is no longer in the organization",
         );
       }
       if ("text" in delivery) {

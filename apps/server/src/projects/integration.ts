@@ -25,37 +25,62 @@ const HASH_TIMEOUT_MS = 30_000;
 
 /**
  * One hash of what a folder holds: in git the commit, the diff and the
- * untracked files; elsewhere path, size and time of each file. It fails past
- * 10,000 files or 200 MB, and where git can't tell what changed: a repository
- * inside one, or a submodule with uncommitted work.
+ * untracked files; elsewhere path, size and time of each file. Where hashing
+ * contents is too much (past 10,000 files or 200 MB, a repository inside, a
+ * folder git can't read) path, size and time stand in.
  */
 const HASH_WORK = `set -o pipefail
+set +e
 # GNU first; BSD for the tests.
-stats='stat -c "%s %.Y %n" -- "$@" 2>/dev/null || stat -f "%z %Fm %N" -- "$@"'
-measure() { xargs -0 -r sh -c "$stats" sh | awk '{ print; n++; s += $1 } END { if (n > 10000 || s > 200000000) exit 3 }'; }
-if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+if stat -c %s . >/dev/null 2>&1; then opt=-c fmt='%s %.Y %n'; else opt=-f fmt='%z %Fm %N'; fi
+# A file that is gone is left out.
+stamp() { xargs -0 -r stat "$opt" "$fmt" -- 2>/dev/null || true; }
+files() {
+  { find . \\( -type d \\( -name '.?*' -o -name node_modules \\) -prune \\) -o -type f -print0 2>/dev/null || true; } |
+    stamp | LC_ALL=C sort
+}
+others() { git ls-files -z --others --exclude-standard; }
+# Repositories inside this one: untracked clones and submodules.
+nested() {
+  others | tr '\\0' '\\n' | awk '/\\/$/'
+  git ls-files -s -z | tr '\\0' '\\n' | awk -F'\\t' '/^160000 /{ print $2 }'
+}
+inner() (
+  from=$(pwd -P)
+  cd "./$1" 2>/dev/null || exit 0
+  # Through links it may never end.
+  [ "$(pwd -P)" = "$from/\${1%/}" ] || exit 0
+  echo "$1"
+  if [ -e .git ] && [ -z "$(git rev-parse --show-cdup 2>&1)" ]; then
+    git rev-parse -q --verify HEAD || true
+    git ls-files -z --cached --others --exclude-standard | stamp
+    nested | while IFS= read -r dir; do inner "$dir"; done
+  else files; fi
+)
+in_git() {
   cd "$(git rev-parse --show-toplevel)"
   base=$(git rev-parse -q --verify HEAD || git hash-object -t tree /dev/null)
-  list() { git ls-files -z --others --exclude-standard; }
-  if list | tr '\\0' '\\n' | awk '/\\/$/ { f = 1 } END { exit !f }'; then exit 3; fi
-  list | measure >/dev/null
-  if git status --porcelain=v2 --ignore-submodules=none |
-    awk '$1 ~ /^[12u]$/ && $3 ~ /^S/ && substr($3, 3) != ".." { f = 1 } END { exit !f }'
-  then exit 3; fi
-  each() { list | xargs -0 -r sh -c "$1" sh; }
+  big=$(others | stamp | awk '{ n++; s += $1 } END { if (n > 10000 || s > 200000000) print 1 }')
+  each() { others | xargs -0 -r sh -c "$1" sh; }
   {
     echo "$base"
-    git diff --no-ext-diff --no-textconv --full-index --ignore-submodules=none "$base"
-    list
-    # A link counts by its target's path: what it points at may never end.
-    each 'for f; do if [ -L "$f" ]; then readlink "$f"; fi; done'
-    each 'for f; do if [ -f "$f" ] && ! [ -L "$f" ]; then printf "%s\\000" "$f"; fi; done' |
-      xargs -0 -r git hash-object --no-filters --
+    git diff --no-ext-diff --no-textconv --full-index --submodule=short --ignore-submodules=dirty "$base"
+    if [ "$linked" ]; then git worktree list --porcelain | awk '/^HEAD /' | sort; fi
+    others
+    nested | while IFS= read -r dir; do inner "$dir"; done
+    if [ "$big" ]; then others | stamp; else
+      # A link counts by its target's path: what it points at may never end.
+      each 'for f; do if [ -L "$f" ]; then readlink "$f"; fi; done'
+      each 'for f; do if [ -f "$f" ] && ! [ -L "$f" ]; then printf "%s\\000" "$f"; fi; done' |
+        xargs -0 -r git hash-object --no-filters --
+    fi
   } | git hash-object --stdin
-else
-  find . \\( -type d \\( -name '.?*' -o -name node_modules \\) -prune \\) -o -type f -print0 |
-    measure | LC_ALL=C sort | git hash-object --stdin
-fi`;
+}
+if [ "$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then
+  hash=$(set -e; in_git)
+  if [ $? = 0 ]; then echo "$hash"; exit; fi
+fi
+files | git hash-object --stdin`;
 
 /** What counts as a test file, as git pathspecs. */
 const TEST_FILES = [
@@ -367,15 +392,19 @@ git status --porcelain=v1 --untracked-files=normal | head -n 1`,
     });
   }
 
-  /** Changes when what the folder holds does. */
-  workHash(repo: ProjectRepo) {
+  /** Changes when what the folder holds does, and with `linked` when a commit
+   * is made in another worktree of its repository. */
+  workHash(repo: ProjectRepo, linked = false) {
     return attempt(async () => {
       const step = "hash work";
       const { exitCode, stdout, stderr } = await this.run(
         repo,
         step,
-        repo.repoDir,
-        `( ${SAFE_GIT}${HASH_WORK}\n)`,
+        this.home,
+        // A folder that is gone holds nothing, the same at every turn.
+        `( cd ${quote(repo.repoDir)} 2>/dev/null || { echo gone | git hash-object --stdin; exit; }
+${SAFE_GIT}linked=${linked ? 1 : ""}
+${HASH_WORK}\n)`,
         HASH_TIMEOUT_MS,
       );
       if (exitCode !== 0) {

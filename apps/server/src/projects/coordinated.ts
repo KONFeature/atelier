@@ -28,8 +28,10 @@ import { endedKey, isRecovering, reportRestart } from "./restarts.ts";
 import {
   baseEvent,
   changedRepos,
+  hasUnopenedWork,
   integrationView,
   type ProjectSession,
+  type Roster,
   readRoster,
   repoOf,
   startedKey,
@@ -152,7 +154,7 @@ export class CoordinatedProjects {
   }
 
   /** One hash per checkout of a quick task; undefined when one can't be read,
-   * which counts as changed. */
+   * which says nothing either way. */
   async workOf(
     project: Project,
     { sandboxId, cwd }: TaskSnapshot,
@@ -162,7 +164,11 @@ export class CoordinatedProjects {
     const { checkouts } = readRoster(project, this.deps);
     const read = await Promise.all(
       [cwd, ...checkouts.map((c) => c.dir)].map((repoDir) =>
-        integration.workHash({ sandboxId, projectId: project.id, repoDir }),
+        integration.workHash(
+          { sandboxId, projectId: project.id, repoDir },
+          // A followed agent may commit in a worktree beside its checkout.
+          true,
+        ),
       ),
     );
     const hashes = read.flatMap((r) => (r.outcome === "ready" ? [r.hash] : []));
@@ -170,15 +176,20 @@ export class CoordinatedProjects {
   }
 
   /** The part of a quick task's step that is its coordinator's. */
-  followSolo({ id }: Project, task: TaskSnapshot): void {
+  followSolo({ id }: Project, task: TaskSnapshot, stepped: Roster): void {
     // `task` is the first session's; explorers may work beside it.
     const { tasks, projects, deliveries, inOrg } = this.deps;
     const project = projects.get(id);
     if (!project) return;
     const over = isOverBudget(project, tasks.snapshots({ projectId: id }));
-    // Once approved, code takes it from there.
-    if (project.lifecycle !== "active" || over || project.approvedAt) {
-      this.wakes.abort(id);
+    // Once approved, code takes it from there. A run that put its own plan in
+    // force ends by itself.
+    if (project.lifecycle !== "active" || over) this.wakes.abort(id);
+    else if (project.approvedAt) {
+      const [approved] = projects
+        .eventsOf(id, { kinds: ["approved"] })
+        .slice(-1);
+      if (approved?.actor.kind !== "coordinator") this.wakes.abort(id);
     }
     // A turn under way ends with another wake, unless it is silent. One that
     // was cancelled waits for the person.
@@ -187,7 +198,7 @@ export class CoordinatedProjects {
       task.state !== "cancelled" &&
       !deliveries.isPending(task.taskId)
     ) {
-      this.workshop.startExplorers(project);
+      this.workshop.startExplorers(project, stepped);
       const all = tasks.snapshots({ projectId: id });
       this.followSilence(project, all);
       if (
@@ -292,13 +303,13 @@ export class CoordinatedProjects {
         this.isUntoldBuild(t) &&
         !read.seen.has(endedKey(t)),
     );
-    for (const task of snapshots) {
-      if (late.includes(task)) continue;
-      inbox.sync(task, project, read?.works.get(endedKey(task)));
-    }
-    // Stop, a deletion or an answer may have come during the cancels.
+    // Stop, a deletion, an answer or a failure may have come since it was read.
     const current = projects.get(id);
     if (!current) return;
+    for (const task of snapshots) {
+      if (late.includes(task)) continue;
+      inbox.sync(task, current, read?.works.get(endedKey(task)));
+    }
     this.followHung(current, snapshots);
     if (late.length > 0) {
       void this.shared.wake(id);
@@ -311,7 +322,7 @@ export class CoordinatedProjects {
       !isMember &&
       missionGoesOn(readMission(id, projects))
     ) {
-      const error = "The project's owner is no longer in the organization.";
+      const error = "The mission's owner is no longer in the organization.";
       this.shared.fail(current, first.task ?? unstarted(first), error);
       return;
     }
@@ -425,17 +436,21 @@ export class CoordinatedProjects {
     if (project.lifecycle !== "active") return;
     if (!inOrg(project.orgId, project.ownerId)) return;
     const solo = project.mode === "solo";
+    const first = solo ? this.deps.projects.soloTaskId(project.id) : undefined;
     for (const { taskId, title, lastActivityAt } of hung) {
+      // Stopping the project would stop the main agent with it.
+      const explorer = solo && taskId !== first;
       const item = projectItem(project, {
         id: `itm_${taskId}_silence_${Date.parse(lastActivityAt)}`,
         kind: "failure",
         dedupeKey: `silence:${taskId}`,
         title: `Nothing is happening: ${title}`,
-        body: `This session is still running but has said nothing for almost 4 hours. It may be stuck on a command. ${
-          solo
-            ? "Open the session to stop it, or write to it."
-            : "Answer to tell the coordinator what to do."
-        }`,
+        body: explorer
+          ? "An agent that looks into something for the coordinator has said nothing for almost 4 hours. It may be stuck on a command. The main agent goes on without it. To stop only this one, open the sandbox, then Sessions, and cancel its task."
+          : solo
+            ? "The agent is still running but has said nothing for almost 4 hours. It may be stuck on a command. Stop it, or leave it if you expect a long command: a reply is only read once the command ends."
+            : "This agent is still running but has said nothing for almost 4 hours. It may be stuck on a command. Answer to tell the coordinator what to do.",
+        details: { why: explorer ? "silent_explorer" : "silent" },
       });
       // A quick task's answer goes to the session, the other's to it all.
       const own = solo ? { ...item, taskId } : item;
@@ -460,7 +475,8 @@ export class CoordinatedProjects {
         taskId,
         data: {
           alert: true,
-          text: `This session is still running but has said nothing since ${lastActivityAt}. A long command is silent too.`,
+          since: lastActivityAt,
+          text: "This session is still running but has gone silent. A long command is silent too.",
           ...(command && { runningCommand: command }),
         },
         key: `silence:${taskId}:${Date.parse(lastActivityAt)}:${nth}`,
@@ -572,6 +588,7 @@ export class CoordinatedProjects {
             dedupeKey,
             title: `The coordinator answered: ${project.title}`,
             body: `${said}\n\nNothing is running now.`,
+            details: { why: "answer" },
           }
         : {
             // What keeps rounds from running can go and come back without an
@@ -684,6 +701,13 @@ export class CoordinatedProjects {
               repoUrl: url ?? repoUrl,
               since: repoOf(roster, url).merged?.at ?? project.createdAt,
             })),
+      unopened: (done) => {
+        const current = projects.get(id);
+        if (!current) return false;
+        const now = readRoster(current, this.deps);
+        for (const [url, at] of done) now.pullsDone.set(url, at);
+        return hasUnopenedWork(current, now);
+      },
       // Looked for again once a turn ended, and for the result.
       mark: `${turns}:${finished?.id}`,
       waiting: () => {

@@ -26,7 +26,7 @@ function NotificationsPage() {
       <CardHeader>
         <CardTitle>Notifications on this device</CardTitle>
         <CardDescription className="max-w-[65ch]">
-          Get told when a project needs an answer, finishes or fails. A
+          Get told when a mission needs an answer, finishes or fails. A
           notification never shows what the agent wrote.
         </CardDescription>
       </CardHeader>

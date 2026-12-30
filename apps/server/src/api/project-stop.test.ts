@@ -79,7 +79,7 @@ beforeEach(async () => {
   });
   server = h.boot();
   id = server.projects.launch(
-    { prompt: "p", start: "plan", repoUrl: "https://github.com/a/b" },
+    { prompt: "p", autonomy: "low", repoUrl: "https://github.com/a/b" },
     { ownerId: OWNER, orgId: "org" },
   ).id;
   await until(() => fake.prompts.length === 1);
@@ -131,7 +131,7 @@ test("a person's unread message is kept, and the coordinator told", async () => 
     queuedMessages: 1,
   });
   expect(told).toContain("still unread");
-  await say("finish", (a) => a.finish({ summary: "ok" }));
+  await say("finish", (a) => a.finish({ outcome: "ok" }));
   expect(told).toContain("has an unread message");
   // At once: nothing is on its way.
   expect(server.inbox.open()[0]?.body).toContain("stopped before it read");
@@ -151,6 +151,36 @@ test("after a person's Stop, a word to the coordinator restarts no session", asy
   await quiet();
   expect(now()).toMatchObject({ state: "cancelled", turnCount: 1 });
   expect(merges()).toEqual([]);
+});
+
+test("Stop on a followed task drops the coordinator's unread message, not the person's", async () => {
+  id = server.projects.launch(
+    { prompt: "q", autonomy: "medium" },
+    { ownerId: OWNER, orgId: "org" },
+  ).id;
+  await until(() => tasks.snapshots({ projectId: id }).length === 1);
+  const taskId = tasks.snapshots({ projectId: id })[0]?.taskId ?? "";
+  await until(() => fake.prompts.length === 3);
+  const steered = fake.steered.length;
+  await tasks.deliver({
+    messageId: "message:coordinator",
+    taskId,
+    text: "go on with X",
+    actor: { kind: "coordinator" },
+    trust: "instruction",
+  });
+  server.projects.message(project(), { text: "mind the dates", taskId }, OWNER);
+  await until(() => fake.steered.length === steered + 2);
+  await server.projects.stop(project(), OWNER);
+  await quiet();
+  expect(tasks.snapshot(taskId)).toMatchObject({
+    state: "cancelled",
+    queuedMessages: 1,
+  });
+  server.projects.message(project(), { text: "go again", taskId }, OWNER);
+  await until(() => fake.prompts.length === 4);
+  expect(fake.prompts[3]?.text).toContain("mind the dates");
+  expect(fake.prompts[3]?.text).not.toContain("go on with X");
 });
 
 test("dismissing that nothing happens holds what waits, as Stop does", async () => {
@@ -216,7 +246,7 @@ test("a session a pause stopped can be left out of the result", async () => {
   await until(() => now().state === "cancelled");
   await say("Finish without B1", async (a) => {
     await a.stopSession({ sessionId: builder });
-    return a.finish({ summary: "ok" });
+    return a.finish({ outcome: "ok" });
   });
   expect(told).toContain("Finished");
 });

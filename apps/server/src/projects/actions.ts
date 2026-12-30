@@ -9,6 +9,7 @@ import {
   PROJECT_LIMITS,
   type ProjectChecks,
   ProjectChecksSchema,
+  type ProjectNote,
 } from "@atelier/spec";
 import { Value } from "@sinclair/typebox/value";
 import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
@@ -21,6 +22,7 @@ import { safeNanoid } from "../shared/lib/id.ts";
 import type {
   ActionResult,
   CoordinatorActions,
+  Recap,
 } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
@@ -53,14 +55,16 @@ import {
   transaction,
 } from "./project.store.ts";
 import { takenOffMessage } from "./prompts.ts";
-import { questionFields } from "./questions-block.ts";
-import { assertVisible, findRepo, resolveChecks } from "./repos.ts";
+import { listQuestions, questionFields } from "./questions-block.ts";
+import { assertVisible, findRepo, HIDDEN, resolveChecks } from "./repos.ts";
 import { endedKey } from "./restarts.ts";
 import {
   brokenOnBase,
   changedRepos,
   checksOf,
+  decisionsSince,
   hasPassed,
+  hasUnopenedWork,
   type IntegrationRecord,
   idleSends,
   isSettled,
@@ -89,13 +93,16 @@ import { isBusy, isOverBudget, spent } from "./status.ts";
 const COORDINATOR = { kind: "coordinator" } as const;
 /** Said in the result, next to work it goes without. */
 const WHY_LEFT_OUT: Partial<Record<string, string>> = {
-  conflict: "conflicts with the project branch",
+  conflict: "conflicts with the mission's branch",
   check_failed: "its checks fail",
   environment: "the checks couldn't run",
   uncommitted: "it isn't committed",
 };
 const TEXT_CHARS = 50_000;
 const LABEL_CHARS = 200;
+/** Of a note and of each part of a recap. */
+const LINE_CHARS = 200;
+const MAX_POINTS = 4;
 const MAX_OPTIONS = 10;
 const MAX_GAP_LINES = 10;
 /** Messages in a row without any change to the work. */
@@ -128,6 +135,41 @@ function required(name: string, text: string, max = TEXT_CHARS): string {
     throw new ValidationError(`The ${name} is over ${max} characters`);
   }
   return trimmed;
+}
+
+function oneLine(name: string, text: string): string {
+  const line = required(name, text, LINE_CHARS);
+  if (/[\r\n\u2028\u2029]/.test(line)) {
+    throw new ValidationError(`The ${name} has to be one line`);
+  }
+  assertVisible(name, line);
+  return line;
+}
+
+/** As the `message` event keeps it; `text` is what a person reads first. */
+function readRecap({ outcome, points = [], deepDive }: Recap) {
+  if (points.length > MAX_POINTS) {
+    throw new ValidationError(`${MAX_POINTS} points at most`);
+  }
+  const said = oneLine("outcome", outcome);
+  const list = points.map((point) => oneLine("point", point));
+  const long = deepDive?.trim();
+  assertVisible("deep dive", long);
+  return {
+    outcome: said,
+    points: list,
+    ...(long && { deepDive: required("deep dive", long) }),
+    text: [
+      said,
+      ...(list.length > 0 ? [list.map((p) => `- ${p}`).join("\n")] : []),
+    ].join("\n\n"),
+  };
+}
+
+/** A session's question can be long: a note keeps its start. */
+function clipLine(text: string): string {
+  const line = text.replace(/\s+/g, " ").replace(HIDDEN, "").trim();
+  return line.length > LINE_CHARS ? `${line.slice(0, LINE_CHARS - 1)}…` : line;
 }
 
 /** What follows a long blank gap is easily missed by who approves it. */
@@ -167,7 +209,7 @@ export function createActions(
       throw new ConflictError("The project was stopped");
     }
     if (project.mode === "solo" && project.approvedAt) {
-      throw new ConflictError("The person approved the brief: end your run");
+      throw new ConflictError("The brief is approved: end your run");
     }
     if (!deps.inOrg(project.orgId, project.ownerId)) {
       throw new ConflictError(
@@ -385,7 +427,7 @@ export function createActions(
       assertRoom(project, roster);
       if (role !== "explore" && !project.approvedAt) {
         throw new ConflictError(
-          `A ${role} session needs a brief approved by a person: use update_brief`,
+          `A ${role} session needs an approved brief: use update_brief`,
         );
       }
       const repo =
@@ -549,14 +591,33 @@ export function createActions(
       };
     },
 
-    async report({ summary, questions = [] }): Promise<ActionResult> {
+    async note({ note, title, detail }): Promise<ActionResult> {
+      const { project } = current(true);
+      if (note !== "decision" && note !== "progress") {
+        throw new ValidationError("A note is a decision or progress");
+      }
+      const data: ProjectNote = {
+        note,
+        title: oneLine("title", title),
+        ...(detail?.trim() && { detail: oneLine("detail", detail) }),
+      };
+      projects.addEvent(projectId, {
+        kind: "note",
+        actor: COORDINATOR,
+        data: { ...data },
+      });
+      deps.hints.emit("projects", project);
+      return { text: "Noted." };
+    },
+
+    async report({ questions = [], ...input }): Promise<ActionResult> {
       const { project, roster } = current(true);
       const [session] = roster.sessions;
       const task = session?.task;
       if (project.mode !== "solo" || !session || !task) {
         throw new ConflictError("There is no session to report on");
       }
-      const text = required("summary", summary);
+      const recap = readRecap(input);
       const fields =
         questions.length > 0 ? questionFields(questions) : undefined;
       if (questions.length > 0 && !fields) {
@@ -603,7 +664,13 @@ export function createActions(
         kind: "message",
         actor: COORDINATOR,
         taskId: task.taskId,
-        data: { text, reply: true, report: true, ...(fields && { fields }) },
+        data: {
+          ...recap,
+          decisions: decisionsSince(projects, projectId),
+          reply: true,
+          report: true,
+          ...(fields && { fields }),
+        },
         key: reportKey(task),
       });
       ended = true;
@@ -683,20 +750,21 @@ export function createActions(
         );
       }
       const value = picked?.value ?? given;
+      const said = picked?.label ?? given;
       await tasks.answer({
         questionId,
         values: { [field.key]: value },
         actor: COORDINATOR,
       });
       projects.addEvent(projectId, {
-        kind: "message",
+        kind: "note",
         actor: COORDINATOR,
         taskId: task.taskId,
         data: {
+          note: "decision",
+          title: clipLine(question.text),
+          detail: clipLine(said),
           questionId,
-          question: question.text,
-          answer: value,
-          text: `Answered for you: "${question.text}" with "${value}"`,
         },
         key: `answered:${questionId}`,
       });
@@ -810,13 +878,37 @@ export function createActions(
         checks,
         roster,
       );
-      if (task) item.details.agentMessage = task.lastReply;
+      if (task) item.details.agentMessage = listQuestions(task.lastReply);
+      const inForce = reposOf(checksOf(project));
+      // The first brief only, and never one a person was shown.
+      const alone =
+        project.autonomy === "high" &&
+        // A blank or commented out command checks nothing.
+        checks.commands.some((c) => /^\s*[^\s#]/m.test(c)) &&
+        reposOf(checks).every((repo) => inForce.includes(repo)) &&
+        projects.eventsOf(projectId, { kinds: ["brief", "approved"] })
+          .length === 0;
+      // It would go on over what they just told it, or a session.
+      const written =
+        alone &&
+        projects
+          .eventsOf(projectId, { kinds: ["message", "decision"], after: since })
+          .some(
+            ({ actor, data }) =>
+              actor.kind === "user" && data.mission === undefined,
+          );
+      if (written) {
+        throw new ConflictError(
+          "A person has just answered: end your run, you are run again with it",
+        );
+      }
       const { was, closed } = transaction(() => {
         projects.update(projectId, {
           brief: text,
           ...(plan !== undefined && { plan }),
-          approvedAt: null,
-          ...(!go && { phase: "decide" }),
+          approvedAt: alone ? new Date().toISOString() : null,
+          ...(alone && { checks: JSON.stringify(checks) }),
+          ...(!go && { phase: alone ? "build" : "decide" }),
         });
         projects.addEvent(projectId, {
           kind: "brief",
@@ -829,8 +921,15 @@ export function createActions(
             ...(task && { work: lastWork(projects, projectId)?.data.work }),
           },
         });
+        if (alone) {
+          projects.addEvent(projectId, {
+            kind: "approved",
+            actor: COORDINATOR,
+            data: { title: item.title, checks },
+          });
+        }
         return {
-          was: inboxStore.put(item),
+          was: alone ? ("unchanged" as const) : inboxStore.put(item),
           // One thing to read: a report of the agent's that showed goes.
           closed: task
             ? inbox.closeOpen(
@@ -843,14 +942,20 @@ export function createActions(
       ended = true;
       show(item, was);
       done(project, closed);
+      if (alone) {
+        return {
+          text: "The brief is in force without waiting for the person. You are run again to go on.",
+          ends: true,
+        };
+      }
       return {
         text: "Sent for approval. You are run again with the answer.",
         ends: true,
       };
     },
 
-    async finish({ summary }): Promise<ActionResult> {
-      const said = required("summary", summary);
+    async finish(input): Promise<ActionResult> {
+      const recap = readRecap(input);
       const assertReady = () => {
         const { project, roster, mission } = current();
         allow(refuseFinish(mission));
@@ -924,12 +1029,12 @@ export function createActions(
         if (folder) standing.set(url, head);
         for (const stray of strays) {
           moved.push(
-            `- Work was merged onto \`${stray.onto}\` on the project branch${where}, but Atelier had left it at \`${stray.left}\``,
+            `- Work was merged onto \`${stray.onto}\` on the mission's branch${where}, but Atelier had left it at \`${stray.left}\``,
           );
         }
         if (left && head !== left) {
           moved.push(
-            `- The project branch${where} is at \`${head}\`, but Atelier left it at \`${left}\``,
+            `- The mission's branch${where} is at \`${head}\`, but Atelier left it at \`${left}\``,
           );
         }
         // What was merged in one repo may break another.
@@ -942,7 +1047,7 @@ export function createActions(
           id: `itm_${projectId}_lost_${lastStart(projects, projectId)}`,
           kind: "failure",
           dedupeKey: lostKey(projectId),
-          title: `The project branch is gone: ${project.title}`,
+          title: `The mission's branch is gone: ${project.title}`,
           body: `The work can't be finished without it. Put it back, or answer to say how to go on.\n\n${commandList(lost)}`,
         });
         show(
@@ -1031,8 +1136,9 @@ export function createActions(
         (url) => repoChecks(all, url).commands.length > 0,
       );
       const headSha = heads.get(undefined);
-      // What the coordinator dropped, it replaced or explains itself.
       const { round } = mission;
+      const decisions = decisionsSince(projects, projectId, round?.seq);
+      // What the coordinator dropped, it replaced or explains itself.
       const own = roster.sessions.filter((s) => !round || s.seq > round.seq);
       const leftOut = own.flatMap((s) => {
         // Given up since its last merge, even if stopped since. A measured
@@ -1074,7 +1180,7 @@ export function createActions(
         dedupeKey: resultKey(projectId),
         title: project.title,
         body: [
-          said,
+          recap.text,
           ...(skipped.length > 0
             ? [
                 `**These checks failed before the work began and were left out:**\n\n${commandList(skipped)}`,
@@ -1095,13 +1201,24 @@ export function createActions(
           ...(hasChecks && { checksPassed: skipped.length === 0 }),
           costUsd: spent(project, tasks.snapshots({ projectId })),
           ...(foreignTests.length > 0 && { editedOthersTests: foreignTests }),
+          ...(recap.deepDive && { deepDive: recap.deepDive }),
+          ...(decisions.length > 0 && { decisions }),
+          ...(hasUnopenedWork(project, roster) && {
+            offerPullRequest: true as const,
+          }),
         },
       });
       const { was, closed } = transaction(() => {
         projects.addEvent(projectId, {
           kind: "message",
           actor: COORDINATOR,
-          data: { text: said, finished: true },
+          data: {
+            ...recap,
+            text: item.body,
+            decisions,
+            finished: true,
+            itemId: item.id,
+          },
         });
         return {
           was: inboxStore.put(item),

@@ -1,4 +1,5 @@
-/** The inbox items of a coordinated project itself, not of one session. */
+/** The inbox items about a whole project that has a coordinator, not about one
+ * session. */
 import type { ProjectChecks } from "@atelier/spec";
 import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import type { Project, ProjectEvent } from "./project.store.ts";
@@ -64,7 +65,7 @@ export function commandList(commands: string[]): string {
 
 /** For the brief of a quick task: approving it makes the project forget them. */
 export function pullNote(urls: string[]): string {
-  return `**The session opened a pull request of its own, which the planned project won't follow:** ${urls.join(", ")}`;
+  return `**The agent opened a pull request of its own, which the mission won't follow once you approve:** ${urls.join(", ")}`;
 }
 
 export function briefItem(

@@ -1,7 +1,11 @@
 /** Missions from one round to the next, over the same fakes as
  * `coordinated.test.ts`. The coordinator follows a script. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import type { InboxAnswer, ProjectMission } from "@atelier/spec";
+import {
+  type InboxAnswer,
+  OPEN_PULL_REQUEST,
+  type ProjectMission,
+} from "@atelier/spec";
 import { nextCron } from "../shared/lib/cron.ts";
 import type { ProjectsContainer } from "./container.ts";
 import type {
@@ -79,7 +83,11 @@ const settled = () => server.supervisor.settled();
 /** A new project, whose first session explores. */
 async function launch() {
   id = server.projects.launch(
-    { prompt: "Speed it up", start: "plan", repoUrl: "https://github.com/a/b" },
+    {
+      prompt: "Speed it up",
+      autonomy: "low",
+      repoUrl: "https://github.com/a/b",
+    },
     OWNER,
   ).id;
   await settled();
@@ -158,9 +166,9 @@ async function firstRound(mission: Partial<ProjectMission> = {}) {
 }
 
 const finish =
-  (summary = "Done"): Turn =>
+  (outcome = "Done"): Turn =>
   (a) =>
-    a.finish({ summary });
+    a.finish({ outcome });
 
 /** The next round, with what its measure prints. */
 async function nextRound(title: string, value?: number) {
@@ -169,6 +177,49 @@ async function nextRound(title: string, value?: number) {
   h.integration.measures.push(value);
   await endTurn(lastTask());
 }
+
+/** The next time of a mission on a schedule. */
+async function dueTime() {
+  h.clock.now = Date.parse(detail().nextRunAt ?? "");
+  await server.supervisor.tick();
+  await settled();
+}
+
+test("a round's result lists only what that round decided", async () => {
+  const decide =
+    (title: string): Turn =>
+    async (a) => {
+      await a.note({ note: "decision", title, detail: "yes" });
+      await a.finish({ outcome: title });
+    };
+  await setMission(CHORE);
+  script.push(decide("first"));
+  await dueTime();
+  script.push(decide("second"));
+  await dueTime();
+  const results = items().filter((i) => i.kind === "result");
+  expect(results.at(-1)?.details.decisions).toMatchObject([
+    { title: "second" },
+  ]);
+});
+
+test("the header offers again after a click that led to nothing", async () => {
+  await setMission(CHORE);
+  script.push(build("Tidy"));
+  await dueTime();
+  script.push(finish());
+  await endTurn(lastTask());
+  const item = items().find((i) => i.kind === "result");
+  if (!item) throw new Error("no result");
+  const text = OPEN_PULL_REQUEST;
+  server.inbox.answer(
+    item,
+    { revision: item.revision, answer: { kind: "message", text } },
+    "owner",
+  );
+  await settled();
+  expect(detail().offerPullRequest).toBe(true);
+});
 
 describe("set while the brief waits", () => {
   beforeEach(async () => {
@@ -476,7 +527,7 @@ describe("with a measure", () => {
     expect(h.tasks.started.at(-1)?.role).toBe("review");
     expect(detail()).toMatchObject({ status: "running", phase: "review" });
 
-    script.push((a) => a.finish({ summary: "Twice as fast" }));
+    script.push((a) => a.finish({ outcome: "Twice as fast" }));
     await endTurn(lastTask());
     expect(items()).toMatchObject([
       { kind: "result", body: "Twice as fast", details: { headSha: "c1" } },
@@ -682,7 +733,7 @@ describe("with a measure", () => {
       for (const action of [
         a.startSession({ role: "build", ...start }),
         a.startSession({ role: "review", ...start }),
-        a.finish({ summary: "x" }),
+        a.finish({ outcome: "x" }),
         a.messageSession({ sessionId: builder, text: "more" }),
       ]) {
         messages.push(await refused(action));
@@ -714,7 +765,7 @@ describe("with a measure", () => {
         { text: "x", taskId: builder },
         "owner",
       ),
-    ).toThrow("round of this session is over");
+    ).toThrow("round of this agent is over");
     expect(detail().status).toBe("scheduled");
     expect(h.tasks.started).toHaveLength(2);
   });
@@ -730,7 +781,7 @@ describe("with a measure", () => {
     h.integration.head++;
     const messages: string[] = [];
     script.push(async (a) => {
-      messages.push(await refused(a.finish({ summary: "Faster" })));
+      messages.push(await refused(a.finish({ outcome: "Faster" })));
       await a.messageSession({ sessionId: pusher, text: "Push it again" });
     });
     await endTurn(pusher);
@@ -754,7 +805,7 @@ describe("with a measure", () => {
         h.integration.head = 2;
         return restored;
       };
-      messages.push(await refused(a.finish({ summary: "Faster" })));
+      messages.push(await refused(a.finish({ outcome: "Faster" })));
     });
     await endTurn(builder);
     expect(messages).toEqual([expect.stringContaining("up to c2")]);
@@ -1065,7 +1116,7 @@ describe("without a measure", () => {
       await toNextTime();
       // The result of the round before is still there to read.
       expect(items().map((i) => i.body)).toEqual(n === 1 ? [] : ["Round 1"]);
-      script.push((a) => a.finish({ summary: `Round ${n}` }));
+      script.push((a) => a.finish({ outcome: `Round ${n}` }));
       await endTurn(lastTask());
       const result = items().find((i) => i.dedupeKey === `result:${id}`);
       expect(result?.body).toBe(`Round ${n}`);
@@ -1304,9 +1355,9 @@ describe("without a measure", () => {
       checks: "passing",
       mergedAt: null,
     };
-    script.push((a) => a.finish({ summary: "Updated" }));
+    script.push((a) => a.finish({ outcome: "Updated" }));
     // The first call asks for the checks on the branch.
-    script.push((a) => a.finish({ summary: "Updated" }));
+    script.push((a) => a.finish({ outcome: "Updated" }));
     await toNextTime();
     expect(items()).toMatchObject([{ kind: "result" }]);
     const mergedAt = new Date(Date.now() + 60_000).toISOString();
@@ -1338,7 +1389,10 @@ test("a mission needs a brief and times far enough apart", async () => {
   expect(cron("*/15 * * * *")).not.toThrow();
   await launch();
   expect(cron("@daily")).toThrow("needs a brief");
-  const solo = server.projects.launch({ prompt: "x", start: "go" }, OWNER);
+  const solo = server.projects.launch(
+    { prompt: "x", autonomy: "medium" },
+    OWNER,
+  );
   await settled();
   expect(() =>
     server.projects.update(solo, { mission: CHORE }, "owner"),

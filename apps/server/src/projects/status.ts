@@ -42,11 +42,11 @@ export function assertCanWork(
   inOrg: (orgId: string, userId: string) => boolean,
 ): void {
   if (project.lifecycle === "failed") {
-    throw new ConflictError(project.error ?? "This project failed");
+    throw new ConflictError(project.error ?? "This mission failed");
   }
   if (!inOrg(project.orgId, project.ownerId)) {
     throw new ConflictError(
-      "The project's owner is no longer in the organization",
+      "The mission's owner is no longer in the organization",
     );
   }
   if (isOverBudget(project, tasks.snapshots({ projectId: project.id }))) {

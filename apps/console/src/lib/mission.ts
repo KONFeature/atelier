@@ -22,7 +22,7 @@ export function triggerWords(trigger: ProjectMission["trigger"]): string {
   return preset?.label ?? `On the cron schedule ${trigger.expression}, in UTC`;
 }
 
-/** What approving the brief of a project with a mission sets off. */
+/** What approving the plan of a repeating mission sets off. */
 export function approvalWords({
   trigger,
   measure,
@@ -32,7 +32,7 @@ export function approvalWords({
     trigger.kind === "cron"
       ? `on its schedule (${triggerWords(trigger)})`
       : "right away";
-  return `This project is set to repeat, up to ${maxAttempts} ${maxAttempts === 1 ? "round" : "rounds"}. Once you approve, ${
+  return `This mission is set to repeat, up to ${maxAttempts} ${maxAttempts === 1 ? "round" : "rounds"}. Once you approve, ${
     measure ? "the starting point is measured, then " : ""
   }the first round starts ${starts}. Nothing is built before it.`;
 }

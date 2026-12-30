@@ -253,7 +253,9 @@ export class Workshop {
   }
 
   /** Explorers need no worktree and wait for no other job. */
-  startExplorers(project: Project): void {
+  startExplorers(project: Project, stepped?: Roster): void {
+    // Nothing asked for as of the step: a later request wakes it again.
+    if (stepped && !stepped.sessions.some((s) => s.pending)) return;
     for (const session of readRoster(project, this.deps).sessions.slice(1)) {
       if (session.builder || this.jobs.has(session.taskId)) continue;
       if (!mayStart(project, session) || !this.isDue(startOf(session)))
@@ -751,6 +753,7 @@ export class Workshop {
           kind: "failure",
           dedupeKey: `checks:${id}`,
           title: `The checks can't run: ${current.title}`,
+          details: { why: "checks" },
           body: `The work can't be finished without them, and they still couldn't run when tried again. Answer to try again.\n\n${commandList(errors)}`,
         });
         const was = inboxStore.put(item);

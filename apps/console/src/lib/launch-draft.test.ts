@@ -46,18 +46,14 @@ afterEach(() => {
 });
 
 test("a draft is only given back to the person who wrote it", () => {
-  saveLaunchDraft({ userId: "sam", prompt: "secret", budget: "" });
-  expect(loadLaunchDraft("sam").prompt).toBe("secret");
-  expect(loadLaunchDraft("maria")).toEqual({
-    userId: "maria",
-    prompt: "",
-    budget: "",
-  });
+  saveLaunchDraft({ userId: "sam", prompt: "secret", autonomy: "high" });
+  expect(loadLaunchDraft("sam").autonomy).toBe("high");
+  expect(loadLaunchDraft("maria")).toEqual({ userId: "maria", prompt: "" });
 });
 
 test("starting again replaces other text only when told to", async () => {
-  const again = { userId: "sam", prompt: "failed task", budget: "" };
-  saveLaunchDraft({ userId: "sam", prompt: "half typed", budget: "" });
+  const again = { userId: "sam", prompt: "failed task" };
+  saveLaunchDraft({ userId: "sam", prompt: "half typed" });
   expect(await fillLaunchDraft(again)).toBe(false);
   expect(loadLaunchDraft("sam").prompt).toBe("half typed");
   expect(await fillLaunchDraft(again, true)).toBe(true);
@@ -65,7 +61,7 @@ test("starting again replaces other text only when told to", async () => {
 });
 
 test("starting again asks about saved files, then removes them", async () => {
-  const again = { userId: "sam", prompt: "failed task", budget: "" };
+  const again = { userId: "sam", prompt: "failed task" };
   await saveDraftFiles("sam", [new File(["x"], "notes.txt")]);
   expect(await fillLaunchDraft(again)).toBe(false);
   expect(await loadDraftFiles("sam")).toHaveLength(1);
@@ -93,7 +89,7 @@ test("starting again keeps the branch the project was launched on", () => {
 });
 
 test("signing out leaves nothing", async () => {
-  saveLaunchDraft({ userId: "sam", prompt: "secret", budget: "" });
+  saveLaunchDraft({ userId: "sam", prompt: "secret" });
   await clearLaunchDraft();
   expect(stored.size).toBe(0);
 });

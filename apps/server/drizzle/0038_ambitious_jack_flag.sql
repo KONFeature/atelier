@@ -1,0 +1,1 @@
+ALTER TABLE `projects` ADD `autonomy` text DEFAULT 'medium' NOT NULL;

@@ -56,11 +56,14 @@ const hang: Turn = (_actions, signal) =>
     ),
   );
 
-async function launch(start: "go" | "plan" = "go", budgetUsd?: number) {
+async function launch(
+  autonomy: "medium" | "low" = "medium",
+  budgetUsd?: number,
+) {
   const { id } = server.projects.launch(
     {
       prompt: "Fix the login",
-      start,
+      autonomy,
       budgetUsd,
       repoUrl: "https://github.com/o/r",
     },
@@ -92,7 +95,7 @@ async function later(ms: number) {
   await Bun.sleep(5);
 }
 
-describe.each(["go", "plan"] as const)(
+describe.each(["medium", "low"] as const)(
   "a question of a %s session",
   (start) => {
     test("is answered within the minute, and nobody hears of it", async () => {
@@ -110,9 +113,13 @@ describe.each(["go", "plan"] as const)(
       ]);
       expect(items()).toEqual([]);
       expect(h.pushes).toEqual([]);
-      expect(events(id).find((e) => e.data.answer === "a")?.data).toMatchObject(
-        { question: "Which one?\nBoth work.", questionId: "q1" },
-      );
+      // The option's label, not its value.
+      expect(events(id).find((e) => e.kind === "note")?.data).toEqual({
+        note: "decision",
+        title: "Which one? Both work.",
+        detail: "A",
+        questionId: "q1",
+      });
       const prompt = buildContext(runs[0] as CoordinatorContext).history.join(
         "",
       );
@@ -152,7 +159,7 @@ describe.each(["go", "plan"] as const)(
 );
 
 test("shows at once without a budget left", async () => {
-  const { taskId } = await launch("go", 1);
+  const { taskId } = await launch("medium", 1);
   h.tasks.set(taskId, { costUsd: 2 });
   await settled();
   await ask(taskId);

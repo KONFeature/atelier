@@ -5,14 +5,14 @@ import { ConflictError, ValidationError } from "../shared/errors.ts";
 import type { Project } from "./project.store.ts";
 import { type Roster, repoName } from "./roster.ts";
 
+// U+FE0F makes ordinary emoji; U+2800 and U+FFFC are blanks that count as
+// symbols.
+export const HIDDEN =
+  /(?!\n|\t|(?<=\p{Emoji})\uFE0F)[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\uFFFC]/gu;
+
 /** A person approves what they see: nothing in it may be invisible. */
 export function assertVisible(name: string, text = ""): void {
-  // U+FE0F makes ordinary emoji; U+2800 and U+FFFC are blanks that count as
-  // symbols.
-  const hidden =
-    /(?!\n|\t|(?<=\p{Emoji})\uFE0F)[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2028\u2029\u2800\uFFFC]/u
-      .exec(text)?.[0]
-      .codePointAt(0);
+  const hidden = text.match(HIDDEN)?.[0]?.codePointAt(0);
   if (hidden === undefined) return;
   const code = hidden.toString(16).toUpperCase().padStart(4, "0");
   throw new ValidationError(

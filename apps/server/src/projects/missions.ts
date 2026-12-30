@@ -261,11 +261,11 @@ export function closedBecause(
   session: ProjectSession,
 ): string | undefined {
   if (isPast(state, session)) {
-    return "The round of this session is over, and its files are gone: write to the coordinator instead";
+    return "The round of this agent is over, and its files are gone: write to the coordinator instead";
   }
   const inRound = state.round && isOf(state.round, session);
   return session.role === "build" && isGuarded(state) && !inRound
-    ? "Only the build session of a round works on the project branch while the mission goes on"
+    ? "Only the building agent of a round works on the mission's branch while the rounds go on"
     : undefined;
 }
 
@@ -680,9 +680,9 @@ export class Missions {
         id: `itm_${id}_round_${seq}`,
         kind: "failure",
         dedupeKey: roundKey(id),
-        title: `Round ${number} could not start its session: ${title}`,
+        title: `Round ${number} could not start its agent: ${title}`,
         body: [
-          "No other round starts until you answer. Dismiss this to stop the project.",
+          "No other round starts until you answer. Dismiss this to stop the mission.",
           "The error:",
           commandList([unstarted.error ?? ""]),
         ].join("\n\n"),
@@ -710,15 +710,15 @@ export class Missions {
     const { projects, inbox, inboxStore, wake } = this.deps;
     const { id, title } = project;
     const wrapUp = mission?.measure !== undefined;
-    const text = `The mission is over: ${why}`;
+    const text = `The rounds are over: ${why}`;
     const item: NewItem | undefined = wrapUp
       ? undefined
       : projectItem(project, {
           id: `itm_${id}_mission_${setAt}`,
           kind: "result",
           dedupeKey: missionKey(id),
-          title: `The mission is over: ${title}`,
-          body: `${text}. It ran ${roundsDone(rounds)} rounds, and no other starts. Change the mission to go on.`,
+          title: `The rounds are over: ${title}`,
+          body: `${text}. It ran ${roundsDone(rounds)}, and no other starts. Change them to go on.`,
         });
     transaction(() => {
       projects.addEvent(id, {
@@ -776,9 +776,9 @@ export function storeBaseline(
       id: `itm_${projectId}_measure_${setAt}`,
       kind: "failure",
       dedupeKey: measureKey(projectId),
-      title: `The mission can't start: ${project.title}`,
+      title: `The rounds can't start: ${project.title}`,
       body: [
-        `${reason}, so no round starts. Its last line has to be one number. Set the mission again to try again.`,
+        `${reason}, so no round starts. Its last line has to be one number. Save the rounds again to try again.`,
         commandList([measure.command]),
         ...(output ? ["It printed:", commandList([output])] : []),
       ].join("\n\n"),

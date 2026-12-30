@@ -1,5 +1,6 @@
 /** What a launch turns the person's input into: title, files and prompt. */
 import {
+  type Autonomy,
   type CreateProjectRequest,
   PROJECT_LIMITS,
   type QuestionAnswer,
@@ -14,9 +15,13 @@ const TITLE_CHARS = 80;
 /** Outside any repository, so an agent never commits them. */
 const ATTACHMENTS_DIR = `${VM.HOME}/.atelier/attachments`;
 const REPORT =
+  "Don't push or open a pull request unless the person asks for it. " +
   "End each turn with a short report on the whole session so far, not only " +
   "this turn: what you changed, what you did not test or commit, any " +
   "assumption you made";
+const PROPOSE_FIRST =
+  "The person wants to agree before anything is done: change no file yet. " +
+  "Say what you would do, ask for their OK as below, and end your turn.";
 /** Nothing reads a block from a coordinated session. */
 const COORDINATED_REPORT = `${REPORT}, and anything still waiting for an answer.`;
 const SOLO_REPORT = `${REPORT}. When the person has something to decide, end with one fenced block marked questions, a JSON list, the recommended option first and marked so:
@@ -73,6 +78,7 @@ export function sessionPrompt(
   prompt: string,
   attachments: Attachment[],
   coordinated = false,
+  autonomy?: Autonomy,
 ): string {
   const files = attachments.map(
     (a) => `- ${attachmentPath(a)} (${JSON.stringify(a.name)})`,
@@ -80,6 +86,7 @@ export function sessionPrompt(
   return [
     prompt.trimEnd(),
     ...(files.length > 0 ? [`Attached files:\n${files.join("\n")}`] : []),
+    ...(!coordinated && autonomy === "low" ? [PROPOSE_FIRST] : []),
     coordinated ? COORDINATED_REPORT : SOLO_REPORT,
   ].join("\n\n");
 }

@@ -99,7 +99,7 @@ describe("project store", () => {
     const { projects } = createHarness().boot();
     const launch = (attachments: CreateProjectRequest["attachments"]) =>
       projects.launch(
-        { prompt: "x", start: "go", attachments },
+        { prompt: "x", autonomy: "medium", attachments },
         { ownerId: "owner", orgId: "org" },
       );
     expect(() =>

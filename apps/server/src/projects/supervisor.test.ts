@@ -22,7 +22,7 @@ beforeEach(() => {
 
 async function launch(input: Partial<CreateProjectRequest> = {}) {
   const { id } = server.projects.launch(
-    { prompt: "# Fix the login\nIt fails.", start: "go", ...input },
+    { prompt: "# Fix the login\nIt fails.", autonomy: "medium", ...input },
     OWNER,
   );
   await server.supervisor.settled();
@@ -82,10 +82,14 @@ describe("launch", () => {
     expect(detail(id).status).toBe("running");
   });
 
-  test("planning first is refused", () => {
-    expect(() =>
-      server.projects.launch({ prompt: "x", start: "plan" }, OWNER),
-    ).toThrow("Planning");
+  test("without a model, low is one session told to propose first", async () => {
+    const { mode } = server.projects.launch(
+      { prompt: "x", autonomy: "low" },
+      OWNER,
+    );
+    await server.supervisor.settled();
+    expect(mode).toBe("solo");
+    expect(h.tasks.started.at(-1)?.prompt).toContain("change no file yet");
   });
 
   test("credentials in the repo URL are refused, and not repeated", async () => {
@@ -179,7 +183,7 @@ describe("a launch killed at any point ends with one sandbox and one session", (
     return server.projects.launch(
       {
         prompt: "x",
-        start: "go",
+        autonomy: "medium",
         attachments: [{ name: "a", mediaType: "a/b", content: PNG }],
       },
       OWNER,
@@ -282,7 +286,7 @@ describe("items", () => {
       {
         userIds: ["owner"],
         payload: {
-          title: "A session finished",
+          title: "The agent finished",
           path: `/inbox/${openItem().id}`,
           tag: `result:${id}`,
         },
@@ -730,7 +734,7 @@ describe("messages, stop, budget, delete", () => {
     await server.supervisor.settled();
     expect(h.tasks.started).toHaveLength(1);
     expect(detail(id).status).toBe("failed");
-    expect(openItem().body).toBe("The session was deleted.");
+    expect(openItem().body).toBe("The agent was deleted.");
   });
 
   test("a spent budget cancels the turn and asks, once", async () => {

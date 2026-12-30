@@ -130,7 +130,7 @@ function call(
 /** A project whose session waits on a question. */
 async function seed(ownerId = "owner") {
   const { id } = server.projects.launch(
-    { prompt: "Do it", start: "go" },
+    { prompt: "Do it", autonomy: "medium" },
     { ownerId, orgId: teamId },
   );
   await server.supervisor.settled();
@@ -173,7 +173,6 @@ const ROUTES: {
     ok: 204,
   },
   { method: "POST", path: "/api/projects/:id/stop", ok: 204 },
-  { method: "POST", path: "/api/projects/:id/promote", ok: 409, session: true },
   { method: "DELETE", path: "/api/projects/:id", ok: 204 },
   { method: "GET", path: "/api/inbox/:item", ok: 200 },
   {
@@ -235,6 +234,39 @@ describe("access to one row", () => {
       expect(smuggled.status).toBe(401);
     });
   }
+});
+
+test("an API key can't dismiss a plan or a question", async () => {
+  const { InboxStore } = await import("../projects/inbox.store.ts");
+  const item = server.inbox.get(seeded.itemId);
+  if (!item) throw new Error("no item");
+  new InboxStore().put({
+    ...item,
+    id: "itm_review",
+    kind: "review",
+    dedupeKey: "review:seeded",
+  });
+  const path = "/api/inbox/itm_review/dismiss";
+  expect((await call("ownerKey", "POST", path)).status).toBe(403);
+  expect(server.inbox.get("itm_review")?.status).toBe("open");
+  expect((await call("owner", "POST", path)).status).toBe(204);
+});
+
+test("an API key can't dismiss anything of a planned project", async () => {
+  const { ProjectStore } = await import("../projects/project.store.ts");
+  new ProjectStore().update(seeded.id, { mode: "coordinated" });
+  const path = `/api/inbox/${seeded.itemId}/dismiss`;
+  expect((await call("ownerKey", "POST", path)).status).toBe(403);
+  expect(server.inbox.get(seeded.itemId)?.status).toBe("open");
+  expect((await call("owner", "POST", path)).status).toBe(204);
+});
+
+test("only a browser session launches on high", async () => {
+  const launch = (who: Who, autonomy: string) =>
+    call(who, "POST", "/api/projects", { prompt: "Do it", autonomy });
+  expect((await launch("ownerKey", "high")).status).toBe(403);
+  expect((await launch("ownerKey", "medium")).status).toBe(201);
+  expect((await launch("owner", "high")).status).toBe(201);
 });
 
 test("once a quick task's brief is approved, an API key can't dismiss", async () => {
@@ -304,7 +336,7 @@ describe("POST /api/projects", () => {
   const launch = (who: Who, body: object) =>
     call(who, "POST", "/api/projects", {
       prompt: "Fix it",
-      start: "go",
+      autonomy: "medium",
       ...body,
     });
 
@@ -341,8 +373,13 @@ describe("POST /api/projects", () => {
     },
   );
 
-  test("planning first is a 409", async () => {
-    expect((await launch("owner", { start: "plan" })).status).toBe(409);
+  test("low without a model launches one session", async () => {
+    const response = await launch("owner", { autonomy: "low" });
+    expect(response.status).toBe(201);
+    expect(await response.json()).toMatchObject({
+      mode: "solo",
+      autonomy: "low",
+    });
   });
 });
 
@@ -443,11 +480,11 @@ describe("GET /api/inbox/events", () => {
       listen("stranger"),
     ]);
     const own = server.projects.launch(
-      { prompt: "x", start: "go" },
+      { prompt: "x", autonomy: "medium" },
       { ownerId: "owner", orgId: teamId },
     );
     const theirs = server.projects.launch(
-      { prompt: "x", start: "go" },
+      { prompt: "x", autonomy: "medium" },
       { ownerId: "stranger", orgId: "" },
     );
     const heard = await member.next();

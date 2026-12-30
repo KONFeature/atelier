@@ -36,7 +36,7 @@ describe("triggerWords", () => {
 test("an approval says what it starts, and when", () => {
   const cron = { kind: "cron" as const, expression: "0 * * * *" };
   expect(approvalWords({ trigger: cron, maxAttempts: 1 })).toBe(
-    "This project is set to repeat, up to 1 round. Once you approve, the first round starts on its schedule (Every hour). Nothing is built before it.",
+    "This mission is set to repeat, up to 1 round. Once you approve, the first round starts on its schedule (Every hour). Nothing is built before it.",
   );
   expect(
     approvalWords({

@@ -1,4 +1,5 @@
 import {
+  type Autonomy,
   normalizeBranch,
   PROJECT_LIMITS,
   type ProjectDetail,
@@ -42,8 +43,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { GithubIcon } from "@/components/ui/github-icon";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useRepoCatalog, useRepoInspection } from "@/hooks/use-repo-catalog";
@@ -54,13 +53,13 @@ import {
   type LaunchDraft,
   loadDraftFiles,
   loadLaunchDraft,
-  parseBudget,
   saveDraftFiles,
   saveLaunchDraft,
   startRepo,
   toBase64,
 } from "@/lib/launch-draft";
 import { pickDefaultOrgId } from "@/lib/orgs";
+import { AUTONOMY } from "@/lib/projects";
 import { latestBranch } from "@/lib/repo-catalog";
 import { cn } from "@/lib/utils";
 
@@ -195,7 +194,7 @@ export function StartAgain({ projectId }: { projectId: string }) {
       project: ProjectDetail;
       replace: boolean;
     }) => {
-      const { repoUrl, baseBranch, budgetUsd } = project;
+      const { repoUrl, baseBranch, autonomy } = project;
       const listed = repoUrl
         ? await queryClient
             .fetchQuery(githubReposQuery())
@@ -206,10 +205,9 @@ export function StartAgain({ projectId }: { projectId: string }) {
         {
           userId,
           prompt: project.prompt,
-          budget: budgetUsd === undefined ? "" : String(budgetUsd),
+          autonomy,
           orgId: project.orgId,
           ...(repoUrl ? startRepo(repoUrl, baseBranch, listed) : {}),
-          start: project.mode === "coordinated" ? "plan" : undefined,
         },
         replace,
       );
@@ -236,7 +234,7 @@ export function StartAgain({ projectId }: { projectId: string }) {
         open={asking}
         onOpenChange={setAsking}
         title="Replace what's in the launch box?"
-        description="It already holds text or files. Starting again removes them and puts this project's task there."
+        description="It already holds text or files. Starting again removes them and puts this mission there."
         confirmLabel="Replace"
         onConfirm={() =>
           project && fill.mutateAsync({ project, replace: true })
@@ -246,7 +244,7 @@ export function StartAgain({ projectId }: { projectId: string }) {
   );
 }
 
-/** Give a prompt and walk away: what to do, where, and Go. */
+/** Give a mission and walk away: what to do, where, and how freely. */
 export function LaunchBox() {
   const navigate = useNavigate();
   const create = useCreateProject();
@@ -260,7 +258,6 @@ export function LaunchBox() {
   const [moreOpen, setMoreOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [preparing, setPreparing] = useState(false);
-  const [needsRepo, setNeedsRepo] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => saveLaunchDraft(draft), [draft]);
@@ -306,18 +303,13 @@ export function LaunchBox() {
     ? draft.orgId
     : pickDefaultOrgId(orgs) || undefined;
   const severalOrgs = (orgs?.length ?? 0) > 1;
-  const budget = parseBudget(draft.budget);
-  const badBudget = Number.isNaN(budget);
   const busy = create.isPending || preparing;
-  const ready = draft.prompt.trim().length > 0 && !badBudget && !busy;
-  const orgName = severalOrgs
-    ? orgs?.find((org) => org.id === orgId)?.name
-    : undefined;
+  const ready = draft.prompt.trim().length > 0 && !busy;
+  const orgName = orgs?.find((org) => org.id === orgId)?.name;
+  const autonomy = draft.autonomy ?? "medium";
 
-  async function launch(start: "go" | "plan") {
+  async function launch() {
     if (!ready) return;
-    setNeedsRepo(start === "plan" && !draft.repo);
-    if (start === "plan" && !draft.repo) return;
     setPreparing(true);
     try {
       const attachments = await Promise.all(
@@ -329,7 +321,7 @@ export function LaunchBox() {
       );
       const project = await create.mutateAsync({
         prompt: draft.prompt.trim(),
-        start,
+        autonomy,
         ...(orgId ? { orgId } : {}),
         ...(draft.repo
           ? {
@@ -337,11 +329,10 @@ export function LaunchBox() {
               ...(draft.branch ? { branch: draft.branch } : {}),
             }
           : {}),
-        ...(budget !== undefined ? { budgetUsd: budget } : {}),
         ...(attachments.length > 0 ? { attachments } : {}),
       });
       // The next task is often on the same repo.
-      const sent = { prompt: "", budget: "", start: undefined };
+      const sent = { prompt: "" };
       update(sent);
       // Once the person left the page, no state change saves it.
       saveLaunchDraft({ ...draft, ...sent });
@@ -366,12 +357,10 @@ export function LaunchBox() {
     }
   }
 
-  const planFirst = draft.start === "plan" && !!capabilities?.coordinated;
-
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      void launch(planFirst ? "plan" : "go");
+      void launch();
     }
   }
 
@@ -409,11 +398,7 @@ export function LaunchBox() {
         readOnly={busy}
         aria-label="Prompt"
         placeholder="What needs doing?"
-        onChange={(e) => {
-          const prompt = e.target.value;
-          // "Plan first" was the old task's choice, not the next one's.
-          update(prompt.trim() ? { prompt } : { prompt, start: undefined });
-        }}
+        onChange={(e) => update({ prompt: e.target.value })}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
         className="field-sizing-content block max-h-[50dvh] min-h-24 w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[16px] leading-relaxed placeholder:text-muted-foreground focus-visible:outline-hidden"
@@ -444,37 +429,14 @@ export function LaunchBox() {
         </ul>
       ) : null}
 
-      {moreOpen ? (
-        <div className="grid gap-3 border-t p-3 sm:grid-cols-2 [&_input]:h-11 [&_select]:h-11 pointer-fine:[&_input]:h-9 pointer-fine:[&_select]:h-9">
-          {severalOrgs ? (
-            <OrgSelect
-              id="launch-org"
-              value={orgId ?? ""}
-              onChange={(next) => update({ orgId: next })}
-              markPersonal
-            />
-          ) : null}
-          <div className="space-y-1">
-            <Label htmlFor="launch-budget">Budget in dollars (optional)</Label>
-            <Input
-              id="launch-budget"
-              inputMode="decimal"
-              autoComplete="off"
-              placeholder="No limit"
-              value={draft.budget}
-              aria-invalid={badBudget}
-              onChange={(e) => update({ budget: e.target.value })}
-              className={cn(
-                "text-[16px] pointer-fine:text-sm",
-                badBudget && "border-destructive",
-              )}
-            />
-            <p className="text-xs text-muted-foreground">
-              {badBudget
-                ? "Enter an amount above 0, like 5."
-                : "Counted at list price. You're asked when it runs out."}
-            </p>
-          </div>
+      {severalOrgs && moreOpen ? (
+        <div className="border-t p-3 [&_select]:h-11 pointer-fine:[&_select]:h-9">
+          <OrgSelect
+            id="launch-org"
+            value={orgId ?? ""}
+            onChange={(next) => update({ orgId: next })}
+            markPersonal
+          />
         </div>
       ) : null}
 
@@ -498,6 +460,22 @@ export function LaunchBox() {
             onChange={(branch) => update({ branch })}
           />
         ) : null}
+        {capabilities?.coordinated ? (
+          <div className="w-full min-w-0 sm:w-auto">
+            <NativeSelect
+              aria-label="Autonomy"
+              value={autonomy}
+              onChange={(e) => update({ autonomy: e.target.value as Autonomy })}
+              className="h-11 truncate pointer-fine:h-9"
+            >
+              {AUTONOMY.map(({ value, label }) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </NativeSelect>
+          </div>
+        ) : null}
         <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
           <Button
             variant="ghost"
@@ -519,71 +497,35 @@ export function LaunchBox() {
               e.target.value = "";
             }}
           />
-          <Button
-            variant="ghost"
-            size="touch"
-            aria-expanded={moreOpen}
-            aria-label={severalOrgs ? "Organization and budget" : "Budget"}
-            title={severalOrgs ? "Organization and budget" : "Budget"}
-            onClick={() => setMoreOpen((open) => !open)}
-            className={cn(
-              "min-w-0 shrink px-3.5 sm:px-2.5",
-              badBudget && "text-destructive",
-            )}
-          >
-            <SlidersHorizontal />
-            {orgName ? (
+          {severalOrgs ? (
+            <Button
+              variant="ghost"
+              size="touch"
+              aria-expanded={moreOpen}
+              aria-label="Organization"
+              title="Organization"
+              onClick={() => setMoreOpen((open) => !open)}
+              className="min-w-0 shrink px-3.5 sm:px-2.5"
+            >
+              <SlidersHorizontal />
               <span className="hidden max-w-32 truncate text-muted-foreground sm:inline">
                 {orgName}
               </span>
-            ) : null}
-            {budget !== undefined && !badBudget ? (
-              <span className="text-muted-foreground">${budget}</span>
-            ) : null}
-          </Button>
-          <div className="ml-auto flex shrink-0 gap-2">
-            {capabilities?.coordinated ? (
-              <Button
-                variant={planFirst ? "default" : "outline"}
-                size="touch"
-                disabled={!ready}
-                aria-describedby="launch-plan-hint"
-                onClick={() => launch("plan")}
-              >
-                Plan first
-              </Button>
-            ) : null}
-            <Button
-              variant={planFirst ? "outline" : "default"}
-              size="touch"
-              loading={busy}
-              disabled={!ready}
-              title={planFirst ? undefined : "Cmd or Ctrl + Enter"}
-              onClick={() => launch("go")}
-            >
-              {busy ? null : <Play />}
-              Go
             </Button>
-          </div>
+          ) : null}
+          <Button
+            size="touch"
+            className="ml-auto shrink-0"
+            loading={busy}
+            disabled={!ready}
+            title="Cmd or Ctrl + Enter"
+            onClick={() => launch()}
+          >
+            {busy ? null : <Play />}
+            Launch
+          </Button>
         </div>
       </div>
-
-      {capabilities?.coordinated ? (
-        <p
-          id="launch-plan-hint"
-          aria-live="polite"
-          className={cn(
-            "px-3 pb-3 text-xs",
-            needsRepo && !draft.repo
-              ? "text-destructive"
-              : "text-muted-foreground",
-          )}
-        >
-          {needsRepo && !draft.repo
-            ? "Plan first needs a repository: pick one above."
-            : "Plan first: proposes a plan and builds once you approve. Needs a repository."}
-        </p>
-      ) : null}
 
       <RepoDialog
         open={repoOpen}

@@ -71,8 +71,11 @@ const project = () => {
 };
 const detail = () => server.projects.detail(project());
 
-async function launch(start: "plan" | "go" = "plan") {
-  id = server.projects.launch({ prompt: "Do", start, repoUrl: WEB }, OWNER).id;
+async function launch(autonomy: "low" | "medium" = "low") {
+  id = server.projects.launch(
+    { prompt: "Do", autonomy, repoUrl: WEB },
+    OWNER,
+  ).id;
   await settled();
 }
 
@@ -142,7 +145,7 @@ const pull = (
 
 /** Asked to, the coordinator finishes, once more when checks had to run. */
 async function finish() {
-  const turn: Turn = (a) => a.finish({ summary: "Done" });
+  const turn: Turn = (a) => a.finish({ outcome: "Done" });
   script.push(turn, turn);
   server.projects.message(project(), { text: "finish" }, "owner");
   await settled();
@@ -162,7 +165,7 @@ test("only a person's approval puts a repo in force, as they saw it", async () =
   await approve();
   expect(await refusal(build("a/api"))).toContain("not in the project yet");
   await run((a) => a.updateBrief({ proposedChecks: CHECKS }));
-  expect(await refusal(build("a/api"))).toContain("approved by a person");
+  expect(await refusal(build("a/api"))).toContain("needs an approved brief");
   expect(detail().checks).toEqual({ commands: ["x"] });
   expect(detail().otherRepos).toBeUndefined();
   // Its checks ran where the checkout was at launch.
@@ -246,9 +249,9 @@ test("finish waits for the checks of every changed repo, and names them", async 
   let second = "";
   const runs = contexts.length;
   script.push(
-    (a) => a.finish({ summary: "Done" }),
+    (a) => a.finish({ outcome: "Done" }),
     async (a) => {
-      second = await a.finish({ summary: "Done" }).then((r) => r.text, String);
+      second = await a.finish({ outcome: "Done" }).then((r) => r.text, String);
     },
   );
   server.projects.message(project(), { text: "finish" }, "owner");
@@ -269,9 +272,9 @@ test("checks that can't run in a repo end in an item that names it", async () =>
   h.integration.checkProjectBranch = async () => {
     throw new Error("no space");
   };
-  await run((a) => a.finish({ summary: "Done" }));
+  await run((a) => a.finish({ outcome: "Done" }));
   // The first time, only the coordinator hears of it; it asks again.
-  script.push((a) => a.finish({ summary: "Done" }));
+  script.push((a) => a.finish({ outcome: "Done" }));
   for (let i = 0; i < 8; i++) await poll();
   const item = server.inbox.open().find((i) => i.dedupeKey === `checks:${id}`);
   expect(item?.body).toContain("The checks of a/api could not run");
@@ -371,7 +374,7 @@ test("finish passes over a branch that is gone without work, and names one that 
   h.integration.heads.set("/home/dev/api", 8);
   await finish();
   expect(body()).toContain(
-    "The project branch of a/api is at `api8`, but Atelier left it at `api0`",
+    "The mission's branch of a/api is at `api8`, but Atelier left it at `api0`",
   );
   expect(body()).not.toContain("a/web");
 });
@@ -471,7 +474,7 @@ test("a pass that finish asked for is taken again after a merge elsewhere", asyn
   await merged();
   h.integration.head = 5;
   const calls = h.integration.calls.length;
-  const end: Turn = (a) => a.finish({ summary: "Done" });
+  const end: Turn = (a) => a.finish({ outcome: "Done" });
   // No word from the person in between: the checks wake the second run.
   script.push(end, build("a/api"));
   server.projects.message(project(), { text: "finish" }, "owner");
@@ -515,7 +518,7 @@ test("checks that wait for another try hold back their own repo only", async () 
     if (repo.repoDir.endsWith("api")) throw new Error("no space");
     return works(repo, own);
   };
-  await run((a) => a.finish({ summary: "Done" }));
+  await run((a) => a.finish({ outcome: "Done" }));
   await merged();
   expect(states().at(-1)).toBe("merged");
 });
@@ -531,7 +534,7 @@ test("work that isn't merged is told with its repo", async () => {
   await finish();
   const item = server.inbox.open().find((i) => i.kind === "result");
   expect(item?.body).toContain(
-    "**Work left out:** a/api (a/api): conflicts with the project branch",
+    "**Work left out:** a/api (a/api): conflicts with the mission's branch",
   );
 });
 
@@ -580,7 +583,7 @@ describe("pull requests", () => {
     pulls = new Map([[WEB, pull(WEB, "open")]]);
     await finish();
     h.integration.lost.add("/home/dev/repo");
-    script.push((a) => a.finish({ summary: "Done" }).catch(() => {}));
+    script.push((a) => a.finish({ outcome: "Done" }).catch(() => {}));
     server.projects.message(project(), { text: "finish" }, "owner");
     await settled();
     const keys = () => server.inbox.open().map((i) => i.dedupeKey);
@@ -641,7 +644,7 @@ describe("pull requests", () => {
   );
 
   test("a solo project waits for the one of a repo it left on another branch", async () => {
-    await launch("go");
+    await launch("medium");
     h.integration.checkouts.set("/home/dev/api", {
       outcome: "ready",
       head: "moved",
@@ -663,8 +666,8 @@ describe("pull requests", () => {
     expect(result()?.missingPullRequests).toEqual([API]);
   });
 
-  test("a solo session's are found where it left the branch, and promote says what stays out", async () => {
-    await launch("go");
+  test("a solo session's are found where it left the branch, and adoption says what stays out", async () => {
+    await launch("medium");
     h.integration.checkouts.set("/home/dev/api", {
       outcome: "ready",
       head: "moved",
@@ -672,10 +675,10 @@ describe("pull requests", () => {
     });
     found = [API, DOCS];
     pulls = new Map([[API, pull(API, "open")]]);
+    script.push((a) => a.updateBrief({ brief: "Do" }));
     await endTurn();
     expect(detail().pullRequests).toEqual([`${API}/pull/1`]);
-    await server.projects.promote(project(), "owner");
-    await settled();
+    await approve();
     expect(detail().pullRequests).toBeUndefined();
     expect(detail().events.find((e) => e.data.mode)?.data.text).toContain(
       "changed a/api as well",

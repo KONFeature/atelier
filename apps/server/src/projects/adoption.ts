@@ -1,6 +1,6 @@
 /**
- * A quick task goes on as a planned project, from what its session committed:
- * asked for by `promote`, or by a person's approval of its coordinator's brief.
+ * A quick task goes on as a planned project, from what its session committed,
+ * once a person approved its coordinator's plan.
  */
 import type { Actor } from "@atelier/spec";
 import type { ProjectTasks, TaskSnapshot } from "../sessions/index.ts";
@@ -22,13 +22,14 @@ import {
   transaction,
 } from "./project.store.ts";
 import { commitMessage } from "./prompts.ts";
+import { listQuestions } from "./questions-block.ts";
 import { endedKey } from "./restarts.ts";
 import { baseEvent, pullsOf, readRoster, repoName } from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget } from "./status.ts";
 
 const UNCOMMITTED =
-  "The brief is approved, but the planned project starts only once the work is committed.";
+  "The plan is approved, but it starts only once the work is committed.";
 
 const log = createChildLogger("adoption");
 
@@ -61,7 +62,7 @@ async function leftBehind(
 }
 
 /** The project branch is pointed at what the session committed. */
-export async function readAdoption(
+async function readAdoption(
   deps: ReadDeps,
   project: Project,
   { sandboxId, cwd }: Pick<TaskSnapshot, "sandboxId" | "cwd">,
@@ -74,15 +75,11 @@ export async function readAdoption(
 }
 
 /** For use in a transaction; call `changed` on what it returns after. */
-export function storeAdoption(
+function storeAdoption(
   { projects, inbox }: { projects: ProjectStore; inbox: InboxService },
   project: Project,
   { head, left }: { head: string; left: string[] },
-  {
-    actor,
-    phase,
-    said,
-  }: { actor: Actor; phase: "explore" | "build"; said: string },
+  actor: Actor,
 ) {
   const { id } = project;
   // One opened from the session's own branch ends nothing any more.
@@ -90,7 +87,7 @@ export function storeAdoption(
   projects.update(id, {
     mode: "coordinated",
     lifecycle: "active",
-    phase,
+    phase: "build",
     branch: branchName(id, "main"),
     pullRequests: null,
   });
@@ -101,15 +98,15 @@ export function storeAdoption(
     data: {
       mode: "coordinated",
       text: [
-        said,
+        "Went on with the plan, from what the agent committed",
         ...(left.length > 0
           ? [
-              `The first session changed ${left.join(", ")} as well: that work stays in its checkout there, outside the project`,
+              `The agent changed ${left.join(", ")} as well: that work stays in its checkout there, outside the mission`,
             ]
           : []),
         ...(pulls.length > 0
           ? [
-              `The first session opened ${pulls.join(", ")}, which the project no longer follows`,
+              `The agent opened ${pulls.join(", ")}, which the mission no longer follows`,
             ]
           : []),
       ].join(". "),
@@ -214,7 +211,7 @@ export class Adoptions {
     this.tell(
       project,
       task,
-      `${UNCOMMITTED} Atelier couldn't ask the session to commit it: ${reason}. Write to the session to commit it.`,
+      `${UNCOMMITTED} Atelier couldn't ask the agent to commit it: ${reason}. Tell the agent to commit it.`,
     );
   }
 
@@ -230,7 +227,7 @@ export class Adoptions {
       return this.tell(
         before.project,
         before.task,
-        "The brief is approved, but you stopped the agent before the plan started. Write to the session to go on.",
+        "The plan is approved, but you stopped the agent before it started. Write to the agent to go on.",
       );
     }
     // Asked in this turn and no other began: it never got there.
@@ -264,7 +261,7 @@ export class Adoptions {
       return this.tell(
         project,
         task,
-        `Atelier couldn't take over the work of the session. Write to the session to have it tried again.\n\n${commandList([error])}`,
+        `Atelier couldn't take over the agent's work. Write to the agent to have it tried again.\n\n${commandList([error])}`,
       );
     }
     this.failures.delete(projectId);
@@ -281,7 +278,7 @@ export class Adoptions {
         return this.tell(
           project,
           task,
-          `${UNCOMMITTED} Write to the session what to do with these files.\n\n${commandList(result.files)}`,
+          `${UNCOMMITTED} Tell the agent what to do with these files.\n\n${commandList(result.files)}`,
         );
       }
       const text = commitMessage(result.files);
@@ -299,15 +296,12 @@ export class Adoptions {
     }
     const adopted = result;
     const closed = transaction(() =>
-      storeAdoption(this.deps, project, adopted, {
-        actor: approval?.actor ?? SUPERVISOR,
-        phase: "build",
-        said: "Went on as a planned project, from what the first session committed",
-      }),
+      storeAdoption(this.deps, project, adopted, approval?.actor ?? SUPERVISOR),
     );
     for (const item of closed) inbox.changed(item);
-    // A run that began while it was a quick task has nothing to say now.
-    this.deps.abort(projectId);
+    // A run that began while it was a quick task has nothing to say now. One
+    // that approved its own plan is about to end by itself.
+    if (approval?.actor.kind !== "coordinator") this.deps.abort(projectId);
     hints.emit("projects", project);
     void this.deps.wake(projectId);
   }
@@ -321,7 +315,10 @@ export class Adoptions {
         dedupeKey: adoptKey(project.id),
         title: `The plan can't start: ${project.title}`,
         body,
-        details: { agentMessage: task.lastReply },
+        details: {
+          why: "adopt",
+          agentMessage: listQuestions(task.lastReply),
+        },
       }),
       // Answering it goes to the session.
       taskId: task.taskId,

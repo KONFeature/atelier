@@ -10,7 +10,7 @@ import { MAX_QUOTES, QUOTE_CHARS, quoteOf, reviseComments } from "@/lib/inbox";
 import type { InboxDraft } from "@/lib/inbox-drafts";
 import { approvalWords } from "@/lib/mission";
 
-/** Says that the approval of a brief starts the project's rounds. */
+/** Says that approving the plan starts the rounds. */
 function MissionNote({ projectId }: { projectId: string }) {
   const { data: project } = useQuery(projectDetailQuery(projectId));
   // Between two rounds, a new brief starts nothing by itself. Once the mission
@@ -49,6 +49,7 @@ export function ReviewForm({
   closed,
   outdated,
   refused,
+  refusal,
   onChange,
   onAnswer,
 }: {
@@ -62,6 +63,8 @@ export function ReviewForm({
   outdated: boolean;
   /** The last answer was refused because the item had changed. */
   refused: boolean;
+  /** Why the server refused the last answer. */
+  refusal: string | undefined;
   onChange: (patch: Pick<InboxDraft, "text" | "optionId" | "comments">) => void;
   onAnswer: (answer: InboxAnswer) => void;
 }) {
@@ -98,7 +101,7 @@ export function ReviewForm({
     <div className="space-y-3">
       {item.details.replacesApproved ? (
         <p className="text-sm text-warning">
-          This replaces the brief you approved. New build work waits until you
+          This replaces the plan you approved. New build work waits until you
           approve.
         </p>
       ) : null}
@@ -127,7 +130,7 @@ export function ReviewForm({
         <div className="space-y-2 rounded-md border border-warning/40 p-3 text-sm">
           {others.length > 0 ? (
             <p>
-              Approving lets this project change {others.length + 1}{" "}
+              Approving lets this mission change {others.length + 1}{" "}
               repositories: <RepoName url={project?.repoUrl} />
               {others.map(({ repo }, index) => (
                 <Fragment key={repo}>
@@ -229,6 +232,13 @@ export function ReviewForm({
             <p className="text-sm text-warning">
               Not sent: this is a new version. Read it, then answer again.
             </p>
+          ) : refusal ? (
+            <p
+              role="alert"
+              className="text-sm text-warning [overflow-wrap:anywhere]"
+            >
+              {refusal}
+            </p>
           ) : quoting ? (
             <p className="text-xs text-muted-foreground">
               Your comments go with “Send back”. Remove them to approve.
@@ -256,7 +266,7 @@ export function ReviewForm({
                 })
               }
             >
-              {options.length > 0 ? "Go with this one" : "Approve"}
+              {options.length > 0 ? "Choose this one" : "Approve"}
             </Button>
           </div>
         </>

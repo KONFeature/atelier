@@ -174,8 +174,13 @@ function eventBlock(e: ProjectEvent): string {
   ].join("\n");
 }
 
-/** The first events and the latest ones that fit in `room` characters. */
-function fitEvents(events: ProjectEvent[], room: number): string[] {
+/** The first events and the latest ones that fit in `room` characters, and
+ * what the person wrote since `cursor`, however far back. */
+function fitEvents(
+  events: ProjectEvent[],
+  room: number,
+  cursor: number,
+): string[] {
   const blocks = events.map(eventBlock);
   if (blocks.reduce((sum, b) => sum + b.length, 0) <= room) return blocks;
   const head = blocks.slice(0, LIMITS.firstEvents);
@@ -190,9 +195,16 @@ function fitEvents(events: ProjectEvent[], room: number): string[] {
   );
   const first = events[head.length]?.seq;
   const last = events[head.length + omitted - 1]?.seq;
+  const unread = blocks
+    .slice(head.length, head.length + omitted)
+    .filter((_, i) => {
+      const e = events[head.length + i];
+      return e?.actor.kind === "user" && e.seq > cursor;
+    });
   return [
     ...head,
-    `<omitted>${omitted} events, seq ${first} to ${last}, are not shown.</omitted>`,
+    `<omitted>${omitted - unread.length} events, seq ${first} to ${last}, are not shown.</omitted>`,
+    ...unread,
     ...blocks.slice(head.length + omitted),
   ];
 }
@@ -353,7 +365,7 @@ export function buildContext(c: CoordinatorContext): Prompt {
   ];
   const state = clip(stateBlock(c), LIMITS.total - LIMITS.history);
   const room = LIMITS.history - intro.reduce((sum, b) => sum + b.length, 0);
-  const history = [...intro, ...fitEvents(c.events, room)];
+  const history = [...intro, ...fitEvents(c.events, room, c.cursor)];
   // Where the last run's cache ends: the provider only looks ~20 blocks back.
   const seen = Math.max(
     ...history.map((block, i) => {

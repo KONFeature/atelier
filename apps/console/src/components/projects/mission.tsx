@@ -41,7 +41,7 @@ const OUTCOMES: Record<
   done: { label: "Done", variant: "success" },
 };
 
-const AFTER_APPROVAL = "Rounds start once the brief is approved.";
+const AFTER_APPROVAL = "Rounds start once the plan is approved.";
 
 function Budget({
   project: { budgetUsd, sessions },
@@ -62,7 +62,7 @@ function Budget({
     <p className="rounded-md bg-warning/15 px-3 py-2 text-sm text-warning">
       {budgetUsd
         ? `Budget: $${budgetUsd}, but some sessions report no cost, so more than that can be spent.${share}`
-        : "No budget: rounds run unattended and can spend without limit. You can set one under Budget."}
+        : "No budget: rounds run unattended and can spend without limit."}
     </p>
   );
 }
@@ -97,7 +97,7 @@ function MissionForm({
       ) : null}
       <p className="text-sm text-muted-foreground">
         Work is merged only when the number improves; without a measure, each
-        round does the brief again.
+        round does the plan again.
         {project.approvedAt ? "" : ` ${AFTER_APPROVAL}`}
       </p>
       <div className="space-y-1">
@@ -379,7 +379,7 @@ function MissionView({
         />
       ) : (
         <p className="text-sm text-muted-foreground">
-          No measure: each round does the brief again.
+          No measure: each round does the plan again.
         </p>
       )}
       <Budget project={project} measured={measure !== undefined} />
@@ -398,7 +398,7 @@ function MissionView({
       </div>
       {project.missionOver ? (
         <p className="text-sm">
-          The mission is over. To start more rounds, edit it and save.
+          The rounds are over. To start more, edit them and save.
         </p>
       ) : null}
       {measure ? <Chart rounds={rounds} target={measure.target} /> : null}
@@ -434,7 +434,7 @@ function MissionView({
       <ConfirmDialog
         open={removing}
         onOpenChange={setRemoving}
-        title="Stop repeating this project?"
+        title="Stop repeating this mission?"
         description="No new round starts. The round in progress finishes under the old settings."
         confirmLabel="Remove"
         onConfirm={() => remove.mutateAsync(null)}

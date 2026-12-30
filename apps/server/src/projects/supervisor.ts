@@ -76,6 +76,9 @@ interface PullRequestSource {
    * has no pull request, or only one merged before `since`. Asked after
    * `repos`. */
   changed: () => { repoUrl: string; since: string }[];
+  /** Whether work was merged that no pull request carries, `done` saying since
+   * when each merged one is over. */
+  unopened?: (done: Map<string, string>) => boolean;
   /** Looked for again when it changes: a command keeps the sandbox awake. */
   mark: string;
   /** What it still has to hear; undefined while it works or once it went on. */
@@ -224,14 +227,13 @@ export class Supervisor {
       // A second session would start over, with the budget unspent.
       if (projects.hasEvent(started)) {
         const gone = { taskId, turnCount: 0 };
-        return this.fail(project, gone, "The session was deleted.");
+        return this.fail(project, gone, "The agent was deleted.");
       }
       return this.launch(project, taskId);
     }
     // What a deleted explorer spent is gone with it, as in a planned project.
-    const lost = readRoster(project, this.deps).sessions.find(
-      (s) => s.deleted && s.taskId !== taskId,
-    );
+    const roster = readRoster(project, this.deps);
+    const lost = roster.sessions.find((s) => s.deleted && s.taskId !== taskId);
     if (lost) {
       inbox.resolve({ taskId: lost.taskId });
       if (active) return this.fail(project, task, lost.error ?? "");
@@ -334,7 +336,7 @@ export class Supervisor {
       inbox.sync(explorer, fresh, read);
     }
     inbox.sync(current, fresh, work);
-    if (follows) this.coordinated.followSolo(fresh, current);
+    if (follows) this.coordinated.followSolo(fresh, current, roster);
     this.coordinated.followHung(fresh, [current, ...beside]);
     this.announce(project, [
       this.coordinated.isWorking(projectId),
@@ -451,7 +453,7 @@ export class Supervisor {
       this.fail(
         project,
         { taskId, turnCount: 0 },
-        "The project's owner is no longer in the organization.",
+        "The mission's owner is no longer in the organization.",
       );
       return false;
     };
@@ -521,6 +523,7 @@ export class Supervisor {
           : project.prompt,
         attachments,
         coordinated,
+        project.autonomy,
       ),
     });
     // The next step sees the session, and cancels it if someone stopped the
@@ -617,8 +620,7 @@ export class Supervisor {
       project,
       this.deps.tasks.snapshots({ projectId: project.id }),
     );
-    const stopped =
-      task.state === "idle" ? "It" : "The session was stopped: it";
+    const stopped = task.state === "idle" ? "It" : "The agent was stopped: it";
     const item = this.failureItem(
       project,
       task,
@@ -738,6 +740,25 @@ export class Supervisor {
       urls.map((url) => pullRequests.read({ ownerId, url })),
     );
     const known = read.flatMap((pull) => pull ?? []);
+    // A merge is recorded below, with what it ends.
+    const done = new Map<string, string>();
+    for (const [i, pull] of read.entries()) {
+      const url = urls[i];
+      if (!url) continue;
+      // Empty while open: one reopened is not over.
+      if (pull && pull.state !== "closed") done.set(url, pull.mergedAt ?? "");
+      if (pull?.state !== "closed") continue;
+      projects.addEvent(id, {
+        kind: "integration",
+        actor: SUPERVISOR,
+        data: {
+          state: "pull_closed",
+          url,
+          text: "A pull request was closed without being merged",
+        },
+        key: `closed:${id}:${url}`,
+      });
+    }
     const missing = source
       .changed()
       .filter(
@@ -769,9 +790,15 @@ export class Supervisor {
         return view;
       });
       const named = item.details.missingPullRequests ?? [];
+      const unopened = source.unopened?.(done);
       const details = {
         ...item.details,
         ...(views.length > 0 && { pullRequests: views }),
+        // Every repo with work has its own: nothing left to offer.
+        ...(views.length > 0 &&
+          missing.length === 0 && { offerPullRequest: undefined }),
+        // Work merged since one was over has none.
+        ...(unopened && { offerPullRequest: true as const }),
         // Named once nobody looks for them any more.
         missingPullRequests:
           poll.left === 0 ? missing : missing.filter((r) => named.includes(r)),
@@ -799,7 +826,9 @@ export class Supervisor {
     const closed = transaction(() => {
       const isNew = known.filter(({ url }) => {
         const key = `merged:${id}:${url}`;
-        return projects.addEvent(id, { ...event(url, "merged"), key });
+        const merged = event(url, "merged");
+        const data = { ...merged.data, mergedAt: done.get(url) };
+        return projects.addEvent(id, { ...merged, data, key });
       });
       const merged =
         isNew.length > 0 &&

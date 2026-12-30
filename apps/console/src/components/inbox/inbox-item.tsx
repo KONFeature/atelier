@@ -1,15 +1,23 @@
-import type { InboxAnswer, InboxItemView, InboxKind } from "@atelier/spec";
+import {
+  type InboxAnswer,
+  type InboxItemView,
+  type InboxKind,
+  OPEN_PULL_REQUEST,
+  type ProjectNote,
+} from "@atelier/spec";
 import { useQuery } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertTriangle,
   Box,
   CheckCircle2,
+  ChevronRight,
   CircleHelp,
   FileText,
   GitBranch,
   GitPullRequest,
   type LucideIcon,
+  Square,
   X,
 } from "lucide-react";
 import {
@@ -26,7 +34,7 @@ import {
   useClaimItem,
   useDismissItem,
 } from "@/api/queries/inbox";
-import { projectsListQuery } from "@/api/queries/projects";
+import { projectsListQuery, useStopProject } from "@/api/queries/projects";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { QuestionFields } from "@/components/inbox/question-form";
 import { ReviewForm } from "@/components/inbox/review-form";
@@ -43,8 +51,8 @@ import {
   answerValues,
   checksLabel,
   costLabel,
+  eachLine,
   failureWords,
-  OPEN_PULL_REQUEST,
 } from "@/lib/inbox";
 import {
   clearInboxDraft,
@@ -52,7 +60,13 @@ import {
   updateInboxDraft,
   useInboxDrafts,
 } from "@/lib/inbox-drafts";
-import { pullRequestRepo, repoLabel } from "@/lib/projects";
+import {
+  isFinished,
+  noteLines,
+  pullRequestRepo,
+  repoLabel,
+  SESSION_STATE,
+} from "@/lib/projects";
 import { safeHref } from "@/lib/safe-link";
 import { cn } from "@/lib/utils";
 import { markHidden } from "@/lib/visible-text";
@@ -70,15 +84,105 @@ const KINDS: Record<
 /** The bodies folded to a few lines until opened. */
 const LONG_BODY = 320;
 
+const OWN_REPORT = {
+  coordinator_failed: "the coordinator failed",
+  budget: "the budget is spent",
+  runs: "the coordinator stopped",
+};
+
+/** What was decided without the person: in sight on a high mission, else
+ * folded behind its count. */
+function Decisions({
+  decisions,
+  shown,
+}: {
+  decisions: ProjectNote[];
+  shown: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="space-y-1.5 text-sm">
+      {shown ? (
+        <h4 className="font-medium">Decided for you</h4>
+      ) : (
+        <Button
+          variant="ghost"
+          size="touch"
+          className="-ml-2 px-2 text-muted-foreground"
+          aria-expanded={open}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <ChevronRight
+            className={cn("transition-transform", open && "rotate-90")}
+          />
+          Decided for you ({decisions.length})
+        </Button>
+      )}
+      {shown || open ? (
+        <ul className="space-y-2 border-l-2 pl-3 [overflow-wrap:anywhere]">
+          {decisions.map((decision, index) => {
+            const { title, detail } = noteLines({ ...decision });
+            return (
+              // biome-ignore lint/suspicious/noArrayIndexKey: two can read alike
+              <li key={index}>
+                <p className="text-muted-foreground">{title}</p>
+                {detail ? <p>{detail}</p> : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/** What the agent said, under the recap: folded, and marked as its own. */
+export function AgentMessage({
+  text,
+  sandboxDomain,
+}: {
+  text: string;
+  sandboxDomain: string | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <Button
+        variant="ghost"
+        size="touch"
+        className="-ml-2 px-2 text-muted-foreground"
+        aria-expanded={open}
+        onClick={() => setOpen((shown) => !shown)}
+      >
+        <ChevronRight
+          className={cn("transition-transform", open && "rotate-90")}
+        />
+        What the agent wrote
+      </Button>
+      {open ? (
+        <Markdown
+          text={text}
+          sandboxDomain={sandboxDomain}
+          className="max-h-96 max-w-[75ch] overflow-y-auto border-l-2 pl-3"
+        />
+      ) : null}
+    </div>
+  );
+}
+
 /** What closing an item unanswered does. Items with no session are the
  * project's own. */
-function dismissEffect({ kind, projectId, taskId }: InboxItemView): string {
+function dismissEffect(item: InboxItemView): string {
+  const { kind, projectId, taskId } = item;
+  if (item.details.why === "adopt") {
+    return "The approval is withdrawn, and the work goes on as before.";
+  }
   if (projectId && !taskId) {
     if (kind === "review") {
       return "The coordinator is told you closed it without answering.";
     }
     if (kind === "failure") {
-      return "If nothing else is running, the project stops.";
+      return "If nothing else is running, the mission stops.";
     }
   }
   return "The agent hears nothing back.";
@@ -193,7 +297,10 @@ export function InboxItem({
   );
   const [writing, setWriting] = useState(!!draft?.text);
   const [dismissOpen, setDismissOpen] = useState(false);
-  const [refused, setRefused] = useState(false);
+  const [refused, setRefused] = useState<{
+    message: string;
+    revision: number;
+  }>();
   const [errorShown, setErrorShown] = useState(false);
   const doc = useRef<HTMLDivElement>(null);
 
@@ -201,11 +308,20 @@ export function InboxItem({
   const values = draft?.values ?? {};
   const unsent = draft !== undefined && hasUnsentText(draft);
   const outdated = latest.revision > item.revision;
+  const { why } = item.details;
   const failure =
     item.kind === "failure" ? failureWords(item.details) : undefined;
   const kind = failure?.mild
     ? { ...KINDS.failure, label: failure.label, className: "text-warning" }
-    : KINDS[item.kind];
+    : why === "answer"
+      ? { ...KINDS.result, label: "Answer", className: "text-info" }
+      : KINDS[item.kind];
+  const { agentMessage, ownReport, ended } = item.details;
+  // A refusal that isn't about a newer version is shown as the server says it.
+  const changed = !!refused && latest.revision > refused.revision;
+  const stop = useStopProject(item.projectId ?? "");
+  const canStop =
+    why === "silent" && project?.mode === "solo" && !isFinished(project.status);
   // A brief is approved as written: nothing in it may be invisible.
   const shown = item.details.proposedChecks ? markHidden : String;
   const body = shown(item.body);
@@ -225,6 +341,9 @@ export function InboxItem({
   const review = item.kind === "review";
   const answered = Object.keys(readyValues ?? {}).length;
   const several = report && fields.length > 1;
+  // The plan came while an agent was already at work.
+  const midWork =
+    review && !!item.details.proposedChecks && project?.mode === "solo";
   // Without checks to approve, a review is the coordinator asking something.
   const label = several
     ? `${fields.length} questions`
@@ -232,14 +351,27 @@ export function InboxItem({
       ? "Question"
       : item.details.afterComments
         ? "New version, after your comments"
-        : kind.label;
+        : review
+          ? "Plan to approve"
+          : kind.label;
+  const state = ended ? SESSION_STATE[ended] : undefined;
   const long = item.body.length > LONG_BODY || item.body.split("\n").length > 6;
+  // A coordinator's recap is short by rule, so it is never cut.
+  const recap = agentMessage !== undefined && !review;
+  // No session's: the recap of the whole mission.
+  const ownResult = item.kind === "result" && !item.taskId;
   // A question is read in full: it asks for a decision. A report isn't one.
   const folded =
-    !expanded && (review || (long && (item.kind !== "question" || report)));
+    !expanded &&
+    (review ||
+      (long &&
+        !ownResult &&
+        agentMessage === undefined &&
+        !item.details.decisions &&
+        !item.details.deepDive &&
+        (item.kind !== "question" || report)));
   const pending = answerItem.isPending;
-  const offerPullRequest =
-    item.details.offerPullRequest && !item.details.pullRequests?.length;
+  const { offerPullRequest } = item.details;
   // The list can drop the item before its own answer comes back.
   const closed = latest.status !== "open" && !pending;
   // A launch that failed has no session to talk to.
@@ -270,12 +402,15 @@ export function InboxItem({
   const answer = (value: InboxAnswer) => {
     // The button pressed is disabled while sending, which drops the focus.
     if (root.current?.contains(document.activeElement)) root.current.focus();
-    setRefused(false);
+    setRefused(undefined);
     answerItem.mutate(
       { id: item.id, revision: item.revision, answer: value },
       {
-        onError: (error) =>
-          setRefused(error instanceof ApiError && error.status === 409),
+        onError: (error) => {
+          if (error instanceof ApiError && error.status === 409) {
+            setRefused({ message: error.message, revision: item.revision });
+          }
+        },
       },
     );
   };
@@ -381,7 +516,15 @@ export function InboxItem({
             {heading}
           </h3>
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
-            {label}
+            {state ? (
+              <Badge
+                variant={state.variant}
+                className={state.label === label ? undefined : "mr-1.5"}
+              >
+                {state.label}
+              </Badge>
+            ) : null}
+            {state?.label === label ? null : label}
             {showProject && repo ? ` · ${repo}` : null}
             {showProject && item.projectId ? (
               <>
@@ -393,7 +536,7 @@ export function InboxItem({
                 >
                   {item.projectTitle && item.projectTitle !== item.title
                     ? item.projectTitle
-                    : "Open project"}
+                    : "Open mission"}
                 </Link>
               </>
             ) : null}
@@ -431,7 +574,7 @@ export function InboxItem({
             Show the new version
           </Button>
         </div>
-      ) : refused ? (
+      ) : changed ? (
         <p
           role="alert"
           className="rounded-md bg-warning/15 px-3 py-2 text-sm text-warning"
@@ -439,9 +582,28 @@ export function InboxItem({
           Your answer wasn't sent: this changed first. Read this version and
           answer again. What you typed is still here.
         </p>
+      ) : refused && !(review && expanded) ? (
+        <p
+          role="alert"
+          className="rounded-md bg-warning/15 px-3 py-2 text-sm text-warning [overflow-wrap:anywhere]"
+        >
+          {refused.message}
+        </p>
       ) : null}
 
-      <Facts item={item} sandboxDomain={sandboxDomain} />
+      {midWork && !closed ? (
+        <p className="text-sm">
+          Approve and the work goes on following this plan, from what the agent
+          has committed.
+        </p>
+      ) : null}
+
+      {ownReport ? (
+        <p className="text-sm text-warning">
+          Not a recap: {OWN_REPORT[ownReport]}.
+          {failure?.summary ? null : " This is the agent's own report."}
+        </p>
+      ) : null}
 
       {failure?.summary ? (
         <div>
@@ -472,11 +634,14 @@ export function InboxItem({
             )}
           >
             <Markdown
-              text={body}
+              text={recap ? eachLine(body) : body}
               sandboxDomain={sandboxDomain}
               className={cn(
                 "max-w-[75ch]",
-                failure && !failure.mild && "text-danger",
+                failure &&
+                  !failure.mild &&
+                  agentMessage === undefined &&
+                  "text-danger",
               )}
             />
           </div>
@@ -493,11 +658,38 @@ export function InboxItem({
         </div>
       ) : null}
 
+      {item.details.decisions?.length ? (
+        <Decisions
+          decisions={item.details.decisions}
+          shown={project?.autonomy === "high"}
+        />
+      ) : null}
+
+      <Facts item={item} sandboxDomain={sandboxDomain} />
+
+      {showProject && item.projectId && (item.kind === "result" || report) ? (
+        <Link
+          to="/projects/$projectId"
+          params={{ projectId: item.projectId }}
+          search={{ view: "deep" }}
+          className="inline-flex min-h-11 items-center text-sm font-medium underline underline-offset-2 pointer-fine:min-h-0"
+        >
+          Deep dive
+        </Link>
+      ) : null}
+
+      {agentMessage ? (
+        <AgentMessage
+          text={shown(agentMessage)}
+          sandboxDomain={sandboxDomain}
+        />
+      ) : null}
+
       {item.details.editedOthersTests?.length ? (
         <p className="flex items-start gap-2 text-sm text-warning">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
           <span className="[overflow-wrap:anywhere]">
-            A merge fix changed tests another session wrote:{" "}
+            A merge fix changed tests another agent wrote:{" "}
             {item.details.editedOthersTests.join(", ")}
           </span>
         </p>
@@ -530,7 +722,8 @@ export function InboxItem({
               pending={pending}
               closed={closed}
               outdated={outdated}
-              refused={refused}
+              refused={changed}
+              refusal={refused?.message}
               onChange={(patch) => updateInboxDraft(item, patch)}
               onAnswer={answer}
             />
@@ -679,13 +872,39 @@ export function InboxItem({
                         </Button>
                       ) : null}
                     </>
+                  ) : why === "silent_explorer" ? (
+                    // A reply would wait for the stuck command, then miss the main agent.
+                    <Button
+                      size="touch"
+                      loading={dismiss.isPending}
+                      onClick={() => dismiss.mutate(item.id)}
+                    >
+                      Dismiss
+                    </Button>
                   ) : failure ? (
                     canRetry ? (
-                      <Button size="touch" onClick={() => setWriting(true)}>
-                        {overBudget && failure.action !== "Reply"
-                          ? "Raise budget"
-                          : failure.action}
-                      </Button>
+                      <>
+                        <Button
+                          // A message waits behind a stuck command: Stop leads.
+                          variant={canStop ? "outline" : "default"}
+                          size="touch"
+                          onClick={() => setWriting(true)}
+                        >
+                          {overBudget && (ended || failure.action !== "Reply")
+                            ? "Raise budget"
+                            : failure.action}
+                        </Button>
+                        {canStop ? (
+                          <Button
+                            size="touch"
+                            loading={stop.isPending}
+                            onClick={() => stop.mutate()}
+                          >
+                            {stop.isPending ? null : <Square />}
+                            Stop
+                          </Button>
+                        ) : null}
+                      </>
                     ) : item.projectId && item.details.why !== "undelivered" ? (
                       <StartAgain projectId={item.projectId} />
                     ) : null

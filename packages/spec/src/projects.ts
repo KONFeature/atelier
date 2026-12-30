@@ -31,6 +31,24 @@ export type Actor =
 
 export type TaskRole = "solo" | "explore" | "build" | "review";
 
+/** When the coordinator asks the person. `low`: a plan before any code.
+ * `medium`: the real decisions. `high`: only what can't be undone. */
+export const AutonomySchema = Type.Union([
+  Type.Literal("low"),
+  Type.Literal("medium"),
+  Type.Literal("high"),
+]);
+export type Autonomy = Static<typeof AutonomySchema>;
+
+/** A `note` event's data: what went on without the person, in short. */
+export interface ProjectNote {
+  note: "decision" | "progress";
+  /** What was asked, or what was achieved. */
+  title: string;
+  /** What was decided, or how it was achieved. */
+  detail?: string;
+}
+
 export type ProjectMode = "solo" | "coordinated";
 export type ProjectLifecycle = "active" | "done" | "failed" | "stopped";
 export type ProjectPhase = "explore" | "decide" | "build" | "review";
@@ -156,15 +174,31 @@ export interface InboxDetails {
   fields?: QuestionField[];
   /** `question`: the turn is over, and the body is its report. */
   report?: true;
+  /** Decided without the person since they last spoke. */
+  decisions?: ProjectNote[];
+  /** The long version of the body, in markdown. */
+  deepDive?: string;
   /** A coordinator wrote the body: what the agent itself said, whole. */
   agentMessage?: string;
   /** The body is the agent's own, though a coordinator follows: why. */
-  ownReport?: "coordinator_failed" | "budget";
+  ownReport?: "coordinator_failed" | "budget" | "runs";
   /** The turn didn't end well, whatever the body says. */
   ended?: "failed" | "incomplete";
-  /** `failure`: why it was made, when that changes what to say. `launch` and
-   * `error`: the body is a raw error. `undelivered`: a refused message. */
-  why?: "silent" | "stalled" | "budget" | "launch" | "error" | "undelivered";
+  /** What the item is about, when that changes what to say. `launch` and
+   * `error`: the body is a raw error. `undelivered`: a refused message.
+   * `answer`: the coordinator's, on a `result`. */
+  why?:
+    | "silent"
+    | "silent_explorer"
+    | "stalled"
+    | "budget"
+    | "adopt"
+    | "answer"
+    | "runs"
+    | "checks"
+    | "launch"
+    | "error"
+    | "undelivered";
   /** `undelivered`: the refused message, as written. */
   message?: string;
   /** `review` of a brief: written after the person sent one back. */
@@ -178,7 +212,7 @@ export interface InboxDetails {
   branch?: string;
   headSha?: string;
   diffStat?: string;
-  /** The turn is over, with work that no known pull request carries. */
+  /** `result`: there is work that no known pull request carries. */
   offerPullRequest?: true;
   /** One per repo. */
   pullRequests?: PullRequestView[];
@@ -260,8 +294,7 @@ export const CreateProjectSchema = Type.Object({
     maxLength: PROJECT_LIMITS.promptChars,
   }),
   title: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
-  /** `go`: one session, right away. `plan`: explore and propose first. */
-  start: Type.Union([Type.Literal("go"), Type.Literal("plan")]),
+  autonomy: AutonomySchema,
   orgId: Type.Optional(Type.String()),
   repoUrl: Type.Optional(Type.String({ maxLength: 500 })),
   branch: Type.Optional(Type.String({ maxLength: 250 })),
@@ -290,6 +323,7 @@ export const UpdateProjectSchema = Type.Object({
     Type.Union([Type.Number({ exclusiveMinimum: 0 }), Type.Null()]),
   ),
   mission: Type.Optional(Type.Union([ProjectMissionSchema, Type.Null()])),
+  autonomy: Type.Optional(AutonomySchema),
 });
 export type UpdateProjectRequest = Static<typeof UpdateProjectSchema>;
 
@@ -341,6 +375,9 @@ export interface ProjectSummary {
   id: string;
   title: string;
   mode: ProjectMode;
+  autonomy: Autonomy;
+  /** The newest `note` event. */
+  lastNote?: ProjectNote & { seq: number; at: string };
   status: ProjectStatus;
   phase?: ProjectPhase;
   orgId: string;
@@ -380,6 +417,8 @@ export type ProjectEventKind =
   | "attempt_result"
   | "pull_request"
   | "budget"
+  /** `data` is a `ProjectNote`. */
+  | "note"
   | "lifecycle";
 
 export interface ProjectEventView {
@@ -415,6 +454,8 @@ export interface ProjectDetail extends ProjectSummary {
   plan: string;
   checks?: ProjectChecks;
   approvedAt?: string;
+  /** The coordinator put the plan in force, not a person. */
+  startedAlone?: true;
   mission?: ProjectMission;
   nextRunAt?: string;
   /** Of the mission, oldest first. */
@@ -427,6 +468,8 @@ export interface ProjectDetail extends ProjectSummary {
   /** The last result's work has no pull request, and nothing is open or under
    * way. */
   offerPullRequest?: true;
+  /** A quick task's coordinator is at work, or about to be. */
+  deciding?: true;
   sessions: ProjectSessionView[];
   items: InboxItemView[];
   /** The latest 200, oldest first. */

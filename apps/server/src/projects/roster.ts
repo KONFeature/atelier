@@ -6,7 +6,9 @@
 import { posix } from "node:path";
 import {
   type InboxAnswer,
+  OPEN_PULL_REQUEST,
   type ProjectChecks,
+  type ProjectNote,
   type ProjectSessionView,
   type RepoChecks,
   repoKey,
@@ -20,6 +22,7 @@ import type {
 } from "../sessions/index.ts";
 import { branchName, type Standing } from "./integration.ts";
 import type { Project, ProjectEvent, ProjectStore } from "./project.store.ts";
+import { isPullOf } from "./pull-requests.ts";
 import { isBusy } from "./status.ts";
 
 /** The event that asks for a session: it is started from there. */
@@ -167,6 +170,8 @@ export interface Roster {
   checkouts: Checkout[];
   /** Those a solo session left on another branch, with commits. */
   moved: string[];
+  /** By the URL of a pull request that is merged or closed, since when. */
+  pullsDone: Map<string, string>;
   /** By the URL of their checkout, undefined for the main one. */
   repos: Map<string | undefined, RepoState>;
   /** A person approved a brief, this one or an earlier one. */
@@ -195,6 +200,7 @@ export function readRoster(
     sessions: [],
     checkouts: [],
     moved: [],
+    pullsDone: new Map(),
     repos: new Map(),
     approvedOnce: false,
     sentBack: false,
@@ -239,6 +245,7 @@ export function readRoster(
       "session_started",
       "session_ended",
       "integration",
+      "pull_request",
     ],
   });
   for (const event of events) {
@@ -248,9 +255,13 @@ export function readRoster(
       const { title, prompt } = project;
       const role = project.mode === "solo" ? "solo" : "explore";
       add(event, taskId, { role, title, text: prompt });
+    } else if (kind === "pull_request") {
+      if (data.state === "merged") {
+        roster.pullsDone.set(String(data.url), String(data.mergedAt));
+      }
     } else if (kind === "message" && taskId && key === requestKey(taskId)) {
       add(event, taskId, data as SessionRequest);
-    } else if (kind === "approved") {
+    } else if (kind === "approved" && event.actor.kind === "user") {
       roster.approvedOnce = true;
       roster.sentBack = false;
     } else if (
@@ -282,6 +293,10 @@ export function readRoster(
         }
         continue;
       }
+      if (data.state === "pull_closed") {
+        roster.pullsDone.set(String(data.url), event.at);
+        continue;
+      }
       if (data.state === "checkouts") {
         roster.checkouts = data.repos as Checkout[];
         continue;
@@ -311,7 +326,7 @@ export function readRoster(
       session.state = never ? (data.state as TaskState) : "failed";
       session.error = never
         ? (data.error as string | undefined)
-        : "The session was deleted.";
+        : "The agent was deleted.";
     }
   }
   return roster;
@@ -343,10 +358,12 @@ export function unchangedSends(projects: ProjectStore, projectId: string) {
   let count = 0;
   let sent = 0;
   let work: unknown;
+  /** Held since the person last spoke: going back to it is no progress. */
+  let seen: Set<unknown> | undefined;
   let cost = 0;
   let from = 0;
   const events = projects.eventsOf(projectId, {
-    kinds: ["message", "decision", "session_ended"],
+    kinds: ["message", "decision", "session_ended", "note"],
   });
   const first = projects.soloTaskId(projectId);
   const reported = new Set<string>();
@@ -356,6 +373,7 @@ export function unchangedSends(projects: ProjectStore, projectId: string) {
       count = 0;
       sent = 0;
       moving = 0;
+      seen = undefined;
     } else if (kind === "session_ended" && taskId !== first) {
       if (data.state === "idle" && taskId && !reported.has(taskId)) {
         reported.add(taskId);
@@ -365,15 +383,20 @@ export function unchangedSends(projects: ProjectStore, projectId: string) {
         }
       }
     } else if (kind === "session_ended") {
-      // Work that couldn't be read may have advanced.
-      const unchanged = data.work !== undefined && data.work === work;
-      count = unchanged ? count + sent : 0;
-      if (!unchanged) moving = 0;
+      // Work that can't be read says nothing either way.
+      if (data.work !== undefined) {
+        seen ??= new Set([work]);
+        const unchanged = seen.has(data.work);
+        seen.add(data.work);
+        count = unchanged ? count + sent : 0;
+        if (!unchanged) moving = 0;
+        work = data.work;
+      }
       sent = 0;
-      work = data.work;
       cost = Number(data.costUsd ?? cost);
       if (count === 0) from = cost;
     } else if (actor.kind === "coordinator" && taskId && !data.report) {
+      // A note with a `questionId` is an answer given to the session.
       // Whether a message to the session moved anything shows when its turn
       // ends; explorers and answers can go round without one.
       if (taskId === first && !data.questionId) sent++;
@@ -390,9 +413,13 @@ export function idleSends(projects: ProjectStore, projectId: string) {
   let costUsd = 0;
   const roles = new Map<string, unknown>();
   const works = new Map<string, unknown>();
+  /** By builder, what it held since the last merge or word of the person. */
+  const seen = new Map<string, Set<unknown>>();
   const costs = new Map<string, number>();
   const reported = new Set<string>();
   let moving = 0;
+  /** Counted, by the session whose turn hasn't ended yet. */
+  const sends = new Map<string, number>();
   /** Work was given up: changing it again is no progress until a merge. */
   let stuck = false;
   const events = projects.eventsOf(projectId, {
@@ -404,6 +431,7 @@ export function idleSends(projects: ProjectStore, projectId: string) {
       "session_ended",
       "integration",
       "attempt_result",
+      "note",
     ],
   });
   for (const { kind, actor, taskId, data } of events) {
@@ -414,25 +442,37 @@ export function idleSends(projects: ProjectStore, projectId: string) {
     if (moved) {
       stuck = false;
       moving = 0;
+      seen.clear();
     } else if (kind === "integration" && data.givenUp) {
       stuck ||= data.state !== "dropped";
     }
     if (kind === "session_started" && taskId) {
       roles.set(taskId, data.role);
       works.set(taskId, data.work);
-    } else if (kind === "message" && actor.kind === "coordinator") {
-      if (taskId && !data.report) count++;
+    } else if (
+      actor.kind === "coordinator" &&
+      (kind === "message" || kind === "note")
+    ) {
+      if (taskId && !data.report) {
+        count++;
+        sends.set(taskId, (sends.get(taskId) ?? 0) + 1);
+      }
     } else if (kind === "session_ended" && actor.kind === "agent" && taskId) {
       const cost = Number(data.costUsd ?? costs.get(taskId) ?? 0);
       costUsd += cost - (costs.get(taskId) ?? 0);
       costs.set(taskId, cost);
       if (roles.get(taskId) === "build") {
-        // Work that couldn't be read may have advanced.
-        moved =
-          !stuck &&
-          (data.work === undefined || data.work !== works.get(taskId));
-        works.set(taskId, data.work ?? works.get(taskId));
-        if (moved) moving = 0;
+        // Work that can't be read says nothing either way.
+        if (data.work === undefined) {
+          count -= sends.get(taskId) ?? 0;
+        } else {
+          const past = seen.get(taskId) ?? new Set([works.get(taskId)]);
+          moved = !stuck && !past.has(data.work);
+          seen.set(taskId, past.add(data.work));
+          works.set(taskId, data.work);
+          if (moved) moving = 0;
+        }
+        sends.delete(taskId);
       } else if (roles.get(taskId) === "explore" && data.state === "idle") {
         moved = !reported.has(taskId) && moving++ < MOVING_REPORTS;
         reported.add(taskId);
@@ -441,6 +481,7 @@ export function idleSends(projects: ProjectStore, projectId: string) {
     if (moved) {
       count = 0;
       costUsd = 0;
+      sends.clear();
     }
   }
   return { count, costUsd: count ? costUsd : 0 };
@@ -482,14 +523,47 @@ export function wordsSinceBrief(
     kinds: ["message", "decision", "approved", "brief"],
   });
   const approved = events.map((e) => e.kind).lastIndexOf("approved");
+  // No person read such a brief: nothing they said is known to be in it.
+  const unread = events[approved]?.actor.kind === "coordinator";
   // One sent again for its checks alone has the same text.
   const from = events
     .map((e) => e.kind === "brief" && e.data.rewritten === true)
     .lastIndexOf(true, approved);
-  return events
-    .slice(Math.max(from, 0))
+  const words = events
+    .slice(unread ? 0 : Math.max(from, 0))
     .filter((e) => e.actor.kind === "user")
     .flatMap(ownWords);
+  const request = unread ? projects.get(projectId)?.prompt : undefined;
+  return request ? [request, ...words] : words;
+}
+
+/** A `note` event's data, without what code keeps beside it. */
+export function noteOf({ data }: Pick<ProjectEvent, "data">): ProjectNote {
+  const { note, title, detail } = data as unknown as ProjectNote;
+  return { note, title, ...(detail && { detail }) };
+}
+
+/** What was decided without the person since they last spoke, and after
+ * `since`. Asking for the pull request is not about any of it, and changing
+ * the checks or the mission says nothing of it. */
+export function decisionsSince(
+  projects: ProjectStore,
+  projectId: string,
+  since = 0,
+): ProjectNote[] {
+  const spoke = projects
+    .eventsOf(projectId, { kinds: ["message", "decision", "approved"] })
+    .filter(
+      (e) =>
+        e.actor.kind === "user" &&
+        !(e.kind === "decision" && (e.data.checks || "mission" in e.data)) &&
+        ownWords(e).join() !== OPEN_PULL_REQUEST,
+    );
+  const after = Math.max(spoke.at(-1)?.seq ?? 0, since);
+  return projects
+    .eventsOf(projectId, { kinds: ["note"], after })
+    .filter((e) => e.data.note === "decision")
+    .map(noteOf);
 }
 
 /** Asked for, but nobody builds or reviews before a person approved. */
@@ -511,7 +585,8 @@ export function withdrawApproval(
     kind: "lifecycle",
     actor,
     data: {
-      text: "Withdrew the approval of the brief: the project stays a quick task",
+      withdrawn: true,
+      text: "Withdrew the approval of the plan: the work goes on as before",
     },
   });
 }
@@ -564,6 +639,25 @@ export function pullsOf(project: Pick<Project, "pullRequests">): string[] {
   return project.pullRequests
     ? (JSON.parse(project.pullRequests) as string[])
     : [];
+}
+
+/** Whether a repo holds merged work that no known pull request carries. */
+export function hasUnopenedWork(project: Project, roster: Roster): boolean {
+  const pulls = pullsOf(project);
+  const main = repoOf(roster);
+  // An adopted session may have committed nothing.
+  const untouched = !main.merged && main.base === project.startCommit;
+  return [...changedRepos(roster)].some((repo) => {
+    if (repo === undefined && untouched) return false;
+    const url = repo ?? project.repoUrl ?? "";
+    const at = Date.parse(repoOf(roster, repo).merged?.at ?? "");
+    // One that is over carries nothing merged since.
+    return !pulls.some(
+      (pull) =>
+        isPullOf(pull, url) &&
+        !(Date.parse(roster.pullsDone.get(pull) ?? "") < at),
+    );
+  });
 }
 
 /** The repos `checks` cover, the main one first. */
@@ -783,7 +877,8 @@ export function brokenOnBase(
 ): string[] {
   const run = baselineOf(roster, checks, repo);
   const { base, before } = repoOf(roster, repo);
-  return run?.head && run.head === (before ?? base) ? run.failing : [];
+  // An adopted project may have measured on the head it adopted.
+  return run?.head && [before, base].includes(run.head) ? run.failing : [];
 }
 
 /** Whether checks in `repo` ran next to the other repos at these `heads`. */

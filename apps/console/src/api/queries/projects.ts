@@ -1,4 +1,5 @@
 import type {
+  Autonomy,
   CreateProjectRequest,
   ProjectCapabilities,
   ProjectChecks,
@@ -29,7 +30,7 @@ export function projectsListQuery(scope: Scope) {
     queryFn: async (): Promise<ProjectSummary[]> =>
       unwrap(
         await api.api.projects.get({ query: { scope } }),
-        "Failed to load projects",
+        "Failed to load missions",
       ),
     refetchInterval: FALLBACK_POLL_MS,
   });
@@ -39,7 +40,10 @@ export function projectDetailQuery(id: string) {
   return queryOptions({
     queryKey: queryKeys.projects.detail(id),
     queryFn: async (): Promise<ProjectDetail> =>
-      unwrap(await api.api.projects({ id }).get(), "Failed to load project"),
+      unwrap(
+        await api.api.projects({ id }).get(),
+        "Failed to load the mission",
+      ),
     refetchInterval: FALLBACK_POLL_MS,
   });
 }
@@ -88,6 +92,21 @@ export function useSendProjectMessage(id: string) {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.all });
       toast.success("Message sent");
     },
+    onError: (error) => toast.error(error.message),
+  });
+}
+
+export function useSetProjectAutonomy(id: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (autonomy: Autonomy) => {
+      unwrap(
+        await api.api.projects({ id }).patch({ autonomy }),
+        "Failed to change the autonomy",
+      );
+    },
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.all }),
     onError: (error) => toast.error(error.message),
   });
 }
@@ -151,36 +170,18 @@ export function useSetProjectMission(id: string) {
   });
 }
 
-/** Its refusal is shown where it was asked. */
-export function usePromoteProject(id: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async () => {
-      unwrap(
-        await api.api.projects({ id }).promote.post(),
-        "Failed to add a coordinator",
-      );
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.inbox.all });
-      queryClient.invalidateQueries({ queryKey: queryKeys.projects.all });
-      toast.success("It has a coordinator now");
-    },
-  });
-}
-
 export function useStopProject(id: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async () => {
       unwrap(
         await api.api.projects({ id }).stop.post(),
-        "Failed to stop the project",
+        "Failed to stop the mission",
       );
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.all });
-      toast.success("Project stopped");
+      toast.success("Mission stopped");
     },
     onError: (error) => toast.error(error.message),
   });
@@ -192,7 +193,7 @@ export function useDeleteProject(id: string) {
     mutationFn: async () => {
       unwrap(
         await api.api.projects({ id }).delete(),
-        "Failed to delete the project",
+        "Failed to delete the mission",
       );
     },
     onSuccess: () => {
@@ -203,7 +204,7 @@ export function useDeleteProject(id: string) {
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.lists });
       queryClient.invalidateQueries({ queryKey: queryKeys.inbox.all });
       queryClient.invalidateQueries({ queryKey: queryKeys.sandboxes.all });
-      toast.success("Project deleted");
+      toast.success("Mission deleted");
     },
     onError: (error) => toast.error(error.message),
   });

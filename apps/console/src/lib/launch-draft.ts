@@ -1,6 +1,6 @@
 /** The launch box's unsent draft. The text and choices live in localStorage;
  * the files, too big for it, in IndexedDB. */
-import { normalizeBranch } from "@atelier/spec";
+import { AutonomySchema, normalizeBranch } from "@atelier/spec";
 import { type Static, Type } from "@sinclair/typebox";
 import { Check } from "@sinclair/typebox/value";
 import { repoLabel } from "./projects.ts";
@@ -22,16 +22,14 @@ const LaunchDraftSchema = Type.Object({
   /** Undefined for the default branch. */
   branch: Type.Optional(Type.String()),
   orgId: Type.Optional(Type.String()),
-  budget: Type.String(),
-  /** The task was planned first, so that is the main button. */
-  start: Type.Optional(Type.Literal("plan")),
+  autonomy: Type.Optional(AutonomySchema),
 });
 export type LaunchDraft = Static<typeof LaunchDraftSchema>;
 
 const STORAGE_KEY = "atelier.launchDraft";
 
 export function loadLaunchDraft(userId: string): LaunchDraft {
-  const empty: LaunchDraft = { userId, prompt: "", budget: "" };
+  const empty: LaunchDraft = { userId, prompt: "" };
   try {
     const parsed: unknown = JSON.parse(
       localStorage.getItem(STORAGE_KEY) ?? "null",

@@ -1,6 +1,7 @@
 /**
  * `/api/projects`. A project the caller can't reach reads as unknown. Changing
- * settings needs a browser session, and so does speaking to a coordinated one.
+ * settings needs a browser session, and so does speaking to a project on a
+ * server with a coordinator, which takes it as the person's word.
  */
 import {
   CreateProjectSchema,
@@ -69,8 +70,12 @@ export function createProjectsRoutes(
       )
       .post(
         "/",
-        ({ user, body, set }) => {
+        async ({ user, body, request, cookie, set }) => {
           const { projects } = container.projects;
+          // Nobody will approve its plan, like raising the level later.
+          if (body.autonomy === "high") {
+            await browserSession(control, request, cookie.sandbox_token?.value);
+          }
           const project = projects.launch(body, {
             ownerId: user.id,
             orgId: resolveOrgId(control, user.id, body.orgId) ?? "",
@@ -117,16 +122,6 @@ export function createProjectsRoutes(
         const project = requireProject(user.id, params.id);
         await container.projects.projects.stop(project, user.id);
         set.status = 204;
-      })
-      .post("/:id/promote", async ({ params, request, cookie }) => {
-        const user = await browserSession(
-          control,
-          request,
-          cookie.sandbox_token?.value,
-        );
-        const { projects } = container.projects;
-        await projects.promote(requireProject(user.id, params.id), user.id);
-        return projects.detail(requireProject(user.id, params.id));
       })
       .delete("/:id", async ({ user, params, set }) => {
         const project = requireProject(user.id, params.id);

@@ -136,6 +136,7 @@ function fakeActions(fail?: Error) {
     answerSession: run("answer"),
     askHuman: run("ask", true),
     updateBrief: run("brief"),
+    note: run("note"),
     finish: run("finish", true),
     report: run("report", true),
   };
@@ -145,6 +146,7 @@ function fakeActions(fail?: Error) {
 const context = (
   over: Partial<CoordinatorContext> = {},
 ): CoordinatorContext => ({
+  autonomy: "medium",
   prompt: "Add dark mode",
   brief: "",
   plan: "",
@@ -174,7 +176,7 @@ const start = {
   name: "start_session",
   input: { role: "build", title: "t", prompt: "p" },
 };
-const finish = { name: "finish", input: { summary: "done" } };
+const finish = { name: "finish", input: { outcome: "done" } };
 const signal = () => new AbortController().signal;
 
 describe("createCoordinator", () => {
@@ -216,6 +218,7 @@ describe("createCoordinator", () => {
       "read_session",
       "answer_session",
       "update_brief",
+      "note",
       "report",
     ]);
     expect(JSON.stringify(bodies[0]?.messages)).toContain(
@@ -623,6 +626,8 @@ describe("buildContext", () => {
         brief: huge,
         plan: huge,
         events,
+        // Unread, a person's words are kept whatever the caps.
+        cursor: 200,
         sessions: Array.from({ length: 100 }, () => session),
         waitingOn: Array.from({ length: 100 }, () => huge),
       }),
@@ -635,5 +640,16 @@ describe("buildContext", () => {
     expect(all).toMatch(/<omitted>\d+ events, seq 11 to \d+/);
     expect(built.state).toContain("THE END");
     expect(built.state).toContain("80 older sessions are not shown");
+  });
+
+  test("what the person wrote since the last run is never left out", () => {
+    const events = Array.from({ length: 200 }, (_, i) => ({
+      ...event(i + 1, i === 49 ? "NEVER touch prod" : "x".repeat(5_000)),
+      ...(i !== 49 && { actor: { kind: "coordinator" as const } }),
+    }));
+    const all = (cursor: number) =>
+      buildContext(context({ events, cursor })).history.join("");
+    expect(all(20)).toContain("NEVER touch prod");
+    expect(all(60)).not.toContain("NEVER touch prod");
   });
 });

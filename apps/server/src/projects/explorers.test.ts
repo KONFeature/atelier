@@ -58,8 +58,8 @@ const explore = (title = "Look") => ({
 });
 const send = (sessionId: string) => (a: CoordinatorActions) =>
   a.messageSession({ sessionId, text: "Go on" });
-const report = (summary: string) => (a: CoordinatorActions) =>
-  a.report({ summary });
+const report = (outcome: string) => (a: CoordinatorActions) =>
+  a.report({ outcome });
 
 async function set(taskId: string, patch: Partial<TaskSnapshot>) {
   h.tasks.set(taskId, patch);
@@ -81,7 +81,12 @@ async function later(ms: number) {
  * explorers working beside it. */
 async function exploring(count = 1, budgetUsd?: number) {
   const { id } = server.projects.launch(
-    { prompt: "Fix it", start: "go", budgetUsd, repoUrl: "https://x.test/o/r" },
+    {
+      prompt: "Fix it",
+      autonomy: "medium",
+      budgetUsd,
+      repoUrl: "https://x.test/o/r",
+    },
     { ownerId: "owner", orgId: "org" },
   );
   await settled();
@@ -160,7 +165,7 @@ describe("an explorer beside a quick task", () => {
       if (start === "go") last = (await exploring()).other;
       else {
         server.projects.launch(
-          { prompt: "Fix it", start, repoUrl: "https://x.test/o/r" },
+          { prompt: "Fix it", autonomy: "low", repoUrl: "https://x.test/o/r" },
           { ownerId: "owner", orgId: "org" },
         );
         await settled();
@@ -186,7 +191,7 @@ describe("an explorer beside a quick task", () => {
     turns.push(
       act((a) =>
         a.report({
-          summary: "Also a second bug.",
+          outcome: "Also a second bug.",
           ...(adds && { questions: [{ question: "Fix it too?" }] }),
         }),
       ),
@@ -213,7 +218,7 @@ describe("an explorer beside a quick task", () => {
 
   test("that changed files leaves a waiting brief out of date", async () => {
     server.projects.launch(
-      { prompt: "Fix it", start: "go", repoUrl: "https://x.test/o/r" },
+      { prompt: "Fix it", autonomy: "medium", repoUrl: "https://x.test/o/r" },
       { ownerId: "owner", orgId: "org" },
     );
     await settled();
@@ -255,7 +260,7 @@ describe("an explorer beside a quick task", () => {
     h.tasks.set(other, { costUsd: 2 });
     await endTurn(first, "Left it.", "a3");
     expect(items()).toMatchObject([
-      { body: expect.stringContaining("Write to the session") },
+      { body: expect.stringContaining("Tell the agent what to do") },
     ]);
     expect(project(id).mode).toBe("solo");
   });
@@ -270,7 +275,7 @@ describe("an explorer beside a quick task", () => {
 
   test("that can't start is told to the coordinator", async () => {
     const { id } = server.projects.launch(
-      { prompt: "Fix it", start: "go" },
+      { prompt: "Fix it", autonomy: "medium" },
       { ownerId: "owner", orgId: "org" },
     );
     await settled();
@@ -294,8 +299,16 @@ describe("an explorer beside a quick task", () => {
     });
     await later(4 * 3600_000);
     expect(items()).toMatchObject([
-      { taskId: other, title: "Nothing is happening: Look 0" },
+      {
+        taskId: other,
+        title: "Nothing is happening: Look 0",
+        body: expect.stringContaining("The main agent goes on without it."),
+        details: { why: "silent_explorer" },
+      },
     ]);
+    expect(h.pushes.map((p) => p.payload.title)).toContain(
+      "An agent has gone silent",
+    );
   });
 
   test.each(["Stop", "a pause"])("is cancelled by %s", async (how) => {

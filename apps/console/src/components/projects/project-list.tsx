@@ -10,7 +10,14 @@ import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelativeTime } from "@/lib/formatters";
 import { costLabel } from "@/lib/inbox";
-import { isFinished, isWorking, projectBadge, repoLabel } from "@/lib/projects";
+import {
+  isFinished,
+  isNoteNew,
+  isWorking,
+  noteSummary,
+  projectBadge,
+  repoLabel,
+} from "@/lib/projects";
 import { cn } from "@/lib/utils";
 
 function ProjectRow({
@@ -35,6 +42,7 @@ function ProjectRow({
     .filter(Boolean)
     .join(" · ");
   const others = project.otherRepos;
+  const note = project.lastNote;
   return (
     <Link
       to="/projects/$projectId"
@@ -69,6 +77,16 @@ function ProjectRow({
             </>
           )}
         </span>
+        {note && !project.error ? (
+          <span className="mt-0.5 flex items-center gap-1.5 text-xs">
+            {isNoteNew(project.id, note.seq) ? (
+              <span className="size-1.5 shrink-0 rounded-full bg-info">
+                <span className="sr-only">New: </span>
+              </span>
+            ) : null}
+            <span className="truncate">{noteSummary(note)}</span>
+          </span>
+        ) : null}
       </span>
       <Badge
         variant={status.variant}
@@ -113,19 +131,19 @@ export function ProjectsSection({ scope }: { scope: Scope }) {
   return (
     <section className="space-y-3" aria-labelledby="projects-heading">
       <h2 id="projects-heading" className="text-lg font-semibold">
-        {scope === "mine" ? "Active projects" : "Active team projects"}
+        {scope === "mine" ? "Active missions" : "Active team missions"}
       </h2>
       {projects ? (
         active.length > 0 ? (
           <Rows projects={active} scope={scope} />
         ) : (
           <p className="rounded-lg border border-dashed px-4 py-5 text-sm text-muted-foreground">
-            Nothing is running. Describe a task above to start one.
+            Nothing is running. Describe a mission above to start one.
           </p>
         )
       ) : error ? (
         <p className="rounded-lg border border-destructive/50 p-4 text-sm">
-          Projects couldn't load: {error.message}
+          Missions couldn't load: {error.message}
         </p>
       ) : (
         <Skeleton className="h-14 w-full" />

@@ -24,6 +24,8 @@ export const projects = sqliteTable(
     prompt: text("prompt").notNull(),
     /** solo | coordinated. */
     mode: text("mode").notNull(),
+    /** low | medium | high. */
+    autonomy: text("autonomy").notNull().default("medium"),
     /** active | done | failed | stopped. What a person sees is computed. */
     lifecycle: text("lifecycle").notNull(),
     /** explore | decide | build | review; null for solo. */

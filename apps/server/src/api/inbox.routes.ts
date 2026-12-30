@@ -113,8 +113,14 @@ export function createInboxRoutes(
       const item = requireItem(user.id, params.id);
       const { projects, inbox } = container.projects;
       const project = item.projectId ? projects.get(item.projectId) : undefined;
-      // Done can start the planned project: a person's to say, like approving.
-      if (project?.mode === "solo" && project.approvedAt) {
+      // A dismissed plan or question answers it, and Done can start the planned
+      // project: a person's to say, like approving. A planned one takes any
+      // dismissal as their word.
+      if (
+        item.kind === "review" ||
+        project?.mode === "coordinated" ||
+        (project?.mode === "solo" && project.approvedAt)
+      ) {
         await browserSession(control, request, cookie.sandbox_token?.value);
       }
       inbox.dismiss(item, user.id);

@@ -12,6 +12,7 @@ import { InboxStore } from "./inbox.store.ts";
 import { brokenChecksId, projectItem } from "./items.ts";
 import { ProjectStore } from "./project.store.ts";
 import { createHarness, useProjectsDatabase } from "./projects.test-support.ts";
+import { idleSends } from "./roster.ts";
 
 type Turn = (actions: CoordinatorActions) => Promise<unknown>;
 
@@ -95,7 +96,7 @@ function expectStalledOnly() {
 /** Launched, with the first session at work. */
 async function plan() {
   const { id } = server.projects.launch(
-    { prompt: "Add billing", start: "plan", repoUrl: "https://x.test/a/b" },
+    { prompt: "Add billing", autonomy: "low", repoUrl: "https://x.test/a/b" },
     OWNER,
   );
   await settled();
@@ -178,6 +179,43 @@ test("60 runs while the work advances: no item, nothing refused", async () => {
   expect(refused).toEqual([]);
   expect(items()).toEqual([]);
   expect(h.pushes).toEqual([]);
+});
+
+test("a builder's turn that can't be read neither resets the count nor adds to it", async () => {
+  const { id } = await building();
+  const store = new ProjectStore();
+  const actor = { kind: "agent", taskId: "b" } as const;
+  const event = (kind: "message" | "session_ended", work?: string) =>
+    store.addEvent(id, {
+      kind,
+      actor: kind === "message" ? { kind: "coordinator" } : actor,
+      taskId: "b",
+      data: { work },
+    });
+  store.addEvent(id, {
+    kind: "session_started",
+    actor,
+    taskId: "b",
+    data: { role: "build", work: "w" },
+  });
+  const before = idleSends(store, id).count;
+  const after = (work?: string) => {
+    event("message");
+    event("session_ended", work);
+    return idleSends(store, id).count - before;
+  };
+  expect(after("w")).toBe(1);
+  expect(after()).toBe(1);
+  expect(after("w")).toBe(2);
+  expect(after("x")).toBe(-before);
+  // Back to what it held is no progress, until something merges.
+  expect(after("w")).toBe(1 - before);
+  store.addEvent(id, {
+    kind: "integration",
+    actor: { kind: "supervisor" },
+    data: { state: "merged" },
+  });
+  expect(after("x")).toBe(-before);
 });
 
 describe("a silent session", () => {
@@ -342,17 +380,17 @@ test("work given up stays in the result, though stopped since", async () => {
   await say(id);
   script.push((a) => a.stopSession({ sessionId: builder }));
   await say(id);
-  script.push((a) => a.finish({ summary: "ok" }));
+  script.push((a) => a.finish({ outcome: "ok" }));
   await say(id);
   expect(items().find((i) => i.kind === "result")?.body).toContain(
-    "**Work left out:** B1: conflicts with the project branch",
+    "**Work left out:** B1: conflicts with the mission's branch",
   );
 });
 
 describe("checks that can't run", () => {
   const broken = async () =>
     ({ outcome: "environment", step: "setup", detail: "no bun" }) as never;
-  const finish: Turn = (a) => a.finish({ summary: "ok" });
+  const finish: Turn = (a) => a.finish({ outcome: "ok" });
 
   async function asked() {
     const { id, builder } = await building();
@@ -512,6 +550,8 @@ test("items an earlier version left open are answered or close", async () => {
   const titles = () => items().map((i) => i.title);
   expect(titles()).not.toContain("Silent for 15 minutes: E");
   expect(titles()).not.toContain("Still going: Add billing");
+  // Nothing makes one any more, so nobody is left to answer it.
+  expect(titles()).not.toContain("Not merged: E");
   // Answering one may close another: the next run has its own to say.
   for (let n = 0; n < 4; n++) {
     const item = items().find((i) => i.body === "Old.");
