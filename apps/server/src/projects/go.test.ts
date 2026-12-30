@@ -599,6 +599,49 @@ test("a sandbox a person paused gets nothing", async () => {
   expect(h.tasks.delivered).toEqual([]);
 });
 
+test("a silent session wakes it, and tells nobody", async () => {
+  const { taskId } = await launch();
+  h.tasks.set(taskId, { command: "bun test" });
+  await later(16 * 60_000);
+  server = h.boot();
+  await later(10_000);
+  expect(runs).toHaveLength(1);
+  expect(runs[0]?.events.at(-1)?.data.runningCommand).toBe("bun test");
+  await later(30 * 60_000);
+  expect(runs).toHaveLength(2);
+  expect(items()).toEqual([]);
+  expect(h.pushes).toEqual([]);
+});
+
+test("a session that stays silent is told to the person, who can stop it", async () => {
+  const { id, taskId } = await launch();
+  await later(4 * 60 * 60_000);
+  expect(items()).toMatchObject([
+    {
+      taskId,
+      title: expect.stringContaining("Nothing is happening: "),
+      body: expect.stringContaining("Open the session to stop it"),
+    },
+  ]);
+  expect(h.pushes).toHaveLength(1);
+  server = h.boot();
+  await later(60 * 60_000);
+  expect(h.pushes).toHaveLength(1);
+  const [item] = items();
+  if (!item) throw new Error("no item");
+  const answer = { kind: "message" as const, text: "still there?" };
+  server.inbox.answer(item, { revision: 1, answer }, "owner");
+  await settled();
+  expect(h.tasks.delivered.at(-1)).toMatchObject({ taskId });
+  const project = server.projects.get(id);
+  if (!project) throw new Error("no project");
+  expect(server.projects.summary(project).status).toBe("running");
+  await server.projects.stop(project, "owner");
+  await settled();
+  expect(h.tasks.snapshot(taskId)?.state).not.toBe("running");
+  expect(items().filter((i) => i.dedupeKey.startsWith("silence:"))).toEqual([]);
+});
+
 test("an interrupted turn wakes it once", async () => {
   const { taskId } = await launch();
   turns.push(send(taskId));

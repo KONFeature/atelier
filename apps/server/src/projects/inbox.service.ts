@@ -181,7 +181,8 @@ export class InboxService {
   sync(
     task: TaskSnapshot,
     project?: Project,
-    /** For a quick task: what its work holds now, when it could be read. */
+    /** For a quick task or a builder: what its work holds now, when it could
+     * be read. */
     work?: string,
   ): void {
     const { inbox, projects, tasks, sandboxes } = this.deps;
@@ -255,7 +256,8 @@ export class InboxService {
         data: {
           state: task.state,
           costUsd: task.costUsd,
-          ...(follows && { work, ...(wake && { wake }) }),
+          ...((follows || (coordinated && task.role === "build")) && { work }),
+          ...(wake && { wake }),
           // The command is the agent's text: apart from Atelier's words.
           ...(usedUp && {
             error: failureText({
@@ -286,7 +288,8 @@ export class InboxService {
     const { stale, created, touched } = transaction(() => {
       const stale = this.closeOpen(
         { taskId: task.taskId },
-        (item) => !keep.has(item.id),
+        // A silence isn't about how a turn ended: it is followed apart.
+        (item) => !keep.has(item.id) && !item.dedupeKey.startsWith("silence:"),
       );
       if (silent && inbox.put(silent) === "created") {
         inbox.close(silent.id, "resolved");

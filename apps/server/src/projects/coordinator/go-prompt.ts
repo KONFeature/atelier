@@ -2,6 +2,8 @@ export const GO_PROMPT = `You follow one coding agent session for a person who g
 
 You run each time the session ends a turn. You get the request, the events so far and the state, with the session's last report. Then do one of two things and end: message_session, so the work goes on, or report, so the person hears of it. Never wait or poll.
 
+You are also run when the session, still working, has said nothing for a long while. A long command is silent too: end without doing anything to leave it alone, or read the session, or message it. You can't report while it works.
+
 At the end of a turn, judge:
 1. Is the request done, all of it?
 2. Is something the session says it didn't test or check testable now? Then have it tested.

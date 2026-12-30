@@ -1,11 +1,7 @@
 /** Missions from one round to the next, over the same fakes as
  * `coordinated.test.ts`. The coordinator follows a script. */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import {
-  type InboxAnswer,
-  PROJECT_LIMITS,
-  type ProjectMission,
-} from "@atelier/spec";
+import type { InboxAnswer, ProjectMission } from "@atelier/spec";
 import { nextCron } from "../shared/lib/cron.ts";
 import type { ProjectsContainer } from "./container.ts";
 import type {
@@ -786,7 +782,7 @@ describe("with a measure", () => {
     ]);
   });
 
-  test("one explorer a round, and ten runs, then the person is asked", async () => {
+  test("one explorer a round, and no count of runs stops it", async () => {
     const explore = { role: "explore" as const, title: "E", prompt: "x" };
     const messages: string[] = [];
     h.integration.measures.push(100);
@@ -803,9 +799,8 @@ describe("with a measure", () => {
       script.push((a) => a.messageSession({ sessionId: scout, text: "more" }));
       await endTurn(scout);
     }
-    expect(contexts).toHaveLength(before + 10);
-    expect(items()).toMatchObject([{ dedupeKey: `runs:${id}` }]);
-    expect(items()[0]?.body).toContain("ran 10 times");
+    expect(contexts).toHaveLength(before + 11);
+    expect(items()).toEqual([]);
     expect(rounds()?.at(-1)).toEqual([1, undefined]);
   });
 
@@ -981,54 +976,19 @@ describe("with a measure", () => {
     expect(h.integration.calls).toContain("measure c1: bun bench");
     expect(rounds()?.[0]).toEqual([0, "baseline"]);
   });
+});
 
-  function useSessions(count: number) {
-    const store = new ProjectStore();
-    for (let i = 0; i < count; i++) {
-      store.addEvent(id, {
-        kind: "message",
-        actor: { kind: "coordinator" },
-        taskId: `tsk_${i}`,
-        data: { role: "explore", title: "E", text: "x" },
-        key: `session:tsk_${i}`,
-      });
-      store.addEvent(id, {
-        kind: "session_ended",
-        actor: { kind: "coordinator" },
-        taskId: `tsk_${i}`,
-        data: { state: "cancelled" },
-        key: `ended:tsk_${i}:0`,
-      });
-    }
-  }
-
-  test("its rounds end before the sessions of the project run out", async () => {
-    useSessions(PROJECT_LIMITS.sessions - 2);
-    await setMission(MEASURED);
-    expect(rounds()).toEqual([]);
-    expect(contexts.at(-1)?.mission?.over).toBe(true);
-  });
-
-  test("the last session is kept for the review", async () => {
-    // With the first explorer and the builder, one is left.
-    useSessions(PROJECT_LIMITS.sessions - 3);
-    const builder = await firstRound({ maxAttempts: 1 });
-    const explore = { role: "explore" as const, title: "E", prompt: "x" };
-    const messages: string[] = [];
-    script.push(async (a) => {
-      messages.push(await refused(a.startSession(explore)));
-    });
-    await say();
-    h.integration.measures.push(80);
-    script.push(async (a) => {
-      messages.push(await refused(a.startSession(explore)));
-      await a.startSession({ role: "review", title: "Review" });
-    });
-    await endTurn(builder);
-    expect(messages).toEqual(
-      Array(2).fill(expect.stringContaining("kept for the review")),
-    );
-    expect(h.tasks.started.at(-1)?.role).toBe("review");
+test("a round whose session hangs ends up told to the person", async () => {
+  await propose();
+  await decide({ kind: "approve" });
+  const builder = await firstRound();
+  await later(60);
+  await later(60 * 3);
+  expect(server.inbox.open({ projectId: id })).toMatchObject([
+    { dedupeKey: `silence:${builder}` },
+  ]);
+  expect(h.pushes.at(-1)).toMatchObject({
+    payload: { tag: `silence:${builder}` },
   });
 });
 

@@ -153,9 +153,11 @@ function eventBlock(e: ProjectEvent): string {
     from === "person" && e.data.itemId
       ? splitAnswer(e.data as Answered)
       : undefined;
-  // The command a restart cut short is the agent's too.
-  const { cutCommand, ...own } = e.data;
-  const agent = split?.agent ?? (cutCommand ? { cutCommand } : undefined);
+  // The command a restart cut short, or a silent one, is the agent's too.
+  const { cutCommand, runningCommand, ...own } = e.data;
+  const agent =
+    split?.agent ??
+    (cutCommand || runningCommand ? { cutCommand, runningCommand } : undefined);
   return [
     `<event seq="${e.seq}" kind="${e.kind}" from="${from}"${session} at="${e.at}">`,
     json(split?.person ?? own, LIMITS.event),
@@ -257,7 +259,11 @@ function missionBlock(
 function stateBlock(c: CoordinatorContext): string {
   const money = (usd: number | null, none: string) =>
     usd === null ? none : `$${usd.toFixed(2)}`;
-  const sessions = c.sessions.slice(-LIMITS.sessions);
+  const older = c.sessions.slice(0, -LIMITS.sessions).filter((s) => s.inPlay);
+  const sessions = [
+    ...older.slice(-LIMITS.sessions),
+    ...c.sessions.slice(-LIMITS.sessions),
+  ];
   const hidden = c.sessions.length - sessions.length;
   const lastReview = sessions
     .filter((s) => s.role === "review" && s.lastReply)
@@ -276,6 +282,11 @@ function stateBlock(c: CoordinatorContext): string {
       : [
           `phase: ${c.phase}`,
           `brief and checks approved: ${c.approved ? "yes" : "no"}`,
+          ...(c.idle
+            ? [
+                `your starts and messages in a row that moved nothing: ${c.idle.unchanged}, which cost $${c.idle.costUsd.toFixed(2)}`,
+              ]
+            : []),
         ]),
     `spent: ${money(c.spentUsd, "unknown")}, budget: ${money(c.budgetUsd, "none")}`,
     `events with seq above ${c.cursor} are new since your last run`,

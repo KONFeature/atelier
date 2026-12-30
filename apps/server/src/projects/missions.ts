@@ -344,12 +344,7 @@ export function refuseSession(
       return "The mission is over, and only measured work is kept: say in your summary what is left to fix, and that the person can ask for it";
     }
   }
-  return role !== "review" &&
-    mission?.measure &&
-    !finished &&
-    sessions.length >= PROJECT_LIMITS.sessions - 1
-    ? `The project has had ${sessions.length} sessions, and the last one it can have is kept for the review at the end of the mission: message one of them instead`
-    : undefined;
+  return undefined;
 }
 
 /** Why the coordinator can't finish now, or undefined. */
@@ -461,7 +456,6 @@ function whyDropped(build?: ProjectSession): string {
 
 function whyOver(
   { mission, best, rounds }: MissionState,
-  sessions: number,
   budgetUsd: number | null,
   costUsd: number | null,
 ): string | undefined {
@@ -475,10 +469,6 @@ function whyOver(
     return "its target is reached";
   }
   if (roundsDone(rounds) >= maxAttempts) return "its last round is done";
-  // One is left for the review of a measured mission.
-  if (sessions >= PROJECT_LIMITS.sessions - (measure ? 1 : 0)) {
-    return `the project has used its ${PROJECT_LIMITS.sessions} sessions`;
-  }
   return measure &&
     budgetUsd !== null &&
     costUsd !== null &&
@@ -527,9 +517,8 @@ export class Missions {
       return quiet;
     }
     if (!mission || state.overAt !== undefined) return false;
-    const { sessions } = readRoster(project, this.deps);
     const costUsd = spent(project, tasks.snapshots({ projectId: project.id }));
-    const over = whyOver(state, sessions.length, project.budgetUsd, costUsd);
+    const over = whyOver(state, project.budgetUsd, costUsd);
     if (over) {
       if (quiet) this.end(project, state, over);
       return quiet;

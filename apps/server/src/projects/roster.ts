@@ -341,6 +341,65 @@ export function unchangedSends(projects: ProjectStore, projectId: string) {
   return { count, costUsd: count ? cost - from : 0 };
 }
 
+/** The coordinator's starts and messages since something last moved in a
+ * planned project, and what the turns since cost. */
+export function idleSends(projects: ProjectStore, projectId: string) {
+  let count = 0;
+  let costUsd = 0;
+  const roles = new Map<string, unknown>();
+  const works = new Map<string, unknown>();
+  const costs = new Map<string, number>();
+  const reported = new Set<string>();
+  /** Work was given up: changing it again is no progress until a merge. */
+  let stuck = false;
+  const events = projects.eventsOf(projectId, {
+    kinds: [
+      "message",
+      "decision",
+      "approved",
+      "session_started",
+      "session_ended",
+      "integration",
+      "attempt_result",
+    ],
+  });
+  for (const { kind, actor, taskId, data } of events) {
+    let moved =
+      actor.kind === "user" ||
+      (kind === "integration" && data.state === "merged" && !data.unchanged) ||
+      (kind === "attempt_result" && data.outcome === "kept");
+    if (moved) stuck = false;
+    else if (kind === "integration" && data.givenUp) {
+      stuck ||= data.state !== "dropped";
+    }
+    if (kind === "session_started" && taskId) {
+      roles.set(taskId, data.role);
+      works.set(taskId, data.work);
+    } else if (kind === "message" && actor.kind === "coordinator") {
+      if (taskId && !data.report) count++;
+    } else if (kind === "session_ended" && actor.kind === "agent" && taskId) {
+      const cost = Number(data.costUsd ?? costs.get(taskId) ?? 0);
+      costUsd += cost - (costs.get(taskId) ?? 0);
+      costs.set(taskId, cost);
+      if (roles.get(taskId) === "build") {
+        // Work that couldn't be read may have advanced.
+        moved =
+          !stuck &&
+          (data.work === undefined || data.work !== works.get(taskId));
+        works.set(taskId, data.work ?? works.get(taskId));
+      } else if (roles.get(taskId) === "explore" && data.state === "idle") {
+        moved = !reported.has(taskId);
+        reported.add(taskId);
+      }
+    }
+    if (moved) {
+      count = 0;
+      costUsd = 0;
+    }
+  }
+  return { count, costUsd: count ? costUsd : 0 };
+}
+
 /** What a person wrote in an event, without what an agent put before them. */
 function ownWords({ data }: ProjectEvent): string[] {
   const answer = data.answer as InboxAnswer | undefined;

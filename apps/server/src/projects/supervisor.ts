@@ -253,6 +253,7 @@ export class Supervisor {
     const current = tasks.snapshot(taskId) ?? task;
     inbox.sync(current, fresh, work);
     if (follows) this.coordinated.followSolo(fresh, current);
+    this.coordinated.followHung(fresh, [current]);
     const { state, turnCount, costUsd, queuedMessages } = current;
     this.announce(project, [
       state,

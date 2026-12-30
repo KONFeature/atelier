@@ -15,11 +15,8 @@ export const PROJECT_LIMITS = {
   /** Besides the one the project was launched on. */
   otherRepos: 7,
   parallelSessions: 3,
-  /** Over the life of a project. */
-  sessions: 50,
   /** Shortest time between two runs of a mission. */
   missionMinMinutes: 15,
-  /** Below `sessions`: each round of a measured mission has a build session. */
   missionMaxAttempts: 40,
 } as const;
 

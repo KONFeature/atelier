@@ -29,6 +29,7 @@ import type { InboxItem, InboxStore, NewItem } from "./inbox.store.ts";
 import { branchName, type Integration } from "./integration.ts";
 import {
   briefItem,
+  brokenChecksId,
   commandList,
   isBrief,
   lostKey,
@@ -60,6 +61,8 @@ import {
   changedRepos,
   checksOf,
   hasPassed,
+  type IntegrationRecord,
+  idleSends,
   isSettled,
   neverStartedKey,
   ofRepo,
@@ -83,12 +86,22 @@ import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
 
 const COORDINATOR = { kind: "coordinator" } as const;
+/** Said in the result, next to work it goes without. */
+const WHY_LEFT_OUT: Partial<Record<string, string>> = {
+  conflict: "conflicts with the project branch",
+  check_failed: "its checks fail",
+  environment: "the checks couldn't run",
+  uncommitted: "it isn't committed",
+};
 const TEXT_CHARS = 50_000;
 const LABEL_CHARS = 200;
 const MAX_OPTIONS = 10;
 const MAX_GAP_LINES = 10;
 /** Messages in a row without any change to the work. */
 const MAX_UNCHANGED = 10;
+/** Sessions started and messages sent in a row without anything moving, in a
+ * planned project. */
+const MAX_IDLE = 20;
 
 export interface ActionsDeps {
   tasks: ProjectTasks;
@@ -216,6 +229,14 @@ export function createActions(
     if (refused) throw new ConflictError(refused);
   }
 
+  function assertMoving(): void {
+    if (idleSends(projects, projectId).count >= MAX_IDLE) {
+      throw new ConflictError(
+        `Your last ${MAX_IDLE} starts and messages moved nothing: no build changed its work, nothing was merged and the person said nothing. Ask the person with ask_human, or call finish`,
+      );
+    }
+  }
+
   function sessionOf({ sessions }: Roster, id: string): ProjectSession {
     const session = sessions.find((s) => s.taskId === id);
     if (!session) throw new NotFoundError("Session", id.slice(0, 100));
@@ -270,11 +291,7 @@ export function createActions(
       if (!["explore", "build", "review"].includes(role)) {
         throw new ValidationError("The role is explore, build or review");
       }
-      if (roster.sessions.length >= PROJECT_LIMITS.sessions) {
-        throw new ConflictError(
-          `The project has had ${PROJECT_LIMITS.sessions} sessions, the most it can have: message one of them instead`,
-        );
-      }
+      assertMoving();
       assertRoom(project, roster);
       if (role !== "explore" && !project.approvedAt) {
         throw new ConflictError(
@@ -337,6 +354,7 @@ export function createActions(
       const session = sessionOf(roster, sessionId);
       allow(refuseMessage(mission, session));
       if (project.mode === "solo") assertGoesOn(project, session);
+      else assertMoving();
       // It can only wake a reviewer for a person's message, in our words.
       const reviewer = session.role === "review";
       const message = reviewer
@@ -753,13 +771,16 @@ export function createActions(
       if (unchecked.length > 0) {
         // A word from a person is worth another try.
         const person = lastStart(projects, projectId);
+        // Checks that couldn't run are tried again until the person is told.
+        const told = inboxStore.get(brokenChecksId(projectId, person));
         for (const [url, head] of unchecked) {
           const failed = repoOf(roster, url).checkRuns.find(
             (run) =>
               run.reason === "requested" &&
               run.seq > person &&
-              (run.error !== undefined ||
-                (run.head === head && ranBeside(run, together, url))) &&
+              (run.error !== undefined
+                ? told !== undefined
+                : run.head === head && ranBeside(run, together, url)) &&
               sameCommands(run, runCommands(all, url)),
           );
           if (!failed) continue;
@@ -787,7 +808,7 @@ export function createActions(
         ended = true;
         done(project);
         return {
-          text: "The project branch changed since its checks passed. They run now, and you are run again with the result.",
+          text: "The checks of the project branch run now, and you are run again with the result.",
           ends: true,
         };
       }
@@ -805,15 +826,25 @@ export function createActions(
       // What the coordinator dropped, it replaced or explains itself.
       const { round } = mission;
       const own = roster.sessions.filter((s) => !round || s.seq > round.seq);
-      const leftOut = own.filter((s) => {
-        const last = s.integrations.at(-1);
-        // A measured round says itself what it dropped.
-        return (
-          last?.givenUp &&
-          last.state !== "dropped" &&
-          last.round === undefined &&
-          !s.integrations.every((i) => i.empty)
-        );
+      const leftOut = own.flatMap((s) => {
+        // Given up since its last merge, even if stopped since. A measured
+        // round says itself what it dropped.
+        let lost: IntegrationRecord | undefined;
+        for (const i of s.integrations) {
+          if (i.state === "merged") lost = undefined;
+          else if (
+            i.givenUp &&
+            i.state !== "dropped" &&
+            i.round === undefined
+          ) {
+            lost = i;
+          }
+        }
+        if (!lost || s.integrations.every((i) => i.empty)) return [];
+        const name = all.others
+          ? `${s.title} (${repoName(project, roster, s.repo)})`
+          : s.title;
+        return [`${name}: ${WHY_LEFT_OUT[lost.state]}`];
       });
       const foreignTests = [
         ...new Set(
@@ -847,9 +878,7 @@ export function createActions(
               ]
             : []),
           ...(leftOut.length > 0
-            ? [
-                `**Work left out:** ${leftOut.map((s) => (all.others ? `${s.title} (${repoName(project, roster, s.repo)})` : s.title)).join(", ")}`,
-              ]
+            ? [`**Work left out:** ${leftOut.join("; ")}`]
             : []),
         ].join("\n\n"),
         details: {

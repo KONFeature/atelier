@@ -36,6 +36,9 @@ export interface CoordinatorContext {
     unchanged: number;
     costUsd: number;
   };
+  /** A planned project: your starts and messages in a row since anything
+   * moved, and what the turns since cost. */
+  idle?: { unchanged: number; costUsd: number };
   /** What the person asked for. */
   prompt: string;
   brief: string;
@@ -89,6 +92,8 @@ interface CoordinatorSession {
   integration?: string;
   /** Untrusted agent text: its last report. */
   lastReply: string;
+  /** It works or its work isn't merged: shown however old it is. */
+  inPlay?: boolean;
 }
 
 /** `text` goes to the model. A refusal is thrown, and its message goes too. */

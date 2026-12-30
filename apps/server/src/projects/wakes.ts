@@ -32,7 +32,9 @@ import { isRecovering } from "./restarts.ts";
 import {
   changedRepos,
   checksOf,
+  idleSends,
   integrationView,
+  isSettled,
   pullsOf,
   type Roster,
   readRoster,
@@ -40,14 +42,13 @@ import {
   reposOf,
   unchangedSends,
 } from "./roster.ts";
-import { spent } from "./status.ts";
+import { isBusy, spent } from "./status.ts";
 
 const log = createChildLogger("coordinator-wakes");
 
-/** Runs in a row without a word from a person or a new round. */
+/** Runs in a row without a word from a person or a new round, when a budget
+ * can't see what they cost. */
 const MAX_RUNS = 40;
-/** The same, in a round with one build session. */
-const MAX_ROUND_RUNS = 10;
 const MAX_ERRORS = 3;
 const RETRY_MS = 30_000;
 const CONTEXT_EVENTS = 400;
@@ -75,13 +76,13 @@ export interface WakesDeps {
 /** A quick task's coordinator hears only of turns ending: what a person says
  * goes to the session. */
 const endsGoTurn = ({ kind, data }: ProjectEvent) =>
-  kind === "session_ended" && data.wake === true;
+  data.alert === true || (kind === "session_ended" && data.wake === true);
 
 /** Whether the coordinator has to hear of it. */
 function wakes(event: ProjectEvent): boolean {
   const { kind, actor, taskId, data } = event;
   if (actor.kind === "coordinator") return false;
-  if (startsWork(event)) return true;
+  if (data.alert === true || startsWork(event)) return true;
   // Code follows both: a mission that was set, and what became of its rounds.
   if (data.mission !== undefined || data.round !== undefined) return false;
   // The merge of a build wakes it, with more to say.
@@ -181,19 +182,12 @@ export class Wakes {
     return runs >= this.maxRuns(project);
   }
 
-  private maxRuns({ id, mode, budgetUsd }: Project): number {
-    if (mode === "solo") {
-      // A quick task stops on work that no longer changes, not on a count,
-      // unless its budget can't see what the runs cost.
-      const last = this.deps.projects
-        .eventsOf(id, { kinds: ["attempt"] })
-        .at(-1);
-      return budgetUsd !== null && last?.data.costUsd === null
-        ? MAX_RUNS
-        : Number.POSITIVE_INFINITY;
-    }
-    const { round } = readMission(id, this.deps.projects);
-    return round?.mission.measure ? MAX_ROUND_RUNS : MAX_RUNS;
+  /** No count of runs stops it, unless its budget can't see what they cost. */
+  private maxRuns({ id, budgetUsd }: Project): number {
+    const last = this.deps.projects.eventsOf(id, { kinds: ["attempt"] }).at(-1);
+    return budgetUsd !== null && last?.data.costUsd === null
+      ? MAX_RUNS
+      : Number.POSITIVE_INFINITY;
   }
 
   abort(projectId: string): void {
@@ -342,9 +336,13 @@ export class Wakes {
     const { sessions, checkouts } = roster;
     const mission = missionContext(readMission(id, projects));
     const loop = project.mode === "solo" && unchangedSends(projects, id);
+    const idle = project.mode !== "solo" && idleSends(projects, id);
     return {
       ...(loop && {
         go: { unchanged: loop.count, costUsd: loop.costUsd },
+      }),
+      ...(idle && {
+        idle: { unchanged: idle.count, costUsd: idle.costUsd },
       }),
       prompt: project.prompt,
       brief: project.brief,
@@ -374,6 +372,11 @@ export class Wakes {
                 : integration,
           }),
           lastReply: s.task?.lastReply ?? s.error ?? "",
+          inPlay:
+            s.pending ||
+            isBusy(s) ||
+            (s.task?.queuedMessages ?? 0) > 0 ||
+            (s.role === "build" && !isSettled(s)),
         };
       }),
       waitingOn: inboxStore
@@ -390,8 +393,8 @@ export class Wakes {
       id: `itm_${project.id}_runs_${person}`,
       kind: "failure",
       dedupeKey: `runs:${project.id}`,
-      title: `Still going: ${project.title}`,
-      body: `The coordinator ran ${runs} times without a word from you, so it stopped. Answer to let it go on, or tell it what to change.`,
+      title: `Cost unknown: ${project.title}`,
+      body: `The coordinator ran ${runs} times without a word from you. What its runs cost is unknown, so your budget can't hold them, and it stopped. Answer to let it go on, or tell it what to change.`,
     });
     if (transaction(() => this.deps.inboxStore.put(item)) === "created") {
       this.deps.inbox.announce(item);

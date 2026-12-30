@@ -852,6 +852,10 @@ export class AgentTaskService implements ProjectTasks {
           },
         }),
       ...(stored.result && { result: stored.result }),
+      ...(state === "running" &&
+        stored.pendingTurn?.command && {
+          command: stored.pendingTurn.command.text,
+        }),
       queuedMessages: this.deps.store.queuedMessages(stored.id).length,
       ...(stored.held && { held: true }),
       costUsd: stored.costUsd ?? null,

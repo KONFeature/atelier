@@ -41,6 +41,13 @@ import { Workshop } from "./workshop.ts";
 
 const SUPERVISOR = { kind: "supervisor" } as const;
 const SILENCE_MS = 15 * 60_000;
+/** When the coordinator is woken for the 4th time: the person hears of it. */
+const HUNG_MS = 15 * SILENCE_MS;
+/** Running, and nothing from its agent for a while. */
+const silentFor = (task: TaskSnapshot, now: number) => {
+  const ms = now - Date.parse(task.lastActivityAt);
+  return task.state === "running" && ms >= SILENCE_MS ? ms : 0;
+};
 /** The events in which a person says something. */
 const SPOKEN: ProjectEvent["kind"][] = ["message", "decision", "approved"];
 
@@ -60,6 +67,8 @@ export class CoordinatedProjects {
   private readonly missions: Missions;
   private readonly now: () => number;
   private readonly startedAt: number;
+  /** By project whose builders' work is being read, what stops the wait. */
+  private readonly hashing = new Map<string, () => void>();
 
   constructor(
     private readonly deps: CoordinatedDeps,
@@ -91,7 +100,9 @@ export class CoordinatedProjects {
   /** Whether something other than a session is at work. */
   isWorking(projectId: string): boolean {
     return (
-      this.workshop.isWorking(projectId) || this.wakes.isRunning(projectId)
+      this.hashing.has(projectId) ||
+      this.workshop.isWorking(projectId) ||
+      this.wakes.isRunning(projectId)
     );
   }
 
@@ -156,21 +167,25 @@ export class CoordinatedProjects {
     if (!project) return;
     const over = isOverBudget(project, tasks.snapshots({ projectId: id }));
     if (project.lifecycle !== "active" || over) this.wakes.abort(id);
-    // A turn under way ends with another wake. One that was cancelled waits
-    // for the person.
+    // A turn under way ends with another wake, unless it is silent. One that
+    // was cancelled waits for the person.
     else if (
       inOrg(project.orgId, project.ownerId) &&
-      !isBusy(task) &&
       task.state !== "cancelled" &&
       !deliveries.isPending(task.taskId)
     ) {
-      this.wakes.kick(project);
+      this.followSilence(project, [task]);
+      if (!isBusy(task) || silentFor(task, this.now())) {
+        this.wakes.kick(project);
+      }
     }
   }
 
-  /** End the coordinator's run. A merge under way ends by itself. */
+  /** End the coordinator's run, and don't make a person wait for a hash. A
+   * merge under way ends by itself. */
   abort(projectId: string): void {
     this.wakes.abort(projectId);
+    this.hashing.get(projectId)?.();
   }
 
   integrationOf(projectId: string, session: ProjectSession) {
@@ -246,12 +261,30 @@ export class CoordinatedProjects {
     for (const { taskId } of tasks.snapshots({ projectId: id })) {
       await reportRestart(this.deps, id, taskId);
     }
+    const read =
+      running && !over ? await this.buildersWork(project) : undefined;
+    if (!projects.get(id)) return;
     const snapshots = tasks.snapshots({ projectId: id });
-    for (const task of snapshots) inbox.sync(task, project);
-    this.followSilence(project, snapshots);
+    // A builder that ended during the read is told with its work, next step.
+    const late = snapshots.filter(
+      (t) =>
+        read &&
+        projects.get(id)?.lifecycle === "active" &&
+        this.isUntoldBuild(t) &&
+        !read.seen.has(endedKey(t)),
+    );
+    for (const task of snapshots) {
+      if (late.includes(task)) continue;
+      inbox.sync(task, project, read?.works.get(endedKey(task)));
+    }
     // Stop, a deletion or an answer may have come during the cancels.
     const current = projects.get(id);
     if (!current) return;
+    this.followHung(current, snapshots);
+    if (late.length > 0) {
+      void this.shared.wake(id);
+      return;
+    }
     const isMember = inOrg(current.orgId, ownerId);
     // Nobody would hear that its rounds have stopped.
     if (
@@ -265,6 +298,7 @@ export class CoordinatedProjects {
     }
     const mayWork = current.lifecycle === "active" && !over && isMember;
     if (mayWork) {
+      this.followSilence(current, snapshots);
       this.workshop.kick(current);
       this.wakes.kick(current);
     }
@@ -281,6 +315,46 @@ export class CoordinatedProjects {
       ]),
     ]);
     if (mayWork) await this.followPullRequest(current);
+  }
+
+  private isUntoldBuild(task: TaskSnapshot): boolean {
+    return (
+      task.role === "build" &&
+      task.turnCount > 0 &&
+      !isBusy(task) &&
+      !this.deps.projects.hasEvent(endedKey(task))
+    );
+  }
+
+  /** What the worktree of each builder holds, for the turns about to be told
+   * as ended; by their key, with those looked at. */
+  private async buildersWork(project: Project) {
+    const { tasks, integration, sandboxes } = this.deps;
+    const { id } = project;
+    const works = new Map<string, string>();
+    const ended = tasks
+      .snapshots({ projectId: id })
+      .filter((t) => this.isUntoldBuild(t));
+    const unread = ended.filter(
+      (t) =>
+        !isRecovering(this.deps, project, t) &&
+        sandboxes.isRunning(t.sandboxId),
+    );
+    if (unread.length > 0) {
+      const stopped = new Promise<void>((stop) => this.hashing.set(id, stop));
+      const reads = unread.map(async (task) => {
+        const { sandboxId, cwd: repoDir } = task;
+        const repo = { sandboxId, projectId: id, repoDir };
+        const read = await integration.workHash(repo);
+        if (read.outcome === "ready") works.set(endedKey(task), read.hash);
+      });
+      try {
+        await Promise.race([Promise.all(reads), stopped]);
+      } finally {
+        this.hashing.delete(id);
+      }
+    }
+    return { works, seen: new Set(ended.map(endedKey)) };
   }
 
   /** Whether the budget is spent; the person is asked each time they set it. */
@@ -318,33 +392,60 @@ export class CoordinatedProjects {
     return true;
   }
 
-  /** Nothing is cancelled: a long command is silent too. */
-  private followSilence(project: Project, tasks: TaskSnapshot[]): void {
-    const { inbox, inboxStore } = this.deps;
-    const silent = tasks.filter(
-      (t) =>
-        t.state === "running" &&
-        this.now() - Date.parse(t.lastActivityAt) >= SILENCE_MS,
-    );
-    const keyOf = (t: TaskSnapshot) => `silence:${t.taskId}`;
+  /** A silence that lasted is the person's too, once, whatever the coordinator
+   * did about it. The item goes when the session speaks or ends. */
+  followHung(project: Project, tasks: TaskSnapshot[]): void {
+    const { inbox, inboxStore, inOrg } = this.deps;
+    const hung = tasks.filter((t) => silentFor(t, this.now()) >= HUNG_MS);
+    const keys = new Set(hung.map((t) => `silence:${t.taskId}`));
     this.close(
       project,
-      (item) =>
-        item.dedupeKey.startsWith("silence:") &&
-        !silent.some((t) => keyOf(t) === item.dedupeKey),
+      ({ dedupeKey }) =>
+        dedupeKey.startsWith("silence:") && !keys.has(dedupeKey),
     );
-    for (const task of silent) {
+    if (project.lifecycle !== "active") return;
+    if (!inOrg(project.orgId, project.ownerId)) return;
+    const solo = project.mode === "solo";
+    for (const { taskId, title, lastActivityAt } of hung) {
       const item = projectItem(project, {
-        id: `itm_${task.taskId}_${Date.parse(task.lastActivityAt)}_silence`,
+        id: `itm_${taskId}_silence_${Date.parse(lastActivityAt)}`,
         kind: "failure",
-        dedupeKey: keyOf(task),
-        title: `Silent for 15 minutes: ${task.title}`,
-        body: "This session is still running but has said nothing for 15 minutes. It may be on a long command, or stuck. Answer to tell the coordinator what to do.",
-        details: { why: "silent" },
+        dedupeKey: `silence:${taskId}`,
+        title: `Nothing is happening: ${title}`,
+        body: `This session is still running but has said nothing for almost 4 hours. It may be stuck on a command. ${
+          solo
+            ? "Open the session to stop it, or write to it."
+            : "Answer to tell the coordinator what to do."
+        }`,
       });
-      if (transaction(() => inboxStore.put(item)) === "created") {
-        inbox.announce(item);
+      // A quick task's answer goes to the session, the other's to it all.
+      const own = solo ? { ...item, taskId } : item;
+      if (transaction(() => inboxStore.put(own)) === "created") {
+        inbox.announce(own);
       }
+    }
+  }
+
+  /** Tells the coordinator: after 15 minutes of one silence,
+   * then after 30 more, 60 more and so on. Nothing is cancelled: a long command
+   * is silent too. */
+  private followSilence(project: Project, tasks: TaskSnapshot[]): void {
+    for (const task of tasks) {
+      const silent = silentFor(task, this.now());
+      if (!silent) continue;
+      const { taskId, lastActivityAt, command } = task;
+      const nth = Math.floor(Math.log2(silent / SILENCE_MS + 1));
+      this.deps.projects.addEvent(project.id, {
+        kind: "message",
+        actor: SUPERVISOR,
+        taskId,
+        data: {
+          alert: true,
+          text: `This session is still running but has said nothing since ${lastActivityAt}. A long command is silent too.`,
+          ...(command && { runningCommand: command }),
+        },
+        key: `silence:${taskId}:${Date.parse(lastActivityAt)}:${nth}`,
+      });
     }
   }
 

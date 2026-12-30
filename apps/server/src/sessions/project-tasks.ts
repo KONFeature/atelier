@@ -55,6 +55,9 @@ export interface TaskSnapshot {
   /** With `failed`: the machine cut the turn short. */
   interrupted?: Interruption;
   result?: TaskResult;
+  /** With `running`: the command under way, when known. Untrusted agent text,
+   * one line. */
+  command?: string;
   /** Messages the agent hasn't got yet. */
   queuedMessages: number;
   /** Stopped: they wait for a new one. */

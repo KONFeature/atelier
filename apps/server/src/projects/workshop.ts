@@ -10,8 +10,8 @@ import type { ProjectTasks } from "../sessions/index.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
-import { type InboxService, turnItemId } from "./inbox.service.ts";
-import type { InboxStore, NewItem } from "./inbox.store.ts";
+import type { InboxService } from "./inbox.service.ts";
+import type { InboxStore } from "./inbox.store.ts";
 import {
   branchName,
   type EnvironmentFailure,
@@ -76,6 +76,7 @@ import {
   reposOf,
   runCommands,
   sameChecks,
+  sameCommands,
   startedKey,
   wordsSinceBrief,
 } from "./roster.ts";
@@ -88,7 +89,7 @@ const SUPERVISOR = { kind: "supervisor" } as const;
 /** Before it is given up: a start, a check run or a merge the sandbox failed. */
 const ATTEMPTS = 3;
 const RETRY_MS = 15_000;
-/** A session's work comes back to it twice; then a person looks. */
+/** A session's work comes back to it twice; then the coordinator decides. */
 const MERGE_FAILURES = 3;
 
 export interface WorkshopDeps {
@@ -526,6 +527,10 @@ export class Workshop {
           )
         : undefined;
       if (prepared?.outcome === "environment") return prepared;
+      // What it changes is told apart from what it started with.
+      const work =
+        prepared &&
+        (await integration.workHash({ ...repo, repoDir: prepared.worktree }));
       await exclusive(id, async () => {
         // All of it may have changed during the setup.
         const current = projects.get(id);
@@ -558,7 +563,11 @@ export class Workshop {
           kind: "session_started",
           actor: SUPERVISOR,
           taskId,
-          data: { title, role },
+          data: {
+            title,
+            role,
+            ...(work?.outcome === "ready" && { work: work.hash }),
+          },
           key: startedKey(taskId),
         });
       });
@@ -672,7 +681,12 @@ export class Workshop {
     const { changed, created } = transaction(() => {
       const current = projects.get(id);
       if (!current) return {};
-      const others = [...readRoster(current, this.deps).repos]
+      const { repos } = readRoster(current, this.deps);
+      const previous = repos
+        .get(url)
+        ?.checkRuns.filter((r) => r.reason === reason)
+        .at(-1);
+      const others = [...repos]
         .filter(([repo]) => repo !== url)
         .map(([, state]) => state);
       const checksFollow =
@@ -684,6 +698,12 @@ export class Workshop {
       });
       if (error && reason === "requested") {
         const person = lastStart(projects, id);
+        // The first time it is the coordinator's, with the error.
+        const again =
+          previous?.error !== undefined &&
+          previous.seq > person &&
+          sameCommands(previous, commands);
+        if (!again) return {};
         // One item tells of all the repos.
         const before = others.flatMap(({ checkRuns }) => {
           const last = checkRuns.filter((r) => r.reason === reason).at(-1);
@@ -695,7 +715,7 @@ export class Workshop {
           kind: "failure",
           dedupeKey: `checks:${id}`,
           title: `The checks can't run: ${current.title}`,
-          body: `The work can't be finished without them. Answer to try again.\n\n${commandList(errors)}`,
+          body: `The work can't be finished without them, and they still couldn't run when tried again. Answer to try again.\n\n${commandList(errors)}`,
         });
         const was = inboxStore.put(item);
         return was === "created" ? { created: item } : { changed: item };
@@ -820,23 +840,16 @@ export class Workshop {
   ): void {
     const mission = readMission(projectId, this.deps.projects);
     const gate = session.repo ? undefined : gateOf(mission);
-    const what = `Could not merge "${session.title}".`;
-    const error = `${step}: ${detail}`;
     const givenUp = this.failed(`merge:${session.taskId}`);
-    this.record(
-      projectId,
-      session,
-      {
-        state: "environment",
-        turn,
-        ...(givenUp && {
-          givenUp,
-          ...(gate && { round: mission.round?.number }),
-        }),
-        text: `${what} ${error}`,
-      },
-      givenUp ? { problem: `${what}\n\n${commandList([error])}` } : {},
-    );
+    this.record(projectId, session, {
+      state: "environment",
+      turn,
+      ...(givenUp && {
+        givenUp,
+        ...(gate && { round: mission.round?.number }),
+      }),
+      text: `Could not merge "${session.title}". ${step}: ${detail}`,
+    });
   }
 
   private async merge(
@@ -962,13 +975,7 @@ export class Workshop {
             text,
           },
           givenUp
-            ? gate
-              ? {}
-              : {
-                  problem: conflict
-                    ? text
-                    : `${text}\n\n${commandList([result.output])}`,
-                }
+            ? {}
             : {
                 message: conflict
                   ? conflictMessage(project.id, result.files)
@@ -1014,14 +1021,14 @@ export class Workshop {
     }
   }
 
-  /** The outcome, with what goes back to the session or to the person. */
+  /** The outcome, with what goes back to the session. */
   private record(
     projectId: string,
-    { taskId, title, repo }: ProjectSession,
+    { taskId, repo }: ProjectSession,
     data: IntegrationRecord,
-    { message, problem }: { message?: string; problem?: string } = {},
+    { message }: { message?: string } = {},
   ): void {
-    const { projects, tasks, inbox, inboxStore, deliveries, hints } = this.deps;
+    const { projects, tasks, deliveries, hints } = this.deps;
     const id = `message:merge_${taskId}_${data.turn}`;
     const done = transaction(() => {
       const project = projects.get(projectId);
@@ -1055,27 +1062,10 @@ export class Workshop {
           key: id,
         });
       }
-      const item: NewItem | undefined = problem
-        ? {
-            id: turnItemId(task, "failure"),
-            orgId: project.orgId,
-            ownerId: project.ownerId,
-            projectId,
-            taskId,
-            questionId: null,
-            kind: "failure",
-            dedupeKey: `failure:${taskId}`,
-            title: `Not merged: ${title}${repo || checksOf(project).others ? ` (${repoName(project, roster, repo)})` : ""}`,
-            body: problem,
-            details: {},
-          }
-        : undefined;
-      const created = item && inboxStore.put(item) === "created";
-      return { project, item: created ? item : undefined };
+      return { project };
     });
     if (!done) return;
     hints.emit("projects", done.project);
-    if (done.item) inbox.announce(done.item);
     if (message) {
       void deliveries.send({
         id,

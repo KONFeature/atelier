@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { InboxAnswer } from "@atelier/spec";
 import type { ProjectsContainer } from "./container.ts";
+import { buildContext } from "./coordinator/context.ts";
 import type {
   CoordinatorActions,
   CoordinatorContext,
@@ -871,10 +872,12 @@ describe("nobody is left waiting", () => {
     h.integration.checkProjectBranch = async () =>
       ({ outcome: "environment", step: "setup", detail: "no" }) as never;
     await run(id, (a) => a.finish({ summary: "x" }).then());
-    script.push((a) =>
-      a.startSession({ role: "build", title: "Fix", prompt: "x" }).then(),
+    script.push(
+      (a) => a.finish({ summary: "x" }).then(),
+      (a) =>
+        a.startSession({ role: "build", title: "Fix", prompt: "x" }).then(),
     );
-    await later(5, 4);
+    await later(5, 8);
     expect(asked().map((i) => i.dedupeKey)).toContain(`checks:${id}`);
     h.integration.checkProjectBranch = checkProjectBranch;
     script.push((a) => a.finish({ summary: "done" }).then());
@@ -998,22 +1001,23 @@ describe("merges", () => {
     expect(merges.map((c) => c[6])).toEqual(["1", "1", "2"]);
   });
 
-  test("a third failure is the person's, and the others go on", async () => {
+  test("a third failure is the coordinator's, and the others go on", async () => {
     const { id, builders } = await building(2);
     const [one, two] = builders;
     const conflict = { outcome: "conflict" as const, files: ["a"] };
     h.integration.merges.push(conflict, conflict, conflict);
     for (let i = 0; i < 3; i++) await endTurn(one);
-    const [item] = server.inbox.open();
-    expect(item).toMatchObject({ kind: "failure", taskId: one });
+    expect(asked()).toEqual([]);
+    expect(contexts.at(-1)?.events.map((e) => e.data.text)).toContain(
+      '"B1" conflicts in: a',
+    );
     expect(h.tasks.delivered).toHaveLength(2);
     await endTurn(two);
     expect(integrations(id)).toEqual([undefined, "conflict", "merged"]);
-    // An answer goes to the session, which is then merged like any other.
-    if (!item) throw new Error("no item");
-    const text = { kind: "message" as const, text: "keep both" };
-    server.inbox.answer(item, { revision: 1, answer: text }, "owner");
-    await settled();
+    // Messaged again, it is merged like any other.
+    await run(id, (a) =>
+      a.messageSession({ sessionId: one, text: "keep both" }).then(),
+    );
     await endTurn(one);
     expect(integrations(id)).toEqual([undefined, "merged", "merged"]);
   });
@@ -1033,7 +1037,9 @@ describe("merges", () => {
     expect(detail(id).sessions[1]?.givenUp).toBe(true);
     expect(asked()).toEqual([]);
     await run(id, (a) => a.finish({ summary: "ok" }).then());
-    expect(asked()[0]?.body).toContain("**Work left out:** B1");
+    expect(asked()[0]?.body).toContain(
+      "**Work left out:** B1: it isn't committed",
+    );
   });
 
   test("a builder with nothing to write leaves no work out", async () => {
@@ -1074,7 +1080,7 @@ describe("merges", () => {
     expect(h.tasks.delivered).toHaveLength(1);
   });
 
-  test("a sandbox that fails is tried three times, then the person is told", async () => {
+  test("a sandbox that fails is tried three times, then the coordinator is told", async () => {
     const { id, builders } = await building(1);
     const broken = {
       outcome: "environment" as const,
@@ -1089,12 +1095,10 @@ describe("merges", () => {
       await server.supervisor.tick();
       await settled();
     }
-    expect(server.inbox.open()).toMatchObject([
-      {
-        kind: "failure",
-        body: expect.stringContaining("    setup: disk full"),
-      },
-    ]);
+    expect(asked()).toEqual([]);
+    expect(contexts.at(-1)?.events.map((e) => e.data.text)).toContain(
+      'Could not merge "B1". setup: disk full',
+    );
     h.clock.now += 60 * 60_000;
     await server.supervisor.tick();
     await settled();
@@ -1257,17 +1261,22 @@ describe("runs", () => {
     expect(woken()).toHaveLength(4);
   });
 
-  test("40 runs without a person, and it asks", async () => {
-    const { id, explorer } = await plan();
+  test("40 runs of unknown cost under a budget, and it asks", async () => {
+    const { id, explorer } = await plan({ budgetUsd: 100 });
     const store = new ProjectStore();
     await endTurn(explorer);
     for (let i = 0; i < 39; i++) {
       store.addEvent(id, {
         kind: "attempt",
         actor: { kind: "coordinator" },
-        data: { outcome: "stopped" },
+        data: { outcome: "stopped", costUsd: null },
       });
     }
+    store.addEvent(id, {
+      kind: "attempt",
+      actor: { kind: "coordinator" },
+      data: { outcome: "stopped", costUsd: null },
+    });
     await set(explorer, { state: "running", turnCount: 2 });
     await endTurn(explorer);
     expect(woken()).toHaveLength(1);
@@ -1307,20 +1316,6 @@ describe("runs", () => {
     await settled();
     expect(asked()).toEqual([]);
     expect(contexts.length).toBeGreaterThan(runs);
-  });
-
-  test("a silent session is told to the person, until it speaks", async () => {
-    const { explorer } = await plan();
-    h.clock.now += 16 * 60_000;
-    await server.supervisor.tick();
-    await settled();
-    expect(server.inbox.open()).toMatchObject([
-      { dedupeKey: `silence:${explorer}` },
-    ]);
-    await set(explorer, {
-      lastActivityAt: new Date(h.clock.now).toISOString(),
-    });
-    expect(server.inbox.open()).toEqual([]);
   });
 
   test("a session's question reaches the person, and holds its merge", async () => {
@@ -1623,7 +1618,7 @@ describe("nothing is happening", () => {
       await endTurn(builders[1]);
       expect(merges()).toHaveLength(1);
       await later(5, 2);
-      expect(asked()).toMatchObject([{ title: "Not merged: B1" }]);
+      expect(asked()).toEqual([]);
       expect(merges()).toHaveLength(2);
     });
 
@@ -1653,7 +1648,7 @@ describe("nothing is happening", () => {
       await endTurn(builders[0]);
       await endTurn(builders[1]);
       await later(5, 3);
-      expect(asked()).toMatchObject([{ title: "Not merged: B1" }]);
+      expect(asked()).toEqual([]);
       expect(integrations(id).at(-1)).toBe("merged");
     });
 
@@ -1675,16 +1670,6 @@ describe("nothing is happening", () => {
     });
   });
 
-  test("a session silent twice in one turn is told twice", async () => {
-    const { explorer } = await plan();
-    await later(16);
-    const lastActivityAt = new Date(h.clock.now).toISOString();
-    await set(explorer, { lastActivityAt });
-    expect(server.inbox.open()).toEqual([]);
-    await later(16);
-    expect(asked()).toMatchObject([{ dedupeKey: `silence:${explorer}` }]);
-  });
-
   test("checks that failed for `finish` run again after a person's word", async () => {
     const { id, builders } = await building(1);
     await endTurn(builders[0]);
@@ -1699,7 +1684,7 @@ describe("nothing is happening", () => {
     expect(asked()).toMatchObject([{ kind: "result" }]);
   });
 
-  test("checks that can't run are the person's, once", async () => {
+  test("checks still broken after another try are the person's, once", async () => {
     const { id, builders } = await building(1);
     await endTurn(builders[0]);
     h.integration.head = 7;
@@ -1717,7 +1702,7 @@ describe("nothing is happening", () => {
     script.push(finish, finish, finish);
     server.projects.message(project(id), { text: "finish" }, "owner");
     await settled();
-    await later(5, 5);
+    await later(5, 8);
     expect(refused).toEqual([expect.stringContaining("no registry")]);
     const [item, ...others] = asked();
     expect(item).toMatchObject({ kind: "failure", dedupeKey: `checks:${id}` });
@@ -2111,23 +2096,22 @@ describe("hostile input", () => {
     expect(prompt).not.toContain("# Bill");
   });
 
-  test("the 51st session is refused", async () => {
+  test("a 60th session starts, and the context stays short", async () => {
     const { id, explorer } = await plan();
     await endTurn(explorer);
-    let started = 1;
-    const start = (a: CoordinatorActions) =>
-      a.startSession({ role: "explore", title: "E", prompt: "x" });
-    await run(id, async (a) => {
-      for (; started < 50; started++) {
-        const { text } = await start(a);
-        const sessionId = /tsk_\w+/.exec(text)?.[0] ?? "";
-        await a.stopSession({ sessionId });
-      }
-      return undefined;
-    });
-    expect(started).toBe(50);
-    expect(await refusal(id, start)).toContain("50 sessions");
-  });
+    for (let n = 2; n <= 60; n++) {
+      await run(id, (a) =>
+        a.startSession({ role: "explore", title: "E", prompt: "x" }).then(),
+      );
+      await endTurn(h.tasks.started.at(-1)?.taskId ?? "");
+    }
+    expect(h.tasks.started).toHaveLength(60);
+    const context = contexts.at(-1);
+    if (!context) throw new Error("no run");
+    expect(buildContext(context).state).toContain(
+      "40 older sessions are not shown.",
+    );
+  }, 30_000);
 });
 
 test("the coordinator's part of a first prompt is marked, code's isn't", () => {

@@ -270,7 +270,9 @@ test("checks that can't run in a repo end in an item that names it", async () =>
     throw new Error("no space");
   };
   await run((a) => a.finish({ summary: "Done" }));
-  for (let i = 0; i < 3; i++) await poll();
+  // The first time, only the coordinator hears of it; it asks again.
+  script.push((a) => a.finish({ summary: "Done" }));
+  for (let i = 0; i < 8; i++) await poll();
   const item = server.inbox.open().find((i) => i.dedupeKey === `checks:${id}`);
   expect(item?.body).toContain("The checks of a/api could not run");
   expect(item?.body).toContain("no space");
@@ -524,12 +526,13 @@ test("work that isn't merged is told with its repo", async () => {
   const conflict = { outcome: "conflict" as const, files: ["a.ts"] };
   h.integration.merges.push(conflict, conflict, conflict);
   for (let i = 0; i < 3; i++) await endTurn();
-  expect(server.inbox.open().map((i) => i.title)).toContain(
-    "Not merged: a/api (a/api)",
-  );
+  const given = detail().events.filter((e) => e.data.givenUp);
+  expect(given.map((e) => e.data.repo)).toEqual([API]);
   await finish();
   const item = server.inbox.open().find((i) => i.kind === "result");
-  expect(item?.body).toContain("**Work left out:** a/api (a/api)");
+  expect(item?.body).toContain(
+    "**Work left out:** a/api (a/api): conflicts with the project branch",
+  );
 });
 
 test("a name that fits two repos is refused, and both show their URL", async () => {

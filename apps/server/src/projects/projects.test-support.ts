@@ -47,8 +47,10 @@ class FakeTasks implements ProjectTasks {
   deliverError?: Error;
   readonly listeners = new Set<(taskId: string) => void>();
 
+  constructor(private readonly clock: { now: number }) {}
+
   add(task: Partial<TaskSnapshot> & { taskId: string }): TaskSnapshot {
-    const now = new Date().toISOString();
+    const now = new Date(this.clock.now).toISOString();
     const snapshot: TaskSnapshot = {
       ownerId: "owner",
       sandboxId: "sbx",
@@ -472,12 +474,12 @@ class FakeIntegration implements Integration {
 }
 
 export function createHarness(overrides: Partial<ProjectsDeps> = {}) {
-  const tasks = new FakeTasks();
+  const clock = { now: Date.now() };
+  const tasks = new FakeTasks(clock);
   const sandboxes = new FakeSandboxes();
   sandboxes.states.set("sbx", { kind: "ready" });
   const formerMembers = new Set<string>();
   const pushes: { userIds: string[]; payload: PushPayload }[] = [];
-  const clock = { now: Date.now() };
   const integration = new FakeIntegration();
   const deps: ProjectsDeps = {
     tasks,
