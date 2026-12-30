@@ -40,7 +40,13 @@ import {
   isResuming,
   MAX_RESTARTS,
 } from "./restarts.ts";
-import { pullsOf, storeStop, withdrawApproval } from "./roster.ts";
+import {
+  lastWork,
+  pullsOf,
+  startedKey,
+  storeStop,
+  withdrawApproval,
+} from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { assertCanWork, isBusy, isOverBudget, spent } from "./status.ts";
 
@@ -48,6 +54,8 @@ const log = createChildLogger("inbox");
 
 /** How long a turn's report waits for the coordinator. */
 const HOLD_MS = 5 * 60_000;
+/** How long a session's question does: its dialog waits five minutes. */
+const ASK_HOLD_MS = 60_000;
 
 /** The event holding what the coordinator told of one turn. */
 export function reportKey({
@@ -117,6 +125,8 @@ export interface InboxServiceDeps {
   isWorking: (projectId: string) => boolean;
   /** A quick task's coordinator runs, will, or has a message on its way. */
   isComing: (project: Project) => boolean;
+  /** A run of the coordinator's is under way or due. */
+  isDeciding: (project: Project) => boolean;
   /** It only has a count when a budget can't see what its runs cost. */
   isOutOfRuns: (project: Project) => boolean;
   /** Set when quick tasks have a coordinator. */
@@ -216,27 +226,37 @@ export class InboxService {
         tasks.withdrawQuestion(questionId);
       }
     }
-    const wanted: NewItem[] = questions.map((q) => ({
-      ...base,
-      id: `itm_${q.questionId}`,
-      questionId: q.questionId,
-      kind: "question",
-      dedupeKey: `question:${q.questionId}`,
-      title: titleOf(q.text, "Question"),
-      body: q.text,
-      details: { fields: q.fields },
-    }));
     // How a turn ended is for the coordinator, when there is one.
     const coordinated = project?.mode === "coordinated";
     /** A quick task whose coordinator sees each turn end first. */
     const follows =
       project?.mode === "solo" && this.deps.coordinator !== undefined;
+    /** It makes no item: what it found is for the coordinator. */
+    const explorer = follows && task.taskId !== projects.soloTaskId(project.id);
+    const held =
+      project && (coordinated || follows)
+        ? this.askCoordinator(project, questions)
+        : new Set<string>();
+    const wanted: NewItem[] = questions
+      .filter((q) => !held.has(q.questionId))
+      .map((q) => ({
+        ...base,
+        id: `itm_${q.questionId}`,
+        questionId: q.questionId,
+        kind: "question",
+        dedupeKey: `question:${q.questionId}`,
+        title: titleOf(q.text, "Question"),
+        body: q.text,
+        details: { fields: q.fields },
+      }));
     // Once told as ended, its coordinator has a restart like any failure.
     const resuming =
       !!project &&
       (follows ? isRecovering : isResuming)(this.deps, project, task);
     const raw =
-      coordinated || resuming ? undefined : this.turnItem(task, project);
+      coordinated || resuming || explorer
+        ? undefined
+        : this.turnItem(task, project);
     // A turn that ended to wait for an answer has nothing else to say, not
     // even once the answer is on its way: its item is stored closed.
     const asked = questions.some((q) => {
@@ -249,12 +269,17 @@ export class InboxService {
       const cut = task.interrupted;
       const usedUp = cut && cut.restarts > MAX_RESTARTS;
       // A turn that has its item already is old news: it wakes nobody.
-      const wake =
-        follows &&
-        raw &&
-        !asked &&
-        !inbox.get(turnItemId(task, "result")) &&
-        !inbox.get(turnItemId(task, "failure"));
+      const wake = explorer
+        ? task.state !== "cancelled"
+        : follows &&
+          raw &&
+          !asked &&
+          !inbox.get(turnItemId(task, "result")) &&
+          !inbox.get(turnItemId(task, "failure"));
+      const changed =
+        explorer &&
+        work !== undefined &&
+        this.changedUnder(project.id, task.taskId, work);
       projects.addEvent(project.id, {
         kind: "session_ended",
         actor: { kind: "agent", taskId: task.taskId },
@@ -263,6 +288,10 @@ export class InboxService {
           state: task.state,
           costUsd: task.costUsd,
           ...((follows || (coordinated && task.role === "build")) && { work }),
+          ...(changed && {
+            facts:
+              "Files in the checkout changed while this explorer ran, and the session wasn't working. An explorer should change none.",
+          }),
           ...(wake && { wake }),
           // The command is the agent's text: apart from Atelier's words.
           ...(usedUp && {
@@ -283,7 +312,7 @@ export class InboxService {
     const ended = follows && raw ? this.followed(task, project, raw) : raw;
     // A waiting brief shows the session's last report.
     const review =
-      follows && task.state === "idle" && task.turnCount > 0
+      follows && !explorer && task.state === "idle" && task.turnCount > 0
         ? openReview(inbox, project.id)
         : undefined;
     const brief =
@@ -304,7 +333,7 @@ export class InboxService {
       turnItemId(task, "failure"),
       turnItemId(task, "adopt"),
     ]);
-    const { stale, created, touched } = transaction(() => {
+    const { stale, news, touched } = transaction(() => {
       const stale = this.closeOpen(
         { taskId: task.taskId },
         // A silence isn't about how a turn ended: it is followed apart.
@@ -313,12 +342,17 @@ export class InboxService {
       if (silent && inbox.put(silent) === "created") {
         inbox.close(silent.id, "resolved");
       }
-      const outcomes = [...wanted, ...(brief ? [brief] : [])].map((item) => ({
-        item,
-        was: inbox.put(item),
-      }));
+      const outcomes = [...wanted, ...(brief ? [brief] : [])].map((item) => {
+        const had = inbox.get(item.id)?.details.fields;
+        const was = inbox.put(item);
+        // A decision added to what they already read is news.
+        const news =
+          was === "created" ||
+          (was === "updated" && !!item.details.fields && !had);
+        return { item, was, news };
+      });
       // The coordinator's answer is old news once the session works again.
-      if (follows && isBusy(task)) {
+      if (follows && !explorer && isBusy(task)) {
         stale.push(
           ...this.closeOpen({ projectId: project.id }, (item) =>
             item.dedupeKey.startsWith("answer:"),
@@ -327,14 +361,82 @@ export class InboxService {
       }
       return {
         stale,
-        created: outcomes.filter((o) => o.was === "created").map((o) => o.item),
+        news: outcomes.filter((o) => o.news).map((o) => o.item),
         touched: outcomes
           .filter((o) => o.was !== "unchanged")
           .map((o) => o.item),
       };
     });
     for (const item of [...stale, ...touched]) this.changed(item);
-    for (const item of created) this.push(item);
+    for (const item of news) this.push(item);
+  }
+
+  /** Whether an explorer's end finds other files than the last one told, with
+   * no turn of the first session since it started to account for them. */
+  private changedUnder(
+    projectId: string,
+    explorerId: string,
+    work: string,
+  ): boolean {
+    const { projects } = this.deps;
+    const firstId = projects.soloTaskId(projectId);
+    const started = projects.event(startedKey(explorerId));
+    const before = lastWork(projects, projectId)?.data.work;
+    const first = this.deps.tasks.snapshot(firstId);
+    return (
+      started !== undefined &&
+      before !== undefined &&
+      before !== work &&
+      // A turn not told yet is one it may have worked in.
+      !!first &&
+      projects.hasEvent(endedKey(first)) &&
+      !projects
+        .eventsOf(projectId, { kinds: ["session_ended"], after: started.seq })
+        .some((e) => e.taskId === firstId)
+    );
+  }
+
+  /** Tell the coordinator of the questions it may answer; returns those not
+   * shown to the person yet. Nothing is stored about the wait. */
+  private askCoordinator(
+    project: Project,
+    questions: ReturnType<ProjectTasks["openQuestions"]>,
+  ): Set<string> {
+    const { projects, inbox, tasks, inOrg, isDeciding } = this.deps;
+    const { now = Date.now, coordinator } = this.deps;
+    const held = new Set<string>();
+    const mayWork =
+      coordinator !== undefined &&
+      project.lifecycle === "active" &&
+      !(project.mode === "solo" && project.approvedAt) &&
+      inOrg(project.orgId, project.ownerId) &&
+      !isOverBudget(project, tasks.snapshots({ projectId: project.id }));
+    if (!mayWork) return held;
+    for (const q of questions) {
+      const { questionId, taskId, fields } = q;
+      const shown = inbox.get(`itm_${questionId}`);
+      if (!q.askHuman || q.status !== "holding" || shown) continue;
+      projects.addEvent(project.id, {
+        kind: "message",
+        actor: { kind: "supervisor" },
+        taskId,
+        data: {
+          alert: true,
+          questionId,
+          text: "This session stopped in the middle of its turn to ask a question.",
+          asked: {
+            question: q.text,
+            options: fields.flatMap(
+              (f) => f.options?.map((o) => o.value) ?? [],
+            ),
+          },
+        },
+        key: `asked:${questionId}`,
+      });
+      const recent = now() - Date.parse(q.askedAt) < ASK_HOLD_MS;
+      if (recent && isDeciding(project)) held.add(questionId);
+    }
+    return held;
   }
 
   /** Close the open items of a session that no longer exists. */
@@ -398,7 +500,7 @@ export class InboxService {
     const { state } = task;
     const details = {
       ...item.details,
-      costUsd: spent(project, [task]),
+      costUsd: spent(project, tasks.snapshots({ projectId: project.id })),
       ...((state === "failed" || state === "incomplete") && { ended: state }),
     };
     const turn = projects.event(endedKey(task));
@@ -727,9 +829,7 @@ export class InboxService {
       );
     }
     const brief = projects.eventsOf(projectId, { kinds: ["brief"] }).at(-1);
-    const turn = projects
-      .eventsOf(projectId, { kinds: ["session_ended"], after: brief?.seq })
-      .at(-1);
+    const turn = lastWork(projects, projectId, brief?.seq);
     const { work } = turn?.data ?? {};
     if (turn && (work === undefined || work !== brief?.data.work)) {
       throw new ConflictError(

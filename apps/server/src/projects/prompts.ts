@@ -56,8 +56,16 @@ export function firstExplorePrompt(
   ].join("\n\n");
 }
 
-export function explorePrompt(prompt: string): string {
-  return [wrapCoordinator(prompt.trimEnd()), READ_ONLY].join("\n\n");
+const BESIDE =
+  "Another session is editing this checkout while you work: what you read " +
+  "may change.";
+
+export function explorePrompt(prompt: string, beside = false): string {
+  return [
+    wrapCoordinator(prompt.trimEnd()),
+    READ_ONLY,
+    ...(beside ? [BESIDE] : []),
+  ].join("\n\n");
 }
 
 export function buildPrompt(

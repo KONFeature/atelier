@@ -228,31 +228,49 @@ export class Supervisor {
       }
       return this.launch(project, taskId);
     }
-    projects.addEvent(projectId, {
-      kind: "session_started",
-      actor: SUPERVISOR,
-      taskId,
-      data: { title: task.title, role: task.role },
-      key: started,
-    });
+    // What a deleted explorer spent is gone with it, as in a planned project.
+    const lost = readRoster(project, this.deps).sessions.find(
+      (s) => s.deleted && s.taskId !== taskId,
+    );
+    if (lost) {
+      inbox.resolve({ taskId: lost.taskId });
+      if (active) return this.fail(project, task, lost.error ?? "");
+    }
+    const all = tasks.snapshots({ projectId });
+    for (const { taskId: id, title, role } of all) {
+      projects.addEvent(projectId, {
+        kind: "session_started",
+        actor: SUPERVISOR,
+        taskId: id,
+        data: { title, role },
+        key: startedKey(id),
+      });
+    }
     if (
       active &&
       sandboxes.state(project.ownerId, task.sandboxId).kind === "gone"
     ) {
       return this.fail(project, task, "The sandbox was deleted.");
     }
-    if (isBusy(task)) {
-      const overBudget = active && isOverBudget(project, [task]);
-      // The item first: a crash in between only delays the cancel.
-      if (overBudget) this.askForBudget(project, task);
-      if (overBudget || project.lifecycle === "stopped") {
-        await tasks.cancelTurn(taskId);
-      }
-    }
+    const busy = all.filter(isBusy);
+    const over = active && isOverBudget(project, all);
+    // The item first: a crash in between only delays the cancel.
+    if (over && busy.length > 0) this.askForBudget(project, task);
+    const ending = busy.filter(
+      (t) =>
+        over ||
+        (t.taskId === taskId ? project.lifecycle === "stopped" : !active),
+    );
+    // An explorer's queued messages wait, else they would restart it.
+    await Promise.all(
+      ending.map((t) =>
+        tasks.cancelTurn(t.taskId, t.taskId === taskId ? undefined : "hold"),
+      ),
+    );
     const follows = this.coordinated.follows(project);
     // Nothing runs while a brief waits, and the person still has to know.
     if (follows && active && task.state === "idle") {
-      if (!isOverBudget(project, [task])) {
+      if (!over) {
         const closed = transaction(() =>
           inbox.closeOpen(
             { projectId },
@@ -272,6 +290,17 @@ export class Supervisor {
         this.coordinated.workOf(p, t),
       );
     } else resume(this.deps, project, tasks.snapshot(taskId) ?? task);
+    const explorers = () =>
+      tasks.snapshots({ projectId }).filter((t) => t.taskId !== taskId);
+    // An explorer's restart is its coordinator's too, without its work.
+    for (const explorer of explorers()) {
+      await reportRestart(
+        this.deps,
+        projectId,
+        explorer.taskId,
+        follows && !project.approvedAt ? async () => undefined : undefined,
+      );
+    }
     const ended = tasks.snapshot(taskId) ?? task;
     // Read in the sandbox before the turn is told as ended.
     const work =
@@ -284,21 +313,40 @@ export class Supervisor {
       !isRecovering(this.deps, project, ended)
         ? await this.coordinated.workOf(project, ended)
         : undefined;
+    // An explorer's too, when no turn of the first session is changing it.
+    const explored = new Map<string, string | undefined>();
+    if (follows && active && !isBusy(ended)) {
+      for (const t of explorers()) {
+        if (isBusy(t) || !t.turnCount || projects.hasEvent(endedKey(t))) {
+          continue;
+        }
+        explored.set(t.taskId, await this.coordinated.workOf(project, t));
+      }
+    }
     // Stop may have come while it was read.
     const fresh = projects.get(projectId);
     if (!fresh) return;
     const current = tasks.snapshot(taskId) ?? task;
+    const beside = explorers();
+    // Explorers first: the first session's item depends on what they told.
+    for (const explorer of beside) {
+      const read = isBusy(current) ? undefined : explored.get(explorer.taskId);
+      inbox.sync(explorer, fresh, read);
+    }
     inbox.sync(current, fresh, work);
     if (follows) this.coordinated.followSolo(fresh, current);
-    this.coordinated.followHung(fresh, [current]);
-    const { state, turnCount, costUsd, queuedMessages } = current;
+    this.coordinated.followHung(fresh, [current, ...beside]);
     this.announce(project, [
-      state,
-      turnCount,
-      costUsd,
-      queuedMessages,
       this.coordinated.isWorking(projectId),
+      ...[current, ...beside].map((t) => [
+        t.taskId,
+        t.state,
+        t.turnCount,
+        t.costUsd,
+        t.queuedMessages,
+      ]),
     ]);
+    const { turnCount } = current;
     const { repoUrl } = project;
     if (active && repoUrl && !isBusy(current)) {
       const { sandboxId, cwd, result } = current;
@@ -318,6 +366,8 @@ export class Supervisor {
         waiting: () => {
           const now = tasks.snapshot(taskId);
           if (!now || isBusy(now) || now.turnCount !== turnCount) return;
+          // Nor while an explorer is at work.
+          if (explorers().some(isBusy)) return;
           // One merged now doesn't end what was just approved.
           if (follows && projects.get(projectId)?.approvedAt) return;
           return now.queuedMessages;
@@ -563,7 +613,10 @@ export class Supervisor {
 
   private askForBudget(project: Project, task: TaskSnapshot): void {
     const { projects, inboxStore, inbox } = this.deps;
-    const costUsd = spent(project, [task]);
+    const costUsd = spent(
+      project,
+      this.deps.tasks.snapshots({ projectId: project.id }),
+    );
     const stopped =
       task.state === "idle" ? "It" : "The session was stopped: it";
     const item = this.failureItem(

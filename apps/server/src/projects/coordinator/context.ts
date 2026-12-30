@@ -154,10 +154,12 @@ function eventBlock(e: ProjectEvent): string {
       ? splitAnswer(e.data as Answered)
       : undefined;
   // The command a restart cut short, or a silent one, is the agent's too.
-  const { cutCommand, runningCommand, ...own } = e.data;
+  const { cutCommand, runningCommand, asked, ...own } = e.data;
   const agent =
     split?.agent ??
-    (cutCommand || runningCommand ? { cutCommand, runningCommand } : undefined);
+    (cutCommand || runningCommand || asked
+      ? { cutCommand, runningCommand, asked }
+      : undefined);
   return [
     `<event seq="${e.seq}" kind="${e.kind}" from="${from}"${session} at="${e.at}">`,
     json(split?.person ?? own, LIMITS.event),

@@ -118,6 +118,10 @@ export interface CoordinatorActions {
   }): Promise<ActionResult>;
   stopSession(input: { sessionId: string }): Promise<ActionResult>;
   readSession(input: { sessionId: string }): Promise<ActionResult>;
+  answerSession(input: {
+    questionId: string;
+    answer: string;
+  }): Promise<ActionResult>;
   askHuman(input: {
     question: string;
     /** Markdown: a proposal to read before choosing. */

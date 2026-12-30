@@ -438,6 +438,63 @@ describe("questions", () => {
     expect(fake.steered).toEqual([]);
   });
 
+  const call = (
+    fake: ReturnType<typeof makeFake>,
+    id: string,
+    title: string,
+    question: string,
+  ) =>
+    fake.update({
+      sessionUpdate: "tool_call",
+      toolCallId: id,
+      title,
+      status: "in_progress",
+      rawInput: { question },
+    });
+
+  test("only the dialog of a running ask_human call is the coordinator's to answer", async () => {
+    const { fake, service } = await started();
+    // A forged text under another tool, a call that is over, a confirmation.
+    call(fake, "t1", "other_tool", "Which one?");
+    void fake.dialog("d1");
+    call(fake, "t2", "ask_human", "Which one?");
+    void fake.dialog("d2", { type: "boolean" });
+    void fake.dialog("d3");
+    fake.toolCallDone("t2");
+    void fake.dialog("d4");
+    call(fake, "t3", "ask_human", "Something else?");
+    void fake.dialog("d5");
+    const asked = service.openQuestions({ projectId: "p1" });
+    expect(asked.map((q) => q.askHuman ?? false)).toEqual([
+      false,
+      false,
+      true,
+      false,
+      false,
+    ]);
+  });
+
+  test("a coordinator's answer ends the dialog and arrives marked as its own, also after a restart", async () => {
+    const { fake, service } = await started();
+    call(fake, "t1", "ask_human", "Which one?");
+    const response = fake.dialog("d1");
+    const [question] = service.openQuestions({ projectId: "p1" });
+    const questionId = question?.questionId ?? "";
+    expect(question?.askHuman).toBe(true);
+    await service.answer({
+      questionId,
+      values,
+      actor: { kind: "coordinator" },
+    });
+    expect(await response).toEqual({ action: "cancel" });
+    expect(fake.steered).toEqual([
+      expect.stringContaining("written by the coordinator"),
+    ]);
+    expect(fake.steered[0]).toContain("Option A");
+    // The dialog replayed by the agent never takes the bare value.
+    expect(await fake.dialog("d1")).toEqual({ action: "cancel" });
+  });
+
   test("a late answer arrives as a message", async () => {
     const { fake, service } = await started({ holdMs: 10 });
     expect(await fake.dialog("d1")).toEqual({ action: "cancel" });

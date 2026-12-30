@@ -94,6 +94,8 @@ export interface TaskQuestion {
    * arrives as a message. Both are open. */
   status: "holding" | "released" | "answered" | "withdrawn";
   askedAt: string;
+  /** The dialog of a running `ask_human` call: a coordinator may answer it. */
+  askHuman?: true;
 }
 
 export interface MessageInput {

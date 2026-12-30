@@ -61,6 +61,7 @@ import { createChildLogger } from "../shared/lib/logger.ts";
 import { redactAgentUrl } from "../shared/lib/redact.ts";
 import type {
   AgentSession as AcpAgentSession,
+  AgentDialog,
   AgentDispatch,
   AgentSessionCallbacks,
   RecoveredTurn,
@@ -254,6 +255,8 @@ interface TurnOutput {
   chars: number;
   truncated: boolean;
   toolCalls: Map<string, TaskToolCallView>;
+  /** The `ask_human` calls under way, with their question. */
+  asking: Map<string, unknown>;
 }
 
 function emptyOutput(): TurnOutput {
@@ -264,6 +267,7 @@ function emptyOutput(): TurnOutput {
     chars: 0,
     truncated: false,
     toolCalls: new Map(),
+    asking: new Map(),
   };
 }
 
@@ -358,6 +362,30 @@ export interface AgentTaskServiceDeps {
   holdMs?: number;
   recoverySilenceMs?: number;
   recoveryRetryMs?: number;
+}
+
+const questionOf = (rawInput: unknown) =>
+  (rawInput as { question?: unknown } | undefined)?.question;
+
+/** Whether the dialog is that of a running `ask_human` call: its text is the
+ * call's question. A confirmation never is. */
+function isAskHuman(
+  turn: TurnOutput | undefined,
+  { request }: AgentDialog,
+): boolean {
+  const { message, toolCallId, requestedSchema } = request as {
+    message?: string;
+    toolCallId?: string;
+    requestedSchema?: { properties?: Record<string, { type?: string }> };
+  };
+  const properties = Object.values(requestedSchema?.properties ?? {});
+  return (
+    properties.every((p) => p.type === "string") &&
+    [...(turn?.asking ?? [])].some(
+      ([id, question]) =>
+        question === message && (!toolCallId || id === toolCallId),
+    )
+  );
 }
 
 /** Mark text of an outside author as data. The text can't close the wrapper:
@@ -1377,7 +1405,12 @@ export class AgentTaskService implements ProjectTasks {
         }
       },
       onDialog: (dialog) =>
-        this.questions.ask(task.id, this.turnsOf(task) - 1, dialog),
+        this.questions.ask(
+          task.id,
+          this.turnsOf(task) - 1,
+          dialog,
+          isAskHuman(task.turns.at(-1), dialog),
+        ),
     };
   }
 
@@ -1442,12 +1475,23 @@ export class AgentTaskService implements ProjectTasks {
         break;
       case "tool_call":
         turn.segmentOpen = false;
+        if (update.title === "ask_human") {
+          turn.asking.set(update.toolCallId, questionOf(update.rawInput));
+        }
         this.upsertToolCall(turn, update.toolCallId, {
           title: update.title,
           status: update.status ?? "pending",
         });
         break;
       case "tool_call_update":
+        if (update.status === "completed" || update.status === "failed") {
+          turn.asking.delete(update.toolCallId);
+        } else if (
+          turn.asking.has(update.toolCallId) &&
+          questionOf(update.rawInput) !== undefined
+        ) {
+          turn.asking.set(update.toolCallId, questionOf(update.rawInput));
+        }
         this.upsertToolCall(turn, update.toolCallId, {
           title: update.title ?? undefined,
           status: update.status ?? undefined,

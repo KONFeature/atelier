@@ -167,20 +167,22 @@ export class ProjectService {
           ? readRoster(project, this.deps).sessions.map((s) =>
               this.sessionView(project, s),
             )
-          : sessions.map((s) => ({
-              taskId: s.taskId,
-              title: s.title,
-              role: s.role ?? "solo",
-              state: this.stateShown(project, s.state, s),
-              ...(s.branch && { branch: s.branch }),
-              // Its questions are in the inbox item, not to be read as raw JSON.
-              lastReply: readQuestions(s.lastReply)?.body ?? s.lastReply,
-              ...(s.lastError && { error: s.lastError }),
-              queuedMessages: s.queuedMessages,
-              costUsd: s.costUsd,
-              lastActivityAt: s.lastActivityAt,
-              createdAt: s.createdAt,
-            })),
+          : [...sessions]
+              .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+              .map((s) => ({
+                taskId: s.taskId,
+                title: s.title,
+                role: s.role ?? "solo",
+                state: this.stateShown(project, s.state, s),
+                ...(s.branch && { branch: s.branch }),
+                // Its questions are in the inbox item, not to be read as raw JSON.
+                lastReply: readQuestions(s.lastReply)?.body ?? s.lastReply,
+                ...(s.lastError && { error: s.lastError }),
+                queuedMessages: s.queuedMessages,
+                costUsd: s.costUsd,
+                lastActivityAt: s.lastActivityAt,
+                createdAt: s.createdAt,
+              })),
       items: inbox
         .open({ projectId: project.id })
         .map((item) => inbox.view(item)),
@@ -234,9 +236,10 @@ export class ProjectService {
     project: Project,
     sessions: TaskSnapshot[],
   ): boolean {
-    const [session] = sessions;
+    if (project.mode !== "solo") return false;
+    const first = this.deps.projects.soloTaskId(project.id);
+    const session = sessions.find((s) => s.taskId === first);
     if (
-      project.mode !== "solo" ||
       project.lifecycle !== "active" ||
       session?.state !== "idle" ||
       session.queuedMessages > 0 ||
@@ -625,12 +628,16 @@ export class ProjectService {
     supervisor.coordinated.abort(project.id);
     hints.emit("projects", project);
     // A word to the coordinator starts the project again, not its sessions.
+    // In a quick task, that goes for its explorers.
     const coordinated = project.mode === "coordinated";
+    const first = coordinated
+      ? undefined
+      : this.deps.projects.soloTaskId(project.id);
     await Promise.all(
       this.sessions(project.id)
-        .filter((s) => coordinated || isBusy(s))
+        .filter((s) => s.taskId !== first || isBusy(s))
         .map((s) =>
-          tasks.cancelTurn(s.taskId, coordinated ? "hold" : undefined),
+          tasks.cancelTurn(s.taskId, s.taskId === first ? undefined : "hold"),
         ),
     );
     // No tick steps a stopped project: a report held back shows now.

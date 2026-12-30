@@ -78,7 +78,11 @@ class FakeTasks implements ProjectTasks {
     this.emit(taskId);
   }
 
-  ask(taskId: string, questionId: string): void {
+  ask(
+    taskId: string,
+    questionId: string,
+    patch: Partial<TaskQuestion> = {},
+  ): void {
     this.questions.set(questionId, {
       questionId,
       taskId,
@@ -97,7 +101,8 @@ class FakeTasks implements ProjectTasks {
         },
       ],
       status: "holding",
-      askedAt: new Date().toISOString(),
+      askedAt: new Date(this.clock.now).toISOString(),
+      ...patch,
     });
     this.set(taskId, { state: "blocked" });
   }

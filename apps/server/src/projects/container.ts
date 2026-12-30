@@ -49,6 +49,7 @@ export function createProjectsContainer(input: ProjectsDeps) {
     wake: (id) => void supervisor.wake(id),
     isWorking: (id) => supervisor.coordinated.isWorking(id),
     isComing: (project) => supervisor.coordinated.isComing(project),
+    isDeciding: (project) => supervisor.coordinated.isDeciding(project),
     isOutOfRuns: (project) => supervisor.coordinated.isOutOfRuns(project),
   });
   const supervisor: Supervisor = new Supervisor({ ...deps, inbox, deliveries });

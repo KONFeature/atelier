@@ -118,24 +118,32 @@ export class CoordinatedProjects {
     const { tasks, projects, deliveries, inOrg } = this.deps;
     const { id, orgId, ownerId } = project;
     const taskId = projects.soloTaskId(id);
-    const task = tasks.snapshot(taskId);
+    const all = tasks.snapshots({ projectId: id });
     // A turn that ended and isn't told yet: its work is being read.
-    const untold =
-      !!task &&
-      !isBusy(task) &&
-      task.turnCount > 0 &&
-      !projects.hasEvent(endedKey(task));
+    const untold = all.some(
+      (t) => !isBusy(t) && t.turnCount > 0 && !projects.hasEvent(endedKey(t)),
+    );
+    // An explorer at work wakes it when it ends.
+    const exploring = () =>
+      this.wakes.canRun(project) &&
+      readRoster(project, this.deps).sessions.slice(1).some(isBusy);
     return (
       project.lifecycle === "active" &&
       inOrg(orgId, ownerId) &&
-      !isOverBudget(project, tasks.snapshots({ projectId: id })) &&
-      task?.state !== "cancelled" &&
+      !isOverBudget(project, all) &&
+      tasks.snapshot(taskId)?.state !== "cancelled" &&
       (untold ||
-        this.wakes.isRunning(id) ||
-        this.wakes.willRun(project) ||
-        deliveries.isPending(taskId) ||
-        (task?.queuedMessages ?? 0) > 0)
+        this.isDeciding(project) ||
+        all.some(
+          (t) => t.queuedMessages > 0 || deliveries.isPending(t.taskId),
+        ) ||
+        exploring())
     );
+  }
+
+  /** A run of the coordinator's is under way or due. */
+  isDeciding(project: Project): boolean {
+    return this.wakes.isRunning(project.id) || this.wakes.willRun(project);
   }
 
   /** A quick task's coordinator was stopped by its count of runs. */
@@ -163,6 +171,7 @@ export class CoordinatedProjects {
 
   /** The part of a quick task's step that is its coordinator's. */
   followSolo({ id }: Project, task: TaskSnapshot): void {
+    // `task` is the first session's; explorers may work beside it.
     const { tasks, projects, deliveries, inOrg } = this.deps;
     const project = projects.get(id);
     if (!project) return;
@@ -178,8 +187,14 @@ export class CoordinatedProjects {
       task.state !== "cancelled" &&
       !deliveries.isPending(task.taskId)
     ) {
-      this.followSilence(project, [task]);
-      if (!isBusy(task) || silentFor(task, this.now())) {
+      this.workshop.startExplorers(project);
+      const all = tasks.snapshots({ projectId: id });
+      this.followSilence(project, all);
+      if (
+        !isBusy(task) ||
+        all.some((t) => silentFor(t, this.now())) ||
+        this.wakes.isUrgent(project, task.taskId)
+      ) {
         this.wakes.kick(project);
       }
     }

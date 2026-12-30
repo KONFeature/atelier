@@ -276,7 +276,8 @@ export class Adoptions {
         })
         .filter((e) => e.key?.startsWith(COMMIT_KEY)).length;
       // A spent budget starts nothing by itself.
-      if (asks >= MAX_ASKS || isOverBudget(project, [task])) {
+      const all = this.deps.tasks.snapshots({ projectId });
+      if (asks >= MAX_ASKS || isOverBudget(project, all)) {
         return this.tell(
           project,
           task,

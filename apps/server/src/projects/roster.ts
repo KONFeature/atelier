@@ -317,6 +317,26 @@ export function readRoster(
   return roster;
 }
 
+/** The latest end of a session that says what a quick task's checkout held. */
+export function lastWork(
+  projects: ProjectStore,
+  projectId: string,
+  after?: number,
+): ProjectEvent | undefined {
+  const first = projects.soloTaskId(projectId);
+  return (
+    projects
+      .eventsOf(projectId, { kinds: ["session_ended"], after })
+      // An explorer's is only there when it was read.
+      .filter((e) => e.taskId === first || e.data.work !== undefined)
+      .at(-1)
+  );
+}
+
+/** Explorers' first reports that count as something moving, until something
+ * else does: new ones would else start over for ever. */
+const MOVING_REPORTS = 2;
+
 /** The coordinator's latest messages in a row that left the work as it was,
  * and what the turns they started cost. A person's word starts over. */
 export function unchangedSends(projects: ProjectStore, projectId: string) {
@@ -328,20 +348,36 @@ export function unchangedSends(projects: ProjectStore, projectId: string) {
   const events = projects.eventsOf(projectId, {
     kinds: ["message", "decision", "session_ended"],
   });
+  const first = projects.soloTaskId(projectId);
+  const reported = new Set<string>();
+  let moving = 0;
   for (const { kind, actor, taskId, data } of events) {
     if (actor.kind === "user") {
       count = 0;
       sent = 0;
+      moving = 0;
+    } else if (kind === "session_ended" && taskId !== first) {
+      if (data.state === "idle" && taskId && !reported.has(taskId)) {
+        reported.add(taskId);
+        if (moving++ < MOVING_REPORTS) {
+          count = 0;
+          sent = 0;
+        }
+      }
     } else if (kind === "session_ended") {
       // Work that couldn't be read may have advanced.
       const unchanged = data.work !== undefined && data.work === work;
       count = unchanged ? count + sent : 0;
+      if (!unchanged) moving = 0;
       sent = 0;
       work = data.work;
       cost = Number(data.costUsd ?? cost);
       if (count === 0) from = cost;
     } else if (actor.kind === "coordinator" && taskId && !data.report) {
-      sent++;
+      // Whether a message to the session moved anything shows when its turn
+      // ends; explorers and answers can go round without one.
+      if (taskId === first && !data.questionId) sent++;
+      else count++;
     }
   }
   return { count, costUsd: count ? cost - from : 0 };
@@ -356,6 +392,7 @@ export function idleSends(projects: ProjectStore, projectId: string) {
   const works = new Map<string, unknown>();
   const costs = new Map<string, number>();
   const reported = new Set<string>();
+  let moving = 0;
   /** Work was given up: changing it again is no progress until a merge. */
   let stuck = false;
   const events = projects.eventsOf(projectId, {
@@ -374,8 +411,10 @@ export function idleSends(projects: ProjectStore, projectId: string) {
       actor.kind === "user" ||
       (kind === "integration" && data.state === "merged" && !data.unchanged) ||
       (kind === "attempt_result" && data.outcome === "kept");
-    if (moved) stuck = false;
-    else if (kind === "integration" && data.givenUp) {
+    if (moved) {
+      stuck = false;
+      moving = 0;
+    } else if (kind === "integration" && data.givenUp) {
       stuck ||= data.state !== "dropped";
     }
     if (kind === "session_started" && taskId) {
@@ -393,8 +432,9 @@ export function idleSends(projects: ProjectStore, projectId: string) {
           !stuck &&
           (data.work === undefined || data.work !== works.get(taskId));
         works.set(taskId, data.work ?? works.get(taskId));
+        if (moved) moving = 0;
       } else if (roles.get(taskId) === "explore" && data.state === "idle") {
-        moved = !reported.has(taskId);
+        moved = !reported.has(taskId) && moving++ < MOVING_REPORTS;
         reported.add(taskId);
       }
     }
@@ -492,9 +532,8 @@ export function storeStop(
     actor,
     data: { lifecycle: "stopped" },
   });
-  if (mode !== "coordinated") {
-    if (projects.get(id)?.approvedAt) withdrawApproval(projects, id, actor);
-    return;
+  if (mode !== "coordinated" && projects.get(id)?.approvedAt) {
+    withdrawApproval(projects, id, actor);
   }
   for (const { taskId, pending } of readRoster(project, deps).sessions.slice(
     1,

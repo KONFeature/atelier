@@ -220,7 +220,7 @@ function firstPrompt(
   }
   return builder
     ? buildPrompt(project, builder, prompt, place, setupError)
-    : explorePrompt(prompt);
+    : explorePrompt(prompt, project.mode === "solo");
 }
 
 export class Workshop {
@@ -245,16 +245,21 @@ export class Workshop {
   /** Begin what the project needs, unless it is under way. The caller checked
    * that the project may work. */
   kick(project: Project): void {
+    this.startExplorers(project);
+    if (this.jobs.has(project.id)) return;
     const roster = readRoster(project, this.deps);
-    for (const session of roster.sessions.slice(1)) {
+    const job = this.next(project, roster, (key) => this.isDue(key));
+    if (job) this.run(project.id, project.id, job.work, job.merging);
+  }
+
+  /** Explorers need no worktree and wait for no other job. */
+  startExplorers(project: Project): void {
+    for (const session of readRoster(project, this.deps).sessions.slice(1)) {
       if (session.builder || this.jobs.has(session.taskId)) continue;
       if (!mayStart(project, session) || !this.isDue(startOf(session)))
         continue;
       this.run(session.taskId, project.id, () => this.start(project, session));
     }
-    if (this.jobs.has(project.id)) return;
-    const job = this.next(project, roster, (key) => this.isDue(key));
-    if (job) this.run(project.id, project.id, job.work, job.merging);
   }
 
   /** Take the number a mission starts from. The caller checked that nothing

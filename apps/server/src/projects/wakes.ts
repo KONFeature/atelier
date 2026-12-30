@@ -73,11 +73,13 @@ export interface WakesDeps {
   now: () => number;
 }
 
-/** A quick task's coordinator hears of turns ending, and of what a person
- * answers to it: the rest of what they say goes to the session. */
+/** A quick task's coordinator hears of turns ending, of an explorer that
+ * couldn't start, and of what a person answers to it: the rest of what they
+ * say goes to the session. */
 const wakesGo = ({ kind, actor, taskId, data }: ProjectEvent) =>
   data.alert === true ||
-  (kind === "session_ended" && data.wake === true) ||
+  (kind === "session_ended" &&
+    (data.wake === true || actor.kind === "supervisor")) ||
   (kind === "decision" && actor.kind === "user" && taskId === null);
 
 /** Whether the coordinator has to hear of it. */
@@ -166,9 +168,27 @@ export class Wakes {
     );
   }
 
+  /** Something waits that can't wait for the first session's turn to end: an
+   * alert, or the end of an explorer. */
+  isUrgent({ id, coordinatorCursor }: Project, first: string): boolean {
+    return this.deps.projects
+      .eventsOf(id, { after: coordinatorCursor })
+      .some(
+        (e) =>
+          wakesGo(e) &&
+          e.taskId !== null &&
+          (e.data.alert === true || e.taskId !== first),
+      );
+  }
+
   /** It is due and will run, now or after a pause. */
   willRun(project: Project): boolean {
-    if (!this.deps.coordinator || !this.isDue(project)) return false;
+    return this.isDue(project) && this.canRun(project);
+  }
+
+  /** Neither its errors nor its count of runs stop it. */
+  canRun(project: Project): boolean {
+    if (!this.deps.coordinator) return false;
     const person = lastStart(this.deps.projects, project.id);
     const attempts = this.attemptsSince(project.id, person);
     return (

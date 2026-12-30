@@ -133,6 +133,7 @@ function fakeActions(fail?: Error) {
     messageSession: run("message"),
     stopSession: run("stop"),
     readSession: run("read"),
+    answerSession: run("answer"),
     askHuman: run("ask", true),
     updateBrief: run("brief"),
     finish: run("finish", true),
@@ -210,8 +211,10 @@ describe("createCoordinator", () => {
     };
     expect(body.system[0]?.text).toContain("You follow one coding agent");
     expect(body.tools.map((t) => t.name)).toEqual([
+      "start_session",
       "message_session",
       "read_session",
+      "answer_session",
       "update_brief",
       "report",
     ]);

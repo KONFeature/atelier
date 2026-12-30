@@ -237,6 +237,8 @@ function toQuestion(row: typeof taskQuestions.$inferSelect): StoredQuestion {
     status: row.status as StoredQuestion["status"],
     askedAt: row.askedAt,
     holdUntil: row.holdUntil ?? row.askedAt,
+    // Kept in the id, which a restart and a replayed dialog find again.
+    ...(row.id.startsWith("ask_") && { askHuman: true as const }),
     ...(row.answer !== null && {
       answer: JSON.parse(row.answer) as QuestionAnswer,
     }),

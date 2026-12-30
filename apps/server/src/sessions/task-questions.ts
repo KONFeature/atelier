@@ -241,12 +241,17 @@ export class TaskQuestions {
     taskId: string,
     turn: number,
     dialog: AgentDialog,
+    askHuman = false,
   ): Promise<CreateElicitationResponse> {
     const { store } = this.deps;
-    const questionId = `qst_${createHash("sha256")
+    const hash = createHash("sha256")
       .update(`${taskId}:${dialog.id}`)
       .digest("hex")
-      .slice(0, 24)}`;
+      .slice(0, 24);
+    const ids = [`ask_${hash}`, `qst_${hash}`] as const;
+    // Replayed after a restart, the call may be forgotten: the first id stays.
+    const questionId =
+      ids.find((id) => store.getQuestion(id)) ?? ids[askHuman ? 0 : 1];
     this.unheard.delete(questionId);
     let question = store.getQuestion(questionId);
     if (!question) {
@@ -312,6 +317,8 @@ export class TaskQuestions {
     const { store } = this.deps;
     const { questionId, answer = {}, fields, turn } = question;
     const message = store.getMessage(answerMessageId(questionId));
+    // A coordinator's answer only travels as its message, which says so.
+    if (message?.actor.kind === "coordinator") return CANCEL;
     if (message?.deliveredAt || !fitsForm(fields, answer)) return CANCEL;
     if (message) store.markDelivered(message.messageId, turn);
     return { action: "accept", content: answer };
@@ -330,7 +337,11 @@ export class TaskQuestions {
     const { taskId, status } = question;
     if (status !== "holding" && status !== "released") throw closed(questionId);
     const hold = this.holds.get(questionId);
-    const inTurn = fitsForm(question.fields, values) && hold !== undefined;
+    // A dialog's value can't be marked as the coordinator's: a message can.
+    const inTurn =
+      fitsForm(question.fields, values) &&
+      actor.kind !== "coordinator" &&
+      hold !== undefined;
     const messageId = inTurn ? undefined : answerMessageId(questionId);
     const recorded = store.answerQuestion(
       questionId,

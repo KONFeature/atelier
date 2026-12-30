@@ -64,6 +64,7 @@ import {
   type IntegrationRecord,
   idleSends,
   isSettled,
+  lastWork,
   neverStartedKey,
   ofRepo,
   type ProjectSession,
@@ -102,6 +103,10 @@ const MAX_UNCHANGED = 10;
 /** Sessions started and messages sent in a row without anything moving, in a
  * planned project. */
 const MAX_IDLE = 20;
+/** Beside the session of a quick task. */
+const MAX_EXPLORERS = PROJECT_LIMITS.parallelSessions - 1;
+/** What an answer to a question can carry. */
+const ANSWER_CHARS = 2_000;
 
 export interface ActionsDeps {
   tasks: ProjectTasks;
@@ -328,6 +333,14 @@ export function createActions(
     }
   }
 
+  function assertExplorerRoom({ sessions }: Roster): void {
+    if (sessions.slice(1).filter(isAtWork).length >= MAX_EXPLORERS) {
+      throw new ConflictError(
+        `${MAX_EXPLORERS} explorers at most work beside the first session: wait for one to end its turn`,
+      );
+    }
+  }
+
   /** The person's result no longer holds once work goes on. That of a
    * mission's last round does, until the next one has its own. */
   const closeResult = ({ round }: MissionState) =>
@@ -351,11 +364,24 @@ export function createActions(
   return {
     async startSession(input): Promise<ActionResult> {
       const { role, title, prompt } = input;
-      const { project, roster, mission } = current();
+      const { project, roster, mission } = current(true);
       if (!["explore", "build", "review"].includes(role)) {
         throw new ValidationError("The role is explore, build or review");
       }
-      assertMoving();
+      const go = project.mode === "solo";
+      if (go) {
+        if (role !== "explore") {
+          throw new ConflictError(
+            "A quick task takes explorers only, which change no file. To have work built side by side, propose a brief with update_brief first: once a person approves it, the project is a planned one",
+          );
+        }
+        const [first] = roster.sessions;
+        if (!first?.task) {
+          throw new ConflictError("The session hasn't started yet");
+        }
+        assertGoesOn(project, first);
+        assertExplorerRoom(roster);
+      } else assertMoving();
       assertRoom(project, roster);
       if (role !== "explore" && !project.approvedAt) {
         throw new ConflictError(
@@ -402,7 +428,8 @@ export function createActions(
           key: requestKey(taskId),
         });
         if (role !== "explore") projects.update(projectId, { phase: role });
-        return closeResult(mission);
+        // A quick task's item is about its first session, which goes on.
+        return go ? [] : closeResult(mission);
       });
       done(project, closed);
       return {
@@ -417,8 +444,14 @@ export function createActions(
       const { project, roster, mission } = current(true);
       const session = sessionOf(roster, sessionId);
       allow(refuseMessage(mission, session));
-      if (project.mode === "solo") assertGoesOn(project, session);
-      else assertMoving();
+      if (project.mode === "solo") {
+        const [first = session] = roster.sessions;
+        assertGoesOn(project, first);
+        if (session !== first) {
+          if (session.task) assertSeen(session.task);
+          if (!isAtWork(session)) assertExplorerRoom(roster);
+        }
+      } else assertMoving();
       // It can only wake a reviewer for a person's message, in our words.
       const reviewer = session.role === "review";
       const message = reviewer
@@ -542,9 +575,24 @@ export function createActions(
         throw new ConflictError("This turn was reported already");
       }
       if (itemsOf(task).length > 0) {
-        throw new ConflictError(
-          "The person already has the agent's own report",
-        );
+        // What an explorer found after it showed still reaches them.
+        const learned = projects
+          .eventsOf(projectId, {
+            kinds: ["session_ended"],
+            after: projects.event(endedKey(task))?.seq,
+          })
+          .some((e) => e.taskId !== task.taskId);
+        if (!learned) {
+          throw new ConflictError(
+            "The person already has the agent's own report",
+          );
+        }
+        assertNotTaken(project, task);
+        if (itemsOf(task).some((item) => item.details.fields)) {
+          throw new ConflictError(
+            "The person may be answering the questions of the report they have: leave it as it is. What the explorer found stays readable in its own session",
+          );
+        }
       }
       if (isAtWork(session)) {
         throw new ConflictError(
@@ -578,6 +626,82 @@ export function createActions(
           `Its last report:\n${task?.lastReply || "(none)"}`,
         ].join("\n"),
       };
+    },
+
+    async answerSession({ questionId, answer }): Promise<ActionResult> {
+      const { project, roster } = current(true);
+      const question = tasks
+        .openQuestions({ sandboxId: project.sandboxId ?? "" })
+        .find((q) => q.questionId === questionId);
+      const session = roster.sessions.find(
+        (s) => s.taskId === question?.taskId,
+      );
+      const task = session?.task;
+      if (!question || !task) {
+        throw new ConflictError(
+          "No such question is open: it was answered or withdrawn",
+        );
+      }
+      if (!question.askHuman) {
+        throw new ConflictError("Only the person answers this one");
+      }
+      if (question.status !== "holding" || task.state === "cancelled") {
+        throw new ConflictError(
+          "The session no longer waits for this answer: it is the person's to give",
+        );
+      }
+      assertUnspoken(task.taskId);
+      // Once shown, they may be writing their answer.
+      if (inboxStore.get(`itm_${questionId}`)) {
+        throw new ConflictError(
+          "The person has this question already: leave it to them",
+        );
+      }
+      if (isOverBudget(project, tasks.snapshots({ projectId }))) {
+        throw new ConflictError(
+          "The budget is spent: only a person can raise it",
+        );
+      }
+      if (project.mode !== "solo") assertMoving();
+      else if (unchangedSends(projects, projectId).count >= MAX_UNCHANGED) {
+        throw new ConflictError(
+          `Your last ${MAX_UNCHANGED} messages changed nothing in the work: leave this question to the person`,
+        );
+      }
+      const [field, ...more] = question.fields;
+      if (!field || more.length > 0) {
+        throw new ConflictError("Only the person answers this one");
+      }
+      const given = required("answer", answer, ANSWER_CHARS);
+      const { options } = field;
+      const picked = options?.find(
+        (o) => o.value === given || o.label === given,
+      );
+      if (options && !picked) {
+        throw new ValidationError(
+          `Answer with one of the options: ${options.map((o) => o.value).join(" | ")}`,
+        );
+      }
+      const value = picked?.value ?? given;
+      await tasks.answer({
+        questionId,
+        values: { [field.key]: value },
+        actor: COORDINATOR,
+      });
+      projects.addEvent(projectId, {
+        kind: "message",
+        actor: COORDINATOR,
+        taskId: task.taskId,
+        data: {
+          questionId,
+          question: question.text,
+          answer: value,
+          text: `Answered for you: "${question.text}" with "${value}"`,
+        },
+        key: `answered:${questionId}`,
+      });
+      done(project);
+      return { text: "Answered. The session goes on with it." };
     },
 
     async askHuman({ question, document, options = [] }) {
@@ -702,7 +826,7 @@ export function createActions(
             proposedChecks: checks,
             rewritten: text !== project.brief,
             // What the checkout held: approval is refused once it changed.
-            ...(task && { work: projects.event(endedKey(task))?.data.work }),
+            ...(task && { work: lastWork(projects, projectId)?.data.work }),
           },
         });
         return {

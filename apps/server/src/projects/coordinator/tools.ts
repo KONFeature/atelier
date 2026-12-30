@@ -102,6 +102,12 @@ export function createTools(
       },
     ),
     tool(
+      "answer_session",
+      "Answer the question a session stopped to ask, in its place: one of the options, or your own words when there are none.",
+      Type.Object({ questionId: sessionId, answer: text }),
+      (input) => actions.answerSession(input),
+    ),
+    tool(
       "ask_human",
       "Ask the person one question and wait for the answer. Ends your run.",
       Type.Object({
@@ -157,7 +163,14 @@ export function createTools(
     ),
   ];
   const names = go
-    ? ["message_session", "read_session", "update_brief", "report"]
+    ? [
+        "start_session",
+        "message_session",
+        "read_session",
+        "answer_session",
+        "update_brief",
+        "report",
+      ]
     : all.map((t) => t.name).filter((name) => name !== "report");
   return all.filter((t) => names.includes(t.name));
 }
