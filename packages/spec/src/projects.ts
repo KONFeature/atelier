@@ -155,6 +155,13 @@ export interface InboxDetails {
   fields?: QuestionField[];
   /** `question`: the turn is over, and the body is its report. */
   report?: true;
+  /** `failure`: why it was made, when that changes what to say. `launch` and
+   * `error`: the body is a raw error. `undelivered`: a refused message. */
+  why?: "silent" | "stalled" | "budget" | "launch" | "error" | "undelivered";
+  /** `undelivered`: the refused message, as written. */
+  message?: string;
+  /** `review` of a brief: written after the person sent one back. */
+  afterComments?: true;
   /** `review`: the proposals to pick from. */
   options?: { id: string; label: string; recommended?: boolean }[];
   /** `review` of a brief: the commands approving it puts in force. */
@@ -194,6 +201,8 @@ export interface InboxItemView {
   projectTitle?: string;
   taskId?: string;
   sandboxId?: string;
+  /** The kind of answer it was closed with. */
+  answeredWith?: "fields" | "approve" | "revise" | "message";
   createdAt: string;
   updatedAt: string;
 }
@@ -333,6 +342,8 @@ export interface ProjectSummary {
   repoUrl?: string;
   sandboxId?: string;
   openItems: number;
+  /** What the most pressing open item asks of the person. */
+  needs?: InboxKind;
   /** null when no session reported a cost. */
   costUsd: number | null;
   budgetUsd?: number;
@@ -404,6 +415,11 @@ export interface ProjectDetail extends ProjectSummary {
   /** No other round starts, unless the mission is saved again. */
   missionOver?: boolean;
   branch?: string;
+  /** The branch it was launched on, when not the default one. */
+  baseBranch?: string;
+  /** The last result's work has no pull request, and nothing is open or under
+   * way. */
+  offerPullRequest?: true;
   sessions: ProjectSessionView[];
   items: InboxItemView[];
   /** The latest 200, oldest first. */

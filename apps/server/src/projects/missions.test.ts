@@ -782,7 +782,7 @@ describe("with a measure", () => {
       .at(-1)
       ?.events.filter((e) => e.data.state === "restored");
     expect(told).toMatchObject([
-      { data: { text: expect.stringContaining("up to c2") } },
+      { data: { moved: "c2", text: expect.stringContaining("up to c2") } },
     ]);
   });
 

@@ -226,7 +226,7 @@ export class CoordinatedProjects {
       body:
         `The work was stopped: it spent $${costUsd?.toFixed(2)} of ` +
         `$${budgetUsd?.toFixed(2)}. Raise the budget to continue.`,
-      details: { costUsd },
+      details: { costUsd, why: "budget" },
     });
     const created = transaction(() => {
       projects.addEvent(id, {
@@ -263,6 +263,7 @@ export class CoordinatedProjects {
         dedupeKey: keyOf(task),
         title: `Silent for 15 minutes: ${task.title}`,
         body: "This session is still running but has said nothing for 15 minutes. It may be on a long command, or stuck. Answer to tell the coordinator what to do.",
+        details: { why: "silent" },
       });
       if (transaction(() => inboxStore.put(item)) === "created") {
         inbox.announce(item);
@@ -378,6 +379,7 @@ export class CoordinatedProjects {
             id: `itm_${id}_stalled_${last.seq}${canRun ? "" : `_${this.now()}`}`,
             kind: "failure",
             dedupeKey,
+            details: { why: "stalled" },
             title: `Nothing is happening: ${project.title}`,
             body: [
               "No session is working and the coordinator isn't waiting for anything.",

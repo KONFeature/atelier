@@ -1,7 +1,18 @@
-import { normalizeBranch, PROJECT_LIMITS } from "@atelier/spec";
-import { useQuery } from "@tanstack/react-query";
+import {
+  normalizeBranch,
+  PROJECT_LIMITS,
+  type ProjectDetail,
+} from "@atelier/spec";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { GitBranch, Paperclip, Play, SlidersHorizontal, X } from "lucide-react";
+import {
+  GitBranch,
+  Paperclip,
+  Play,
+  RotateCcw,
+  SlidersHorizontal,
+  X,
+} from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -12,11 +23,14 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { currentUserQuery } from "@/api/queries/auth";
+import { githubReposQuery } from "@/api/queries/github";
 import { organizationsListQuery } from "@/api/queries/organizations";
 import {
   projectCapabilitiesQuery,
+  projectDetailQuery,
   useCreateProject,
 } from "@/api/queries/projects";
+import { ConfirmDialog } from "@/components/confirm-dialog";
 import { OrgSelect } from "@/components/org-select";
 import { RepoPicker } from "@/components/repos/repo-spawn-card";
 import { Button } from "@/components/ui/button";
@@ -35,12 +49,15 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useRepoCatalog, useRepoInspection } from "@/hooks/use-repo-catalog";
 import { formatBytes } from "@/lib/formatters";
 import {
+  DRAFT_FILLED,
+  fillLaunchDraft,
   type LaunchDraft,
   loadDraftFiles,
   loadLaunchDraft,
   parseBudget,
   saveDraftFiles,
   saveLaunchDraft,
+  startRepo,
   toBase64,
 } from "@/lib/launch-draft";
 import { pickDefaultOrgId } from "@/lib/orgs";
@@ -58,22 +75,40 @@ function BranchSelect({
   branch: string | undefined;
   onChange: (branch: string | undefined) => void;
 }) {
-  const current = branch ?? repo.defaultBranch;
-  const { branches } = useRepoInspection(repo, undefined);
-  const listed = branches.includes(current) ? branches : [current, ...branches];
+  const { defaultBranch } = repo;
+  // "" is the default branch of a repo whose default isn't known.
+  const current = branch ?? defaultBranch ?? "";
+  const { branches } = useRepoInspection(
+    { ...repo, defaultBranch: current },
+    undefined,
+  );
+  const listed = [
+    ...new Set([
+      ...(defaultBranch ? [] : [""]),
+      ...(branches.includes(current) ? [] : [current]),
+      ...branches.filter(Boolean),
+    ]),
+  ];
   return (
     <div className="relative min-w-0 flex-1 sm:max-w-48 sm:flex-none">
       <GitBranch className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
       <NativeSelect
         aria-label="Branch"
         value={current}
-        onChange={(e) =>
-          onChange(normalizeBranch(e.target.value, repo.defaultBranch))
-        }
+        onChange={(e) => {
+          const next = e.target.value;
+          onChange(
+            defaultBranch
+              ? normalizeBranch(next, defaultBranch)
+              : next || undefined,
+          );
+        }}
         className="h-11 truncate pl-9 text-[16px] pointer-fine:h-9 pointer-fine:text-sm"
       >
         {listed.map((name) => (
-          <option key={name}>{name}</option>
+          <option key={name} value={name}>
+            {name || "Default branch"}
+          </option>
         ))}
       </NativeSelect>
     </div>
@@ -144,6 +179,73 @@ function RepoChoice({
   );
 }
 
+/** Fills the launch box with a failed project's task; it starts nothing. */
+export function StartAgain({ projectId }: { projectId: string }) {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const userId = useQuery(currentUserQuery()).data?.id ?? "";
+  const { data: project } = useQuery(projectDetailQuery(projectId));
+  const [asking, setAsking] = useState(false);
+
+  const fill = useMutation({
+    mutationFn: async ({
+      project,
+      replace,
+    }: {
+      project: ProjectDetail;
+      replace: boolean;
+    }) => {
+      const { repoUrl, baseBranch, budgetUsd } = project;
+      const listed = repoUrl
+        ? await queryClient
+            .fetchQuery(githubReposQuery())
+            .then((data) => data.repos)
+            .catch(() => [])
+        : [];
+      return fillLaunchDraft(
+        {
+          userId,
+          prompt: project.prompt,
+          budget: budgetUsd === undefined ? "" : String(budgetUsd),
+          orgId: project.orgId,
+          ...(repoUrl ? startRepo(repoUrl, baseBranch, listed) : {}),
+          start: project.mode === "coordinated" ? "plan" : undefined,
+        },
+        replace,
+      );
+    },
+    onSuccess: async (filled) => {
+      if (!filled) return setAsking(true);
+      await navigate({ to: "/" });
+      window.scrollTo({ top: 0 });
+    },
+  });
+
+  return (
+    <>
+      <Button
+        size="touch"
+        disabled={!project}
+        loading={fill.isPending}
+        onClick={() => project && fill.mutate({ project, replace: false })}
+      >
+        {fill.isPending ? null : <RotateCcw />}
+        Start again
+      </Button>
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        title="Replace what's in the launch box?"
+        description="It already holds text or files. Starting again removes them and puts this project's task there."
+        confirmLabel="Replace"
+        onConfirm={() =>
+          project && fill.mutateAsync({ project, replace: true })
+        }
+      />
+    </>
+  );
+}
+
 /** Give a prompt and walk away: what to do, where, and Go. */
 export function LaunchBox() {
   const navigate = useNavigate();
@@ -162,6 +264,14 @@ export function LaunchBox() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => saveLaunchDraft(draft), [draft]);
+  useEffect(() => {
+    const refill = () => {
+      setDraft(loadLaunchDraft(userId));
+      setFiles([]);
+    };
+    window.addEventListener(DRAFT_FILLED, refill);
+    return () => window.removeEventListener(DRAFT_FILLED, refill);
+  }, [userId]);
   useEffect(() => {
     void loadDraftFiles(userId).then((saved) =>
       // Files added before the read finished win.
@@ -231,7 +341,7 @@ export function LaunchBox() {
         ...(attachments.length > 0 ? { attachments } : {}),
       });
       // The next task is often on the same repo.
-      const sent = { prompt: "", budget: "" };
+      const sent = { prompt: "", budget: "", start: undefined };
       update(sent);
       // Once the person left the page, no state change saves it.
       saveLaunchDraft({ ...draft, ...sent });
@@ -256,10 +366,12 @@ export function LaunchBox() {
     }
   }
 
+  const planFirst = draft.start === "plan" && !!capabilities?.coordinated;
+
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
-      void launch("go");
+      void launch(planFirst ? "plan" : "go");
     }
   }
 
@@ -297,7 +409,11 @@ export function LaunchBox() {
         readOnly={busy}
         aria-label="Prompt"
         placeholder="What needs doing?"
-        onChange={(e) => update({ prompt: e.target.value })}
+        onChange={(e) => {
+          const prompt = e.target.value;
+          // "Plan first" was the old task's choice, not the next one's.
+          update(prompt.trim() ? { prompt } : { prompt, start: undefined });
+        }}
         onKeyDown={onKeyDown}
         onPaste={onPaste}
         className="field-sizing-content block max-h-[50dvh] min-h-24 w-full resize-none bg-transparent px-4 pt-4 pb-2 text-[16px] leading-relaxed placeholder:text-muted-foreground focus-visible:outline-hidden"
@@ -428,7 +544,7 @@ export function LaunchBox() {
           <div className="ml-auto flex shrink-0 gap-2">
             {capabilities?.coordinated ? (
               <Button
-                variant="outline"
+                variant={planFirst ? "default" : "outline"}
                 size="touch"
                 disabled={!ready}
                 aria-describedby="launch-plan-hint"
@@ -438,10 +554,11 @@ export function LaunchBox() {
               </Button>
             ) : null}
             <Button
+              variant={planFirst ? "outline" : "default"}
               size="touch"
               loading={busy}
               disabled={!ready}
-              title="Cmd or Ctrl + Enter"
+              title={planFirst ? undefined : "Cmd or Ctrl + Enter"}
               onClick={() => launch("go")}
             >
               {busy ? null : <Play />}

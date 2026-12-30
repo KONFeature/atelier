@@ -27,7 +27,13 @@ import {
 } from "./project.store.ts";
 import { firstExplorePrompt } from "./prompts.ts";
 import { isPullOf, type PullRequests } from "./pull-requests.ts";
-import { type Checkout, pullsOf, readRoster, repoName } from "./roster.ts";
+import {
+  type Checkout,
+  pullsOf,
+  readRoster,
+  repoName,
+  startedKey,
+} from "./roster.ts";
 import type { ProjectSandboxes } from "./sandboxes.ts";
 import { isBusy, isOverBudget, spent } from "./status.ts";
 
@@ -191,11 +197,11 @@ export class Supervisor {
     const taskId = projects.soloTaskId(projectId);
     const task = tasks.snapshot(taskId);
     const active = project.lifecycle === "active";
-    const startedKey = `started:${taskId}`;
+    const started = startedKey(taskId);
     if (!task) {
       if (!active) return;
       // A second session would start over, with the budget unspent.
-      if (projects.hasEvent(startedKey)) {
+      if (projects.hasEvent(started)) {
         const gone = { taskId, turnCount: 0 };
         return this.fail(project, gone, "The session was deleted.");
       }
@@ -206,7 +212,7 @@ export class Supervisor {
       actor: SUPERVISOR,
       taskId,
       data: { title: task.title, role: task.role },
-      key: startedKey,
+      key: started,
     });
     if (
       active &&
@@ -452,7 +458,15 @@ export class Supervisor {
     const { projects, inboxStore, inbox, hints } = this.deps;
     this.failingSince.delete(project.id);
     this.coordinated.abort(project.id);
-    const item = this.failureItem(project, task, project.title, error);
+    // Before any session started, the error is the launch's.
+    const launching = !projects.hasEvent(startedKey(task.taskId));
+    const item = this.failureItem(
+      project,
+      task,
+      project.title,
+      error,
+      launching ? { why: "launch" } : {},
+    );
     const { closed, created } = transaction(() => {
       if (
         !projects.update(project.id, { lifecycle: "failed", error }, ["active"])
@@ -486,7 +500,7 @@ export class Supervisor {
       `Budget reached: ${project.title}`,
       `The session was stopped: it spent $${costUsd?.toFixed(2)} of ` +
         `$${project.budgetUsd?.toFixed(2)}. Raise the budget to continue.`,
-      costUsd,
+      { costUsd, why: "budget" },
     );
     const created = transaction(() => {
       projects.addEvent(project.id, {
@@ -506,7 +520,7 @@ export class Supervisor {
     task: Pick<TaskSnapshot, "taskId" | "turnCount">,
     title: string,
     body: string,
-    costUsd?: number | null,
+    details: NewItem["details"],
   ): NewItem {
     return {
       id: turnItemId(task, "failure"),
@@ -519,7 +533,7 @@ export class Supervisor {
       dedupeKey: `failure:${task.taskId}`,
       title,
       body,
-      details: costUsd === undefined ? {} : { costUsd },
+      details,
     };
   }
 

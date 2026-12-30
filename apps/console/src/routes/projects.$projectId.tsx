@@ -23,26 +23,31 @@ import {
   CoordinatorMessage,
   Phase,
 } from "@/components/projects/coordinated";
+import { StartAgain } from "@/components/projects/launch-box";
 import { Repeat } from "@/components/projects/mission";
 import { Promote } from "@/components/projects/promote";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useNow } from "@/hooks/use-now";
 import { useSandboxDomain } from "@/hooks/use-sandbox-domain";
 import { formatDateTime, formatRelativeTime } from "@/lib/formatters";
-import { costLabel } from "@/lib/inbox";
+import { costLabel, OPEN_PULL_REQUEST } from "@/lib/inbox";
 import { useInboxDrafts, withUnsent } from "@/lib/inbox-drafts";
 import {
+  activityLabel,
   describeEvent,
+  heldByItem,
+  historyEvents,
   isQuietRun,
+  isSessionBusy,
   isWorking,
-  PROJECT_STATUS,
+  projectBadge,
   pullRequestRepo,
   repoLabel,
-  SESSION_STATE,
+  sessionBadge,
 } from "@/lib/projects";
-
 import { safeHref } from "@/lib/safe-link";
 import { harnessFromAnnotations } from "@/lib/sandbox-status";
 import { cn } from "@/lib/utils";
@@ -112,16 +117,20 @@ function Project({ project }: { project: ProjectDetail }) {
       {coordinated ? (
         <>
           <Phase project={project} />
-          <Repeat project={project} />
+          <CoordinatedSessions project={project} otherOwner={otherOwner} />
           {project.status === "failed" ? null : (
             <CoordinatorMessage project={project} otherOwner={otherOwner} />
           )}
-          <CoordinatedSessions project={project} otherOwner={otherOwner} />
           <BriefAndChecks project={project} />
+          <Repeat project={project} />
         </>
+      ) : project.status === "failed" ? (
+        project.sessions.length > 0 ? (
+          <Sessions project={project} />
+        ) : null
       ) : (
         <>
-          <Sessions sessions={project.sessions} />
+          <Sessions project={project} />
           <Message project={project} otherOwner={otherOwner} />
         </>
       )}
@@ -145,7 +154,22 @@ function Header({ project }: { project: ProjectDetail }) {
   const sandboxDomain = useSandboxDomain();
   const { data: capabilities } = useQuery(projectCapabilitiesQuery());
   const [deleteOpen, setDeleteOpen] = useState(false);
-  const status = PROJECT_STATUS[project.status];
+  const send = useSendProjectMessage(project.id);
+  const { data: user } = useQuery(currentUserQuery());
+  const status = projectBadge(project, user?.id);
+  const failed = project.status === "failed";
+  // The open failure item says the error and offers to start again.
+  const told = project.items.some(
+    (item) => item.kind === "failure" && item.details.why !== "undelivered",
+  );
+  // All that is left is a result to read: there is nothing to stop.
+  const onlyRead =
+    project.status === "waiting" &&
+    project.needs === "result" &&
+    !project.sessions.some(
+      (s) => isSessionBusy(s.state) || s.queuedMessages > 0,
+    ) &&
+    (!project.mission || project.missionOver);
   const pullRequests = project.pullRequests ?? [];
   const repos = [
     project.repoUrl,
@@ -153,13 +177,13 @@ function Header({ project }: { project: ProjectDetail }) {
   ].flatMap((url) => (url ? [repoLabel(url)] : []));
   const cost = costLabel(project.costUsd);
   const canStop =
-    isWorking(project.status) ||
-    project.status === "waiting" ||
-    project.status === "scheduled";
+    (isWorking(project.status) ||
+      project.status === "waiting" ||
+      project.status === "scheduled") &&
+    !onlyRead;
   const meta = [
     repos.join(", "),
-    project.branch,
-    project.ownerName,
+    user?.id === project.ownerId ? undefined : project.ownerName,
     cost,
     project.budgetUsd ? `budget $${project.budgetUsd}` : undefined,
     `started ${formatRelativeTime(project.createdAt)}`,
@@ -185,14 +209,18 @@ function Header({ project }: { project: ProjectDetail }) {
           <span className="[overflow-wrap:anywhere]">{meta.join(" · ")}</span>
         </div>
       </div>
-      {project.error ? (
+      {project.error && !told ? (
         <p className="rounded-md bg-danger/15 px-3 py-2 text-sm text-danger [overflow-wrap:anywhere]">
           {project.error}
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
+        {failed && !told ? <StartAgain projectId={project.id} /> : null}
         {project.sandboxId ? (
-          <SandboxLinks sandboxId={project.sandboxId} />
+          <SandboxLinks
+            sandboxId={project.sandboxId}
+            live={project.sessions.length > 0 && !failed}
+          />
         ) : null}
         {pullRequests.map((url) => {
           const href = safeHref(url, sandboxDomain);
@@ -215,6 +243,24 @@ function Header({ project }: { project: ProjectDetail }) {
             </Button>
           ) : null;
         })}
+        {project.offerPullRequest && !send.isSuccess ? (
+          <>
+            <Button
+              variant="outline"
+              size="touch"
+              loading={send.isPending}
+              onClick={() => send.mutate({ text: OPEN_PULL_REQUEST })}
+            >
+              {send.isPending ? null : <GitPullRequest />}
+              Open a pull request
+            </Button>
+            {user && user.id !== project.ownerId ? (
+              <p className="self-center text-xs text-warning">
+                What you send runs with {project.ownerName}'s git credentials.
+              </p>
+            ) : null}
+          </>
+        ) : null}
         {canStop ? (
           <Button
             variant="outline"
@@ -258,7 +304,13 @@ function Header({ project }: { project: ProjectDetail }) {
 
 /** The live session: the harness's own page when the sandbox serves one,
  * else the console's view of its sessions. */
-function SandboxLinks({ sandboxId }: { sandboxId: string }) {
+function SandboxLinks({
+  sandboxId,
+  live,
+}: {
+  sandboxId: string;
+  live: boolean;
+}) {
   const { data: sandbox } = useQuery(sandboxDetailQuery(sandboxId));
   const harness = harnessFromAnnotations(sandbox?.annotations);
   const harnessUrl =
@@ -267,19 +319,21 @@ function SandboxLinks({ sandboxId }: { sandboxId: string }) {
       : undefined;
   return (
     <>
-      <Button asChild size="touch">
-        {harnessUrl ? (
-          <a href={harnessUrl} target="_blank" rel="noopener noreferrer">
-            <Radio />
-            Live session
-          </a>
-        ) : (
-          <Link to="/sandboxes/$sandboxId/sessions" params={{ sandboxId }}>
-            <Radio />
-            Live session
-          </Link>
-        )}
-      </Button>
+      {live ? (
+        <Button asChild size="touch">
+          {harnessUrl ? (
+            <a href={harnessUrl} target="_blank" rel="noopener noreferrer">
+              <Radio />
+              Live session
+            </a>
+          ) : (
+            <Link to="/sandboxes/$sandboxId/sessions" params={{ sandboxId }}>
+              <Radio />
+              Live session
+            </Link>
+          )}
+        </Button>
+      ) : null}
       <Button asChild variant="outline" size="touch">
         <Link to="/sandboxes/$sandboxId" params={{ sandboxId }}>
           <Box />
@@ -291,8 +345,9 @@ function SandboxLinks({ sandboxId }: { sandboxId: string }) {
 }
 
 /** A solo project's one session. */
-function Sessions({ sessions }: { sessions: ProjectSessionView[] }) {
-  const sandboxDomain = useSandboxDomain();
+function Sessions({ project }: { project: ProjectDetail }) {
+  const now = useNow();
+  const { sessions } = project;
   return (
     <section className="space-y-3">
       <h2 className="text-lg font-semibold">Session</h2>
@@ -303,11 +358,12 @@ function Sessions({ sessions }: { sessions: ProjectSessionView[] }) {
       ) : (
         <div className="divide-y rounded-lg border bg-card">
           {sessions.map((session) => {
-            const state = SESSION_STATE[session.state];
+            const state = sessionBadge(session, project.items);
+            const held = heldByItem(session.taskId, project.items);
             const meta = [
               session.branch,
               costLabel(session.costUsd),
-              `active ${formatRelativeTime(session.lastActivityAt)}`,
+              activityLabel(session, now),
             ].filter(Boolean);
             return (
               <div key={session.taskId} className="space-y-2 p-3 sm:p-4">
@@ -327,17 +383,13 @@ function Sessions({ sessions }: { sessions: ProjectSessionView[] }) {
                 <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
                   {meta.join(" · ")}
                 </p>
-                {session.error ? (
+                {session.error && !held.error ? (
                   <p className="text-sm text-danger [overflow-wrap:anywhere]">
                     {session.error}
                   </p>
                 ) : null}
-                {session.lastReply ? (
-                  <Markdown
-                    text={session.lastReply}
-                    sandboxDomain={sandboxDomain}
-                    className="max-h-96 max-w-[75ch] overflow-y-auto"
-                  />
+                {session.lastReply && !held.reply ? (
+                  <Reply session={session} />
                 ) : null}
               </div>
             );
@@ -345,6 +397,34 @@ function Sessions({ sessions }: { sessions: ProjectSessionView[] }) {
         </div>
       )}
     </section>
+  );
+}
+
+/** While a turn runs, the last reply is an earlier one: folded. */
+function Reply({ session }: { session: ProjectSessionView }) {
+  const sandboxDomain = useSandboxDomain();
+  const [open, setOpen] = useState(false);
+  const busy = isSessionBusy(session.state);
+  return (
+    <>
+      {busy ? (
+        <Button
+          variant="outline"
+          size="touch"
+          aria-expanded={open}
+          onClick={() => setOpen((shown) => !shown)}
+        >
+          {open ? "Hide report" : "Previous report"}
+        </Button>
+      ) : null}
+      {!busy || open ? (
+        <Markdown
+          text={session.lastReply}
+          sandboxDomain={sandboxDomain}
+          className="max-h-96 max-w-[75ch] overflow-y-auto"
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -409,11 +489,13 @@ function EventText({ text }: { text: string }) {
 function History({ project }: { project: ProjectDetail }) {
   const sandboxDomain = useSandboxDomain();
   const [runs, setRuns] = useState(false);
-  const events = runs
-    ? project.events
-    : project.events.filter((event) => !isQuietRun(event));
+  const events = historyEvents(project.events, runs);
   return (
-    <CollapsibleSection title="History" count={events.length}>
+    <CollapsibleSection
+      title="History"
+      count={events.length}
+      defaultOpen={false}
+    >
       {project.events.some(isQuietRun) ? (
         <Button
           variant="ghost"

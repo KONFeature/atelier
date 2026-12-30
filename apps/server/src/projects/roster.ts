@@ -168,6 +168,8 @@ export interface Roster {
   repos: Map<string | undefined, RepoState>;
   /** A person approved a brief, this one or an earlier one. */
   approvedOnce: boolean;
+  /** Of briefs approved or sent back, the last was sent back. */
+  sentBack: boolean;
 }
 
 export function repoOf({ repos }: Roster, repo?: string): RepoState {
@@ -192,6 +194,7 @@ export function readRoster(
     moved: [],
     repos: new Map(),
     approvedOnce: false,
+    sentBack: false,
   };
   const byId = new Map<string, ProjectSession>();
   const add = (event: ProjectEvent, taskId: string, data: SessionRequest) => {
@@ -222,6 +225,7 @@ export function readRoster(
     kinds: [
       "created",
       "approved",
+      "decision",
       "message",
       "session_started",
       "session_ended",
@@ -238,6 +242,12 @@ export function readRoster(
       add(event, taskId, data as SessionRequest);
     } else if (kind === "approved") {
       roster.approvedOnce = true;
+      roster.sentBack = false;
+    } else if (
+      kind === "decision" &&
+      (data.answer as InboxAnswer | undefined)?.kind === "revise"
+    ) {
+      roster.sentBack = true;
     } else if (kind === "integration") {
       if (session) {
         const { seq } = event;

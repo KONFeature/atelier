@@ -7,7 +7,6 @@ import {
   CheckCircle2,
   CircleHelp,
   FileText,
-  FolderOpen,
   GitBranch,
   GitPullRequest,
   type LucideIcon,
@@ -34,6 +33,7 @@ import { ReviewForm } from "@/components/inbox/review-form";
 import { Markdown } from "@/components/markdown";
 import { MessageBox } from "@/components/message-box";
 import { BudgetForm } from "@/components/projects/budget-form";
+import { StartAgain } from "@/components/projects/launch-box";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { OverflowMenu } from "@/components/ui/overflow-menu";
@@ -43,6 +43,7 @@ import {
   answerValues,
   checksLabel,
   costLabel,
+  failureWords,
   OPEN_PULL_REQUEST,
 } from "@/lib/inbox";
 import {
@@ -193,13 +194,18 @@ export function InboxItem({
   const [writing, setWriting] = useState(!!draft?.text);
   const [dismissOpen, setDismissOpen] = useState(false);
   const [refused, setRefused] = useState(false);
+  const [errorShown, setErrorShown] = useState(false);
   const doc = useRef<HTMLDivElement>(null);
 
   const item = frozen ?? latest;
   const values = draft?.values ?? {};
   const unsent = draft !== undefined && hasUnsentText(draft);
   const outdated = latest.revision > item.revision;
-  const kind = KINDS[item.kind];
+  const failure =
+    item.kind === "failure" ? failureWords(item.details) : undefined;
+  const kind = failure?.mild
+    ? { ...KINDS.failure, label: failure.label, className: "text-warning" }
+    : KINDS[item.kind];
   // A brief is approved as written: nothing in it may be invisible.
   const shown = item.details.proposedChecks ? markHidden : String;
   const body = shown(item.body);
@@ -224,7 +230,9 @@ export function InboxItem({
     ? `${fields.length} questions`
     : review && !item.details.proposedChecks
       ? "Question"
-      : kind.label;
+      : item.details.afterComments
+        ? "New version, after your comments"
+        : kind.label;
   const long = item.body.length > LONG_BODY || item.body.split("\n").length > 6;
   // A question is read in full: it asks for a decision. A report isn't one.
   const folded =
@@ -236,6 +244,18 @@ export function InboxItem({
   const closed = latest.status !== "open" && !pending;
   // A launch that failed has no session to talk to.
   const canRetry = project?.status !== "failed";
+  const openPulls = (item.details.pullRequests ?? []).flatMap(
+    ({ url, state }) => {
+      const href = state === "open" && safeHref(url, sandboxDomain);
+      return href ? [{ url, href }] : [];
+    },
+  );
+  const repo = project?.repoUrl
+    ? `${repoLabel(project.repoUrl)}${project.otherRepos ? ` +${project.otherRepos}` : ""}`
+    : undefined;
+  const writtenOrPicked =
+    !!draft?.text ||
+    Object.values(values).some((v) => typeof v === "boolean" || v.length > 0);
 
   // A row that leaves while focused hands the focus on, so j and k go on.
   useLayoutEffect(() => {
@@ -314,20 +334,6 @@ export function InboxItem({
           },
         ]
       : []),
-    ...(item.projectId && showProject
-      ? [
-          {
-            key: "project",
-            label: "Open project",
-            icon: <FolderOpen />,
-            onSelect: () =>
-              navigate({
-                to: "/projects/$projectId",
-                params: { projectId: item.projectId ?? "" },
-              }),
-          },
-        ]
-      : []),
     ...(item.sandboxId
       ? [
           {
@@ -376,22 +382,19 @@ export function InboxItem({
           </h3>
           <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
             {label}
-            {showProject &&
-            item.projectTitle &&
-            item.projectTitle !== item.title ? (
+            {showProject && repo ? ` · ${repo}` : null}
+            {showProject && item.projectId ? (
               <>
                 {" · "}
-                {item.projectId ? (
-                  <Link
-                    to="/projects/$projectId"
-                    params={{ projectId: item.projectId }}
-                    className="underline-offset-2 hover:underline"
-                  >
-                    {item.projectTitle}
-                  </Link>
-                ) : (
-                  item.projectTitle
-                )}
+                <Link
+                  to="/projects/$projectId"
+                  params={{ projectId: item.projectId }}
+                  className="-my-3 inline-block py-3 font-medium text-foreground underline underline-offset-2 pointer-fine:my-0 pointer-fine:py-0"
+                >
+                  {item.projectTitle && item.projectTitle !== item.title
+                    ? item.projectTitle
+                    : "Open project"}
+                </Link>
               </>
             ) : null}
             {mine ? null : ` · waiting on ${item.ownerName}`}
@@ -440,7 +443,25 @@ export function InboxItem({
 
       <Facts item={item} sandboxDomain={sandboxDomain} />
 
-      {body && body.trim() !== heading.trim() ? (
+      {failure?.summary ? (
+        <div>
+          <p className="text-sm text-danger">{failure.summary}</p>
+          <Button
+            variant="link"
+            size="touch"
+            className="-ml-4 text-muted-foreground"
+            aria-expanded={errorShown}
+            onClick={() => setErrorShown((shown) => !shown)}
+          >
+            {errorShown ? "Hide the error" : "Show the error"}
+          </Button>
+          {errorShown ? (
+            <p className="whitespace-pre-wrap font-mono text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {body}
+            </p>
+          ) : null}
+        </div>
+      ) : body && body.trim() !== heading.trim() ? (
         <div className="space-y-1">
           <div
             ref={doc}
@@ -455,7 +476,7 @@ export function InboxItem({
               sandboxDomain={sandboxDomain}
               className={cn(
                 "max-w-[75ch]",
-                item.kind === "failure" && "text-danger",
+                failure && !failure.mild && "text-danger",
               )}
             />
           </div>
@@ -531,16 +552,18 @@ export function InboxItem({
               ) : null}
               {writing ? (
                 <MessageBox
-                  label={item.kind === "failure" ? "Retry message" : "Message"}
+                  label="Message"
                   placeholder="What should it do next?"
-                  text={
-                    draft?.text ?? (item.kind === "failure" ? "Try again." : "")
-                  }
+                  text={draft?.text ?? failure?.prefill ?? ""}
                   onTextChange={(text) => updateInboxDraft(item, { text })}
                   autoFocus={draft?.text === undefined}
                   pending={pending}
                   closed={closed}
-                  sendLabel={item.kind === "failure" ? "Retry" : "Send"}
+                  sendLabel={
+                    failure && failure.action !== "Reply"
+                      ? failure.action
+                      : "Send"
+                  }
                   onSend={(text) => answer({ kind: "message", text })}
                   onCancel={() => {
                     if (draft) updateInboxDraft(item, { text: undefined });
@@ -574,9 +597,13 @@ export function InboxItem({
                         variant="ghost"
                         size="touch"
                         loading={dismiss.isPending}
-                        onClick={() => dismiss.mutate(item.id)}
+                        onClick={() =>
+                          writtenOrPicked
+                            ? setDismissOpen(true)
+                            : dismiss.mutate(item.id)
+                        }
                       >
-                        Done
+                        Dismiss
                       </Button>
                       <Button
                         size="touch"
@@ -617,13 +644,31 @@ export function InboxItem({
                         Reply
                       </Button>
                       <Button
-                        variant={offerPullRequest ? "ghost" : "default"}
+                        variant={
+                          offerPullRequest || openPulls.length > 0
+                            ? "ghost"
+                            : "default"
+                        }
                         size="touch"
                         loading={dismiss.isPending}
                         onClick={() => dismiss.mutate(item.id)}
                       >
                         Done
                       </Button>
+                      {openPulls.map(({ url, href }) => (
+                        <Button key={url} asChild size="touch">
+                          <a
+                            href={href}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                          >
+                            <GitPullRequest />
+                            {openPulls.length > 1
+                              ? `Review ${pullRequestRepo(url)}`
+                              : "Review on GitHub"}
+                          </a>
+                        </Button>
+                      ))}
                       {offerPullRequest ? (
                         <Button
                           size="touch"
@@ -634,11 +679,15 @@ export function InboxItem({
                         </Button>
                       ) : null}
                     </>
-                  ) : item.kind === "failure" ? (
+                  ) : failure ? (
                     canRetry ? (
                       <Button size="touch" onClick={() => setWriting(true)}>
-                        {overBudget ? "Raise budget" : "Retry"}
+                        {overBudget && failure.action !== "Reply"
+                          ? "Raise budget"
+                          : failure.action}
                       </Button>
+                    ) : item.projectId && item.details.why !== "undelivered" ? (
+                      <StartAgain projectId={item.projectId} />
                     ) : null
                   ) : (
                     <Button size="touch" onClick={open}>

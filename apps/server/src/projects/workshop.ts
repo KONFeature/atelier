@@ -608,6 +608,7 @@ export class Workshop {
         data: {
           state: "restored",
           head: gate.head,
+          moved: restored.moved,
           text: takenOffMessage(project.id, restored.moved),
         },
       });

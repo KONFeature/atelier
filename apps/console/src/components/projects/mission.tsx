@@ -9,6 +9,7 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { CommandField, CommandList } from "@/components/projects/checks";
 import { Badge, type BadgeVariant } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { CollapsibleSection } from "@/components/ui/collapsible-section";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { NativeSelect } from "@/components/ui/native-select";
@@ -449,34 +450,33 @@ export function Repeat({ project }: { project: ProjectDetail }) {
   const offered = project.brief && project.status !== "failed";
   if (!mission && !offered && !editing) return null;
   return (
-    <section className="space-y-3" aria-labelledby="repeat-heading">
-      <h2 id="repeat-heading" className="text-lg font-semibold">
-        Repeat
-      </h2>
-      {editing ? (
-        <MissionForm project={project} onDone={() => setEditing(false)} />
-      ) : mission ? (
-        <MissionView
-          project={project}
-          mission={mission}
-          onEdit={() => setEditing(true)}
-        />
-      ) : (
-        <>
-          <p className="text-sm text-muted-foreground">
-            Run this again on a schedule, and keep only the work that improves a
-            number you choose.
-            {project.approvedAt ? "" : ` ${AFTER_APPROVAL}`}
-          </p>
-          <Button
-            variant="outline"
-            size="touch"
-            onClick={() => setEditing(true)}
-          >
-            Set up repeating
-          </Button>
-        </>
-      )}
-    </section>
+    <CollapsibleSection title="Repeat" defaultOpen={mission !== undefined}>
+      <div className="space-y-3">
+        {editing ? (
+          <MissionForm project={project} onDone={() => setEditing(false)} />
+        ) : mission ? (
+          <MissionView
+            project={project}
+            mission={mission}
+            onEdit={() => setEditing(true)}
+          />
+        ) : (
+          <>
+            <p className="text-sm text-muted-foreground">
+              Run this again on a schedule, and keep only the work that improves
+              a number you choose.
+              {project.approvedAt ? "" : ` ${AFTER_APPROVAL}`}
+            </p>
+            <Button
+              variant="outline"
+              size="touch"
+              onClick={() => setEditing(true)}
+            >
+              Set up repeating
+            </Button>
+          </>
+        )}
+      </div>
+    </CollapsibleSection>
   );
 }

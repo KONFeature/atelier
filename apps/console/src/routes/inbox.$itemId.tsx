@@ -1,20 +1,39 @@
+import type { InboxItemView } from "@atelier/spec";
 import { useQuery } from "@tanstack/react-query";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { currentUserQuery } from "@/api/queries/auth";
 import { inboxItemQuery } from "@/api/queries/inbox";
+import { projectDetailQuery } from "@/api/queries/projects";
 import { InboxItem } from "@/components/inbox/inbox-item";
 import { Skeleton } from "@/components/ui/skeleton";
+import { closedText } from "@/lib/inbox";
 
 /** Where a notification lands: one item, open, even once it is closed. */
 export const Route = createFileRoute("/inbox/$itemId")({
   component: InboxItemPage,
 });
 
-const CLOSED = {
-  answered: "This was answered.",
-  dismissed: "This was dismissed.",
-  resolved: "This closed on its own: nothing is needed anymore.",
-} as const;
+/** What became of a closed item, and where its project is. */
+function Closed({ item }: { item: InboxItemView }) {
+  const { data: project } = useQuery({
+    ...projectDetailQuery(item.projectId ?? ""),
+    enabled: item.projectId !== undefined,
+  });
+  return (
+    <div className="rounded-lg border border-dashed px-4 py-3 text-sm text-muted-foreground">
+      <p>{closedText(item, project)}</p>
+      {item.projectId ? (
+        <Link
+          to="/projects/$projectId"
+          params={{ projectId: item.projectId }}
+          className="inline-flex min-h-11 items-center font-medium text-foreground underline underline-offset-2 pointer-fine:min-h-0"
+        >
+          Open the project
+        </Link>
+      ) : null}
+    </div>
+  );
+}
 
 function InboxItemPage() {
   const { itemId } = Route.useParams();
@@ -31,16 +50,13 @@ function InboxItemPage() {
       </Link>
       {item ? (
         <>
-          {item.status === "open" ? null : (
-            <p className="rounded-lg border border-dashed px-4 py-3 text-sm text-muted-foreground">
-              {CLOSED[item.status]}
-            </p>
-          )}
+          {item.status === "open" ? null : <Closed item={item} />}
           <InboxItem
             key={item.id}
             item={item}
             mine={item.ownerId === user?.id}
             defaultExpanded
+            showProject={item.status === "open"}
           />
         </>
       ) : error ? (

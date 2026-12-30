@@ -1,7 +1,9 @@
 /** The launch box's unsent draft. The text and choices live in localStorage;
  * the files, too big for it, in IndexedDB. */
+import { normalizeBranch } from "@atelier/spec";
 import { type Static, Type } from "@sinclair/typebox";
 import { Check } from "@sinclair/typebox/value";
+import { repoLabel } from "./projects.ts";
 
 const LaunchDraftSchema = Type.Object({
   /** Who wrote it: an expired session never goes through the sign-out. */
@@ -13,13 +15,16 @@ const LaunchDraftSchema = Type.Object({
       name: Type.String(),
       fullName: Type.String(),
       cloneUrl: Type.String(),
-      defaultBranch: Type.String(),
+      /** Unknown for a repo that isn't in the person's list. */
+      defaultBranch: Type.Optional(Type.String()),
     }),
   ),
   /** Undefined for the default branch. */
   branch: Type.Optional(Type.String()),
   orgId: Type.Optional(Type.String()),
   budget: Type.String(),
+  /** The task was planned first, so that is the main button. */
+  start: Type.Optional(Type.Literal("plan")),
 });
 export type LaunchDraft = Static<typeof LaunchDraftSchema>;
 
@@ -45,6 +50,46 @@ export function saveLaunchDraft(draft: LaunchDraft): void {
   } catch {
     // Private mode / quota: the draft is a convenience, never an error.
   }
+}
+
+/** Fired on the window once the draft was filled from outside the box. */
+export const DRAFT_FILLED = "atelier:launch-draft";
+
+/** The repo and branch that launch a task again. */
+export function startRepo(
+  cloneUrl: string,
+  baseBranch: string | undefined,
+  listed: NonNullable<LaunchDraft["repo"]>[],
+): Pick<LaunchDraft, "repo" | "branch"> {
+  const fullName = repoLabel(cloneUrl);
+  const [owner = "", name = fullName] = fullName.split("/");
+  const found = listed.find(
+    (repo) => repo.fullName.toLowerCase() === fullName.toLowerCase(),
+  );
+  const branch =
+    baseBranch && found?.defaultBranch
+      ? normalizeBranch(baseBranch, found.defaultBranch)
+      : baseBranch;
+  return {
+    repo: found ? { ...found, cloneUrl } : { owner, name, fullName, cloneUrl },
+    branch,
+  };
+}
+
+/** Fill the launch box, without any files. False, and nothing changes, when it
+ * holds other text or files and `replace` isn't set: the person decides. */
+export async function fillLaunchDraft(
+  draft: LaunchDraft,
+  replace = false,
+): Promise<boolean> {
+  const { prompt } = loadLaunchDraft(draft.userId);
+  const files = await loadDraftFiles(draft.userId);
+  const other = prompt.trim() && prompt !== draft.prompt;
+  if (!replace && (other || files.length > 0)) return false;
+  if (files.length > 0) await saveDraftFiles(draft.userId, []);
+  saveLaunchDraft(draft);
+  globalThis.dispatchEvent?.(new Event(DRAFT_FILLED));
+  return true;
 }
 
 /** The dollars typed: undefined when empty, NaN when not an amount. */

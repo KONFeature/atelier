@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import type { CreateProjectRequest } from "@atelier/spec";
 import { ConflictError, ValidationError } from "../shared/errors.ts";
 import type { ProjectsContainer } from "./container.ts";
+import { InboxStore } from "./inbox.store.ts";
 import { ProjectStore } from "./project.store.ts";
 import { createHarness, useProjectsDatabase } from "./projects.test-support.ts";
 import type { PullRequestState } from "./pull-requests.ts";
@@ -587,9 +588,49 @@ describe("questions at the end of a turn", () => {
   });
 });
 
+describe("what a project shows", () => {
+  test("needs the most pressing of its open items", async () => {
+    const id = await launch();
+    expect(detail(id).needs).toBeUndefined();
+    await set({ state: "idle", lastReply: "Done." });
+    expect(detail(id).needs).toBe("result");
+    const store = new InboxStore();
+    const add = (kind: "question" | "review" | "failure") => {
+      const { id: _, status, ...item } = openItem();
+      store.put({ ...item, id: kind, dedupeKey: kind, kind, details: {} });
+    };
+    add("review");
+    // A review without checks to approve is a question.
+    expect(detail(id).needs).toBe("question");
+    store.close("review", "resolved");
+    add("failure");
+    expect(detail(id).needs).toBe("failure");
+  });
+
+  test("the last reply without its questions block", async () => {
+    const id = await launch();
+    await set({
+      state: "idle",
+      lastReply: 'Done.\n\n```questions\n[{"question":"Name?"}]\n```',
+    });
+    expect(detail(id).sessions[0]?.lastReply).toBe("Done.");
+  });
+});
+
 describe("open a pull request", () => {
   const offer = () => openItem().details.offerPullRequest;
   const done = { branch: "main", capturedAt: "" };
+
+  test("stays on the project once its result was closed", async () => {
+    const id = await launch({ repoUrl: "https://github.com/a/b" });
+    await set({ state: "idle", result: { ...done, diffStat: "1 file" } });
+    expect(detail(id).offerPullRequest).toBeUndefined();
+    server.inbox.dismiss(openItem(), "owner");
+    expect(detail(id).offerPullRequest).toBe(true);
+    h.tasks.ask(session(), "q1");
+    await server.supervisor.settled();
+    expect(detail(id).offerPullRequest).toBeUndefined();
+  });
 
   test("is offered for work no known pull request carries", async () => {
     const id = await launch({ repoUrl: "https://github.com/a/b" });

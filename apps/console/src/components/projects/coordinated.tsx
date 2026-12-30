@@ -7,23 +7,27 @@ import { Checks } from "@/components/projects/checks";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { CollapsibleSection } from "@/components/ui/collapsible-section";
+import { useNow } from "@/hooks/use-now";
 import { useSandboxDomain } from "@/hooks/use-sandbox-domain";
 import { formatRelativeTime } from "@/lib/formatters";
 import { costLabel } from "@/lib/inbox";
 import {
+  activityLabel,
   describeEvent,
-  isQuietRun,
+  heldByItem,
+  historyEvents,
+  isSessionBusy,
   mergeState,
   PHASES,
   ROLES,
   repoLabel,
-  SESSION_STATE,
+  sessionBadge,
 } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 
 /** Where the project is, and the last thing that happened. */
 export function Phase({ project }: { project: ProjectDetail }) {
-  const last = project.events.filter((event) => !isQuietRun(event)).at(-1);
+  const last = historyEvents(project.events).at(-1);
   const latest = last && describeEvent(last, project.sessions);
   return (
     <section className="space-y-2" aria-label="Progress">
@@ -110,7 +114,7 @@ export function CoordinatorMessage({
         Message the coordinator
       </h2>
       <p className="text-sm text-muted-foreground">
-        It plans the work and runs the sessions. Each session below also takes
+        It plans the work and runs the sessions. Each session above also takes
         its own messages.
       </p>
       <ToCredentials owner={otherOwner} />
@@ -136,13 +140,17 @@ function Session({
   const sandboxDomain = useSandboxDomain();
   const [reportOpen, setReportOpen] = useState(false);
   const [writing, setWriting] = useState(false);
-  const state = SESSION_STATE[session.state];
+  const now = useNow();
+  const state = sessionBadge(session, project.items);
   const merge = mergeState(session);
+  const held = heldByItem(session.taskId, project.items);
+  const reply = held.reply ? "" : session.lastReply;
+  const failed = project.status === "failed";
   const meta = [
     session.repoUrl ? repoLabel(session.repoUrl) : undefined,
     session.branch,
     costLabel(session.costUsd),
-    `active ${formatRelativeTime(session.lastActivityAt)}`,
+    activityLabel(session, now),
   ].filter(Boolean);
   return (
     <li className="space-y-2 p-3 sm:p-4">
@@ -164,23 +172,27 @@ function Session({
             : `${session.queuedMessages} messages waiting for the agent`}
         </p>
       ) : null}
-      {session.error ? (
+      {session.error && !held.error ? (
         <p className="text-sm text-danger [overflow-wrap:anywhere]">
           {session.error}
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
-        {session.lastReply ? (
+        {reply ? (
           <Button
             variant="outline"
             size="touch"
             aria-expanded={reportOpen}
             onClick={() => setReportOpen((open) => !open)}
           >
-            {reportOpen ? "Hide report" : "Last report"}
+            {reportOpen
+              ? "Hide report"
+              : isSessionBusy(session.state)
+                ? "Previous report"
+                : "Last report"}
           </Button>
         ) : null}
-        {project.status === "failed" ? null : (
+        {failed ? null : (
           <Button
             variant="ghost"
             size="touch"
@@ -191,9 +203,9 @@ function Session({
           </Button>
         )}
       </div>
-      {reportOpen ? (
+      {reportOpen && reply ? (
         <Markdown
-          text={session.lastReply}
+          text={reply}
           sandboxDomain={sandboxDomain}
           className="max-h-96 max-w-[75ch] overflow-y-auto"
         />
@@ -223,6 +235,7 @@ export function CoordinatedSessions({
   project: ProjectDetail;
   otherOwner: string | undefined;
 }) {
+  if (project.sessions.length === 0 && project.status === "failed") return null;
   return (
     <section className="space-y-3">
       <h2 className="text-lg font-semibold">Sessions</h2>

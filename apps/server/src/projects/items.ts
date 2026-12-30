@@ -94,6 +94,7 @@ export function briefItem(
     details: {
       proposedChecks,
       ...(roster.approvedOnce && { replacesApproved: true }),
+      ...(roster.sentBack && { afterComments: true as const }),
     },
   });
 }

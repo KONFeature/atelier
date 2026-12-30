@@ -3,18 +3,14 @@ import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
+import { currentUserQuery } from "@/api/queries/auth";
 import { projectsListQuery, type Scope } from "@/api/queries/projects";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { formatRelativeTime } from "@/lib/formatters";
 import { costLabel } from "@/lib/inbox";
-import {
-  isFinished,
-  isWorking,
-  PROJECT_STATUS,
-  repoLabel,
-} from "@/lib/projects";
+import { isFinished, isWorking, projectBadge, repoLabel } from "@/lib/projects";
 import { cn } from "@/lib/utils";
 
 function ProjectRow({
@@ -24,7 +20,8 @@ function ProjectRow({
   project: ProjectSummary;
   showOwner: boolean;
 }) {
-  const status = PROJECT_STATUS[project.status];
+  const { data: user } = useQuery(currentUserQuery());
+  const status = projectBadge(project, user?.id);
   const who = [
     showOwner ? project.ownerName : undefined,
     project.repoUrl ? repoLabel(project.repoUrl) : undefined,

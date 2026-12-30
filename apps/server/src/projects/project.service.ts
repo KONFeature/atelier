@@ -1,6 +1,7 @@
 /** What people do with projects, and how projects read. Callers check access. */
 import {
   type CreateProjectRequest,
+  type InboxKind,
   PROJECT_LIMITS,
   type ProjectDetail,
   type ProjectMessageRequest,
@@ -21,8 +22,8 @@ import { createChildLogger } from "../shared/lib/logger.ts";
 import type { RunCoordinator } from "./coordinator/contract.ts";
 import type { Deliveries } from "./deliveries.ts";
 import type { Hints } from "./hints.ts";
-import type { InboxService } from "./inbox.service.ts";
-import type { InboxStore } from "./inbox.store.ts";
+import { type InboxService, turnItemId } from "./inbox.service.ts";
+import type { InboxItem, InboxStore } from "./inbox.store.ts";
 import { branchName, type Integration } from "./integration.ts";
 import { briefItem, isBrief, openReview } from "./items.ts";
 import { decodeAttachments, sessionPrompt, titleOf } from "./launch.ts";
@@ -41,6 +42,7 @@ import {
   transaction,
 } from "./project.store.ts";
 import { firstExplorePrompt } from "./prompts.ts";
+import { readQuestions } from "./questions-block.ts";
 import { resolveChecks } from "./repos.ts";
 import {
   awaitsApproval,
@@ -66,6 +68,18 @@ import type { Supervisor } from "./supervisor.ts";
 const log = createChildLogger("projects");
 
 const DETAIL_EVENTS = 200;
+
+/** Most pressing first. */
+const NEEDS: InboxKind[] = ["failure", "question", "review", "result"];
+
+function needsOf(items: InboxItem[]) {
+  // Without checks to approve, a review is the coordinator asking something.
+  const kinds = items.map((i) =>
+    i.kind === "review" && !isBrief(i) ? "question" : i.kind,
+  );
+  const needs = NEEDS.find((kind) => kinds.includes(kind));
+  return needs && { needs };
+}
 
 export interface ProjectServiceDeps {
   tasks: ProjectTasks;
@@ -136,6 +150,10 @@ export class ProjectService {
       ...((project.mission || rounds.length > 0) && { rounds }),
       ...(overAt !== undefined && { missionOver: true }),
       ...(project.branch && { branch: project.branch }),
+      ...(project.baseBranch && { baseBranch: project.baseBranch }),
+      ...(this.offersPullRequest(project, sessions) && {
+        offerPullRequest: true as const,
+      }),
       sessions:
         project.mode === "coordinated"
           ? readRoster(project, this.deps).sessions.map((s) =>
@@ -147,7 +165,8 @@ export class ProjectService {
               role: s.role ?? "solo",
               state: s.state,
               ...(s.branch && { branch: s.branch }),
-              lastReply: s.lastReply,
+              // Its questions are in the inbox item, not to be read as raw JSON.
+              lastReply: readQuestions(s.lastReply)?.body ?? s.lastReply,
               ...(s.lastError && { error: s.lastError }),
               queuedMessages: s.queuedMessages,
               costUsd: s.costUsd,
@@ -191,6 +210,7 @@ export class ProjectService {
       ...(repo && { repoUrl: repo }),
       ...(integration && { integration }),
       ...(isGivenUp(session) && { givenUp: true }),
+      // No item holds a promoted session's questions, so they stay readable.
       lastReply: task?.lastReply ?? "",
       ...(error && { error }),
       queuedMessages: task?.queuedMessages ?? 0,
@@ -198,6 +218,32 @@ export class ProjectService {
       lastActivityAt: task?.lastActivityAt ?? createdAt,
       createdAt,
     };
+  }
+
+  /** A person said "Done" to a result whose work has no pull request. An open
+   * item offers it itself, and an answered one has a turn on its way. */
+  private offersPullRequest(
+    project: Project,
+    sessions: TaskSnapshot[],
+  ): boolean {
+    const [session] = sessions;
+    if (
+      project.mode !== "solo" ||
+      project.lifecycle !== "active" ||
+      session?.state !== "idle" ||
+      session.queuedMessages > 0 ||
+      pullsOf(project).length > 0 ||
+      isOverBudget(project, sessions)
+    ) {
+      return false;
+    }
+    const { inbox } = this.deps;
+    const item = inbox.get(turnItemId(session, "result"));
+    return (
+      item?.status === "dismissed" &&
+      !!item.details.offerPullRequest &&
+      !inbox.open({ projectId: project.id }).some((i) => i.kind === "question")
+    );
   }
 
   private sessions(projectId: string): TaskSnapshot[] {
@@ -245,6 +291,7 @@ export class ProjectService {
       ...(others && { otherRepos: others.length }),
       ...(project.sandboxId && { sandboxId: project.sandboxId }),
       openItems,
+      ...needsOf(items),
       costUsd: spent(project, sessions),
       ...(project.budgetUsd !== null && { budgetUsd: project.budgetUsd }),
       ...(pullRequests.length > 0 && { pullRequests }),

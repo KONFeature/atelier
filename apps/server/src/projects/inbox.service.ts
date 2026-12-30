@@ -134,6 +134,7 @@ export class InboxService {
       ...(project && { projectId: project.id, projectTitle: project.title }),
       ...(item.taskId && { taskId: item.taskId }),
       ...(sandboxId && { sandboxId }),
+      ...(item.answer && { answeredWith: item.answer.kind }),
       createdAt: item.createdAt,
       updatedAt: item.updatedAt,
     };
@@ -273,7 +274,7 @@ export class InboxService {
       dedupeKey: `${UNDELIVERED}${id}`,
       title: "Your message wasn't delivered",
       body: `${reason}\n\nYou wrote:\n\n${text}`,
-      details: {},
+      details: { why: "undelivered", message: text },
     };
     if (inbox.put(item) === "created") this.announce(item);
   }
@@ -324,7 +325,10 @@ export class InboxService {
         task.state === "failed"
           ? (task.lastError ?? "The session failed.")
           : `The session stopped before it was done.\n\n${task.lastReply}`,
-      details: git,
+      details:
+        task.state === "failed" && task.lastError
+          ? { ...git, why: "error" }
+          : git,
     };
   }
 

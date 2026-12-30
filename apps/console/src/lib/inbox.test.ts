@@ -3,7 +3,9 @@ import type { PullRequestView, QuestionField } from "@atelier/spec";
 import {
   answerValues,
   checksLabel,
+  closedText,
   costLabel,
+  failureWords,
   ownPath,
   QUOTE_CHARS,
   quoteOf,
@@ -15,6 +17,23 @@ const field = (
   type: QuestionField["type"],
   required = false,
 ): QuestionField => ({ key, label: key, type, required });
+
+test("an item made before items said why still reads Failed, with Retry", () => {
+  expect(failureWords({})).toEqual({
+    label: "Failed",
+    mild: false,
+    action: "Retry",
+    prefill: "Try again.",
+    summary: undefined,
+  });
+  expect(failureWords({ why: "silent" }).label).toBe("Quiet for a while");
+});
+
+test("a refused message is sent again as it was written", () => {
+  const words = failureWords({ why: "undelivered", message: "Check Firefox" });
+  expect(words.action).toBe("Send again");
+  expect(words.prefill).toBe("Check Firefox");
+});
 
 test("a review sends quoted comments, then the general one", () => {
   expect(
@@ -118,6 +137,33 @@ test("an unknown cost is not zero", () => {
   expect(costLabel(null)).toBeUndefined();
   expect(costLabel(0)).toBe("$0.00 at list price");
   expect(costLabel(0.004)).toBe("<$0.01 at list price");
+});
+
+test("a sent-back plan promises a new version only until one came", () => {
+  const item = {
+    status: "answered" as const,
+    answeredWith: "revise" as const,
+    details: {},
+    updatedAt: "2026-01-02",
+  };
+  const after = (kinds: "brief"[], approvedAt?: string) =>
+    closedText(item, {
+      approvedAt,
+      status: "running",
+      events: ["2026-01-01", ...kinds.map(() => "2026-01-03")].map(
+        (at, seq) => ({
+          seq,
+          at,
+          kind: kinds[seq - 1] ?? "brief",
+          actor: { kind: "supervisor" as const },
+          data: {},
+        }),
+      ),
+    });
+  expect(after([])).toContain("new version");
+  expect(after([], "2026-01-01")).toContain("new version");
+  expect(after(["brief"])).toBe("This was answered.");
+  expect(after([], "2026-01-03")).toBe("This was answered.");
 });
 
 test("ownPath keeps same-origin paths only", () => {

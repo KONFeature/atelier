@@ -1,6 +1,8 @@
 /** The inbox's pure logic: what an answer must hold and what a row says. */
 import type {
   InboxDetails,
+  InboxItemView,
+  ProjectDetail,
   QuestionAnswer,
   QuestionField,
 } from "@atelier/spec";
@@ -23,6 +25,66 @@ export function answerValues(
     else if (field.required) return undefined;
   }
   return Object.keys(answer).length > 0 ? answer : undefined;
+}
+
+const WHY = {
+  silent: "Quiet for a while",
+  stalled: "Stopped moving",
+  budget: "Budget reached",
+};
+
+/** How a failure item reads. One made before items said why is "Failed". */
+export function failureWords({ why, message }: InboxDetails) {
+  const mild = why === "silent" || why === "stalled" || why === "budget";
+  // Nothing broke: the person writes, rather than retries.
+  const reply = why === "silent" || why === "stalled";
+  return {
+    label: mild ? WHY[why] : "Failed",
+    mild,
+    action: reply ? "Reply" : message ? "Send again" : "Retry",
+    /** What the box holds before the person writes. */
+    prefill: reply ? "" : (message ?? "Try again."),
+    /** The plain sentence above a body that is a raw error. */
+    summary:
+      why === "launch"
+        ? "The project couldn't start."
+        : why === "error"
+          ? "The session stopped on an error."
+          : undefined,
+  };
+}
+
+/** What a closed item of a project says on its own page. */
+export function closedText(
+  {
+    status,
+    answeredWith,
+    details,
+    updatedAt,
+  }: Pick<InboxItemView, "status" | "answeredWith" | "details" | "updatedAt">,
+  project: Pick<ProjectDetail, "status" | "events" | "approvedAt"> | undefined,
+): string | undefined {
+  if (status === "open") return undefined;
+  if (status === "dismissed") return "This was dismissed.";
+  if (status === "resolved") {
+    return "This closed on its own: nothing is needed anymore.";
+  }
+  // Only say the agent works when it does.
+  if (project?.status !== "running" && project?.status !== "starting") {
+    return "This was answered.";
+  }
+  if (answeredWith === "revise") {
+    // The events are only the latest ones: an old approval may be gone.
+    const came =
+      (project.approvedAt ?? "") > updatedAt ||
+      project.events.some((e) => e.kind === "brief" && e.at > updatedAt);
+    return came
+      ? "This was answered."
+      : "Sent. The new version will arrive in your inbox.";
+  }
+  return answeredWith === "approve" && details.proposedChecks
+    ? "Approved. The work starts."
+    : "Sent. The agent goes on from your answer.";
 }
 
 export const OPEN_PULL_REQUEST =
