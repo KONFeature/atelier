@@ -15,6 +15,7 @@ import {
   CATEGORIES,
   type Category,
   type Closed,
+  CWE,
   findingOf,
   HEADING,
   type PostedComment,
@@ -24,6 +25,8 @@ import {
   SEVERITIES,
   type Severity,
   type Since,
+  THREATS,
+  type Threat,
 } from "./github-review.ts";
 import type { Limited, Limits } from "./limits.ts";
 import type { IssueComment } from "./progress.ts";
@@ -39,6 +42,9 @@ export interface StoredFinding {
   line?: number;
   /** An improvement's (github-review.ts's `Finding`). */
   category?: Category;
+  /** A security finding's. */
+  threat?: Threat;
+  cwe?: string;
 }
 
 export interface ReviewState {
@@ -55,6 +61,8 @@ export interface ReviewState {
    * what changed since only. Without it, in the whole PR: the review before
    * this action had the agent for improvements, or whose agent failed. */
   improvements?: boolean;
+  /** The last head the security audit (security.ts) fully covered. */
+  security?: string;
 }
 
 /** A comment someone wrote on a finding's thread, or on the PR. */
@@ -63,6 +71,7 @@ export interface Reply {
   body: string;
 }
 
+const SHA = /^[0-9a-f]{40}$/;
 const STATE = /<!-- agent-review-state:1:([A-Za-z0-9+/=]+) -->/g;
 /** The state's room in the review's body (GitHub's limit is 65,536 characters),
  * the rest being the review's text. */
@@ -90,16 +99,18 @@ export function encodeState(state: ReviewState): string {
       body: finding.body.slice(0, length),
     })),
   });
+  // Without its open findings, the next audit reads the whole PR again.
+  const { security: _security, ...unaudited } = state;
   const candidates = [
     state,
     cut(500),
     cut(0),
     {
-      ...state,
+      ...unaudited,
       open: [],
       dismissed: state.dismissed.slice(-MAX_DISMISSED_ALONE),
     },
-    { ...state, open: [], dismissed: [] },
+    { ...unaudited, open: [], dismissed: [] },
   ];
   let block = "";
   for (const candidate of candidates) {
@@ -127,11 +138,13 @@ export function decodeState(body: string | null): ReviewState | undefined {
       gunzipSync(Buffer.from(encoded, "base64")).toString(),
     );
     if (!isObject(state)) return undefined;
-    const { head, nextId, open, dismissed, improvements } = state;
+    const { head, nextId, open, dismissed, improvements, security } = state;
     const valid =
       (improvements === undefined || typeof improvements === "boolean") &&
+      (security === undefined ||
+        (typeof security === "string" && SHA.test(security))) &&
       typeof head === "string" &&
-      /^[0-9a-f]{40}$/.test(head) &&
+      SHA.test(head) &&
       Number.isInteger(nextId) &&
       Array.isArray(open) &&
       open.every(
@@ -145,7 +158,11 @@ export function decodeState(body: string | null): ReviewState | undefined {
           (finding.path === undefined || typeof finding.path === "string") &&
           (finding.line === undefined || Number.isInteger(finding.line)) &&
           (finding.category === undefined ||
-            CATEGORIES.includes(finding.category as Category)),
+            CATEGORIES.includes(finding.category as Category)) &&
+          (finding.threat === undefined ||
+            THREATS.includes(finding.threat as Threat)) &&
+          (finding.cwe === undefined ||
+            (typeof finding.cwe === "string" && CWE.test(finding.cwe))),
       ) &&
       Array.isArray(dismissed) &&
       dismissed.every(
@@ -289,20 +306,20 @@ export function conversationSince(
 
 /**
  * The agents' review (both files in one) merged with the earlier one: its new
- * findings get the next ids, the ones it carries keep theirs. Of its new minor
- * issues and improvements, it keeps the first of each kind up to `limits`
+ * findings get the next ids, the ones it carries keep theirs, and their threat.
+ * Of its new minor issues, security findings and improvements, it keeps the first of each kind up to `limits`
  * (limits.ts): the others are `dropped`, and get no id. An earlier finding it
  * calls open without writing it again, or doesn't rule on, is posted as it was,
  * off the diff's lines (they may have moved). Returns what to post, what became
- * of the earlier findings, and the state for the next, which says whether
- * `improvements` were looked for up to `head` (`ReviewState`).
+ * of the earlier findings, and the state for the next, which says what was
+ * `covered` (`ReviewState`).
  */
 export function resolve(
   result: ReviewFile,
   earlier: ReviewState | undefined,
   head: string,
   limits: Limits,
-  improvements = false,
+  covered: { improvements?: boolean; security?: string | undefined } = {},
 ): {
   findings: PostedFinding[];
   /** The new findings past `limits`, per kind. */
@@ -317,7 +334,12 @@ export function resolve(
   ) as Limits;
   const kept = result.findings.filter((finding) => {
     const kind: Limited | undefined =
-      finding.category ?? (finding.severity === "minor" ? "minor" : undefined);
+      finding.category ??
+      (finding.severity !== "minor"
+        ? undefined
+        : finding.threat
+          ? "security"
+          : "minor");
     if (finding.previous !== undefined || kind === undefined) return true;
     if (left[kind] > 0) {
       left[kind] -= 1;
@@ -326,10 +348,18 @@ export function resolve(
     dropped[kind] += 1;
     return false;
   });
-  const findings: PostedFinding[] = kept.map(({ previous, ...finding }) => ({
-    ...finding,
-    id: previous ?? `F${nextId++}`,
-  }));
+  const findings: PostedFinding[] = kept.map(({ previous, ...finding }) => {
+    // The issues' agent rules on the audit's findings when no audit runs, and
+    // its file has no threat.
+    const old = earlier?.open.find((open) => open.id === previous);
+    return {
+      ...finding,
+      ...(!finding.threat && old?.threat
+        ? { threat: old.threat, ...(old.cwe ? { cwe: old.cwe } : {}) }
+        : {}),
+      id: previous ?? `F${nextId++}`,
+    };
+  });
   const carried = new Set(kept.flatMap((finding) => finding.previous ?? []));
   const verdicts = new Map(
     result.previous.map((verdict) => [verdict.id, verdict]),
@@ -354,7 +384,7 @@ export function resolve(
     }
   }
   const stored = findings.map(
-    ({ id, severity, title, body, path, line, category }) => ({
+    ({ id, severity, title, body, path, line, category, threat, cwe }) => ({
       id: id as string,
       severity,
       title,
@@ -362,6 +392,8 @@ export function resolve(
       ...(path ? { path } : {}),
       ...(line ? { line } : {}),
       ...(category ? { category } : {}),
+      ...(threat ? { threat } : {}),
+      ...(cwe ? { cwe } : {}),
     }),
   );
   return {
@@ -376,7 +408,8 @@ export function resolve(
         ...(earlier?.dismissed ?? []),
         ...(since?.dismissed ?? []),
       ].slice(-MAX_DISMISSED),
-      ...(improvements ? { improvements } : {}),
+      ...(covered.improvements ? { improvements: true } : {}),
+      ...(covered.security ? { security: covered.security } : {}),
     },
   };
 }

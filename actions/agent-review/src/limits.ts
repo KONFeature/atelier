@@ -1,7 +1,8 @@
 /**
  * How many new findings a review reports at most, for each kind that never
- * blocks: minor issues (prompt.ts), and each category of improvement
- * (improvements.ts). Critical and major issues have no limit.
+ * blocks: minor issues (prompt.ts), the security audit's minor findings
+ * (security.ts), and each category of improvement (improvements.ts). Critical
+ * and major issues have no limit.
  *
  * The workflow's `allowed-findings` gives each kind's number for a diff of up
  * to REFERENCE_LINES changed lines, lockfiles aside. A bigger diff gets more,
@@ -10,7 +11,7 @@
  * costs the author a round each. A kind set to 0 is not reported at all: with
  * every category at 0, no improvement is looked for.
  *
- * A later review reports no new minor issue: a new round of small things on
+ * A later review reports no new minor issue or security finding: a new round of small things on
  * every push never ends. When the earlier review looked for improvements, a
  * later one reports new improvements on what changed since only, in proportion
  * to its size, past which it gets what a first review of that size would.
@@ -18,13 +19,14 @@
 import { CATEGORIES, type Category } from "./github-review.ts";
 
 /** The kinds of findings with a limit. */
-export const LIMITED = ["minor", ...CATEGORIES] as const;
+export const LIMITED = ["minor", "security", ...CATEGORIES] as const;
 export type Limited = (typeof LIMITED)[number];
 export type Limits = Record<Limited, number>;
 
 /** What `allowed-findings` sets when it leaves a kind out. */
 export const DEFAULT_ALLOWED: Readonly<Limits> = {
   minor: 5,
+  security: 3,
   performance: 3,
   duplication: 3,
   conventions: 3,
@@ -80,9 +82,9 @@ export function scaled(allowed: number, lines: number): number {
 
 /**
  * The new findings a review of a diff of `lines` changed lines reports at most,
- * per kind. A `later` one reports no new minor issue. Improvements are limited
- * for the whole diff, or, with `improvementsSince`, for the lines changed since
- * an earlier review that looked for them.
+ * per kind. A `later` one reports no new minor issue or security finding.
+ * Improvements are limited for the whole diff, or, with `improvementsSince`,
+ * for the lines changed since an earlier review that looked for them.
  */
 export function findingLimits(
   allowed: Limits,
@@ -90,8 +92,8 @@ export function findingLimits(
 ): Limits {
   const since = review.improvementsSince;
   const limit = (kind: Limited) => {
-    if (kind === "minor")
-      return review.later ? 0 : scaled(allowed.minor, review.lines);
+    if (kind === "minor" || kind === "security")
+      return review.later ? 0 : scaled(allowed[kind], review.lines);
     if (since === undefined) return scaled(allowed[kind], review.lines);
     return Math.min(
       scaled(allowed[kind], since),

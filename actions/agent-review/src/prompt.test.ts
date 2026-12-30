@@ -20,6 +20,7 @@ const prompt = (
     maxMinors?: number;
     improvements?: Category[];
     concurrent?: boolean;
+    audited?: boolean;
   } = {},
 ) =>
   reviewPrompt({
@@ -51,6 +52,7 @@ const prompt = (
     maxMinors: options.maxMinors ?? 5,
     improvements: options.improvements ?? [],
     ...(options.concurrent ? { concurrent: true } : {}),
+    ...(options.audited ? { audited: true } : {}),
     output: "/home/dev/review.json",
   });
 
@@ -179,7 +181,7 @@ describe("sub-agents", () => {
     ].join("\n");
     expect(listedFiles(tsv)).toEqual([
       file("src/a.ts", 12, 3),
-      file("src/b.ts", 0, 0),
+      { ...file("src/b.ts", 0, 0), from: "src/old.ts" },
       file("bun.lock", 4_000, 0),
     ]);
     expect(changedLines(listedFiles(tsv))).toBe(15);
@@ -264,6 +266,24 @@ describe("with an agent for improvements after it", () => {
       "Another agent, at the same time, looks for improvements that aren't bugs",
     );
     expect(text).not.toContain("after you");
+  });
+});
+
+describe("with a security audit", () => {
+  test("leaves security to it", () => {
+    for (const subagents of [{}, false] as const) {
+      const text = prompt(undefined, { audited: true, subagents });
+      expect(text).toContain("leave security problems to it");
+      expect(text).not.toContain("security (secrets");
+      expect(text).not.toContain("open a security hole");
+    }
+  });
+
+  test("without one, security is its own concern", () => {
+    const text = prompt();
+    expect(text).toContain("security (secrets");
+    expect(text).toContain("open a security hole");
+    expect(text).not.toContain("leave security problems to it");
   });
 });
 

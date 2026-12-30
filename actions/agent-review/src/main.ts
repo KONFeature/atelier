@@ -6,20 +6,22 @@
  *    the repository's prebuild, at the PR's head;
  * 2. the PR's diff written to files there (diff-files.sh), since the agent's
  *    sub-agents can't run git;
- * 3. two tasks for its coding agent (pi), at the same time when the sandbox's
+ * 3. tasks for its coding agent (pi), at the same time when the sandbox's
  *    pi-acp can (`PARALLEL`), else one after the other (`ISSUES_SHARE`), each
  *    with its own sub-agents, each writing its findings to a file. After an
  *    earlier agent review, each gets that review's open findings of its kind,
  *    the replies to them and what changed since (memory.ts). How many minor
  *    findings and improvements a review reports grows with the diff
  *    (limits.ts):
- *    a. one reviews the PR's diff (merge base to head) for issues (prompt.ts).
- *       Its file is read back, checked, and posted as a review on the PR with
- *       the job's token (github-review.ts), saying improvements are on the
- *       way, with what the next review starts from hidden in it; the earlier
- *       reviews are collapsed;
- *    b. the other for improvements (improvements.ts), told what the first
- *       reported when it runs after it. Its findings are added to that
+ *    a. one reviews the PR's diff (merge base to head) for issues (prompt.ts);
+ *    b. with `security-models`, one audits its security (security.ts), a full
+ *       audit per model. The files of both are read back, checked, and posted
+ *       as one review on the PR with the job's token (github-review.ts),
+ *       saying improvements are on the way, with what the next review starts
+ *       from hidden in it; the earlier reviews are collapsed. If the audit
+ *       fails, the review says so;
+ *    c. the last for improvements (improvements.ts), told what the others
+ *       reported when it runs after them. Its findings are added to that
  *       review's body, which they never leave (no comment), or posted with it
  *       when done first. If it fails, the review says so;
  * 4. the sandbox destroyed, whatever happened.
@@ -104,6 +106,7 @@ import {
   type SubagentSetting,
   withSubagents,
 } from "./prompt.ts";
+import { auditedPaths, securityPrompt } from "./security.ts";
 
 const { log, warn, notice, fail, env, minutes } = job(
   "agent-review",
@@ -127,15 +130,17 @@ const ATELIER_MCP = `${ATELIER}/mcp`;
 const IMAGE = process.env.IMAGE || "dev-base";
 const REVIEW_FILE = `${HOME}/agent-review.json`;
 const IMPROVEMENTS_FILE = `${HOME}/agent-review-improvements.json`;
+const SECURITY_FILE = `${HOME}/agent-review-security.json`;
 /** Where diff-files.sh writes the diff: outside the clone, so it's no change to
  * review. */
 const DIFF_DIR = `${HOME}/agent-review-diff`;
 /**
- * The issues' agent's share of the agents' time, when the improvements' one
- * follows it: that one gets what's left.
+ * The share of the agents' time for the issues' agent and the security audit,
+ * split evenly between them, when the improvements' one follows: that one gets
+ * what's left.
  *
  * They follow each other with `PARALLEL` off, or when the sandbox's pi-acp
- * can't run both (`runsSessionsAtOnce`): upstream pi-acp (0.0.33 to 0.0.35)
+ * can't run them at once (`runsSessionsAtOnce`): upstream pi-acp (0.0.33 to 0.0.35)
  * keeps one live session. A new one closes the others (`closeAllExcept` in its
  * `newSession` and `loadSession`), which kills their pi process: a turn in
  * flight is aborted, its sub-agents stopped, and its ACP prompt never answered
@@ -145,9 +150,9 @@ const DIFF_DIR = `${HOME}/agent-review-diff`;
  * steps (`reviewRange`), so that the issues don't wait for the improvements.
  */
 const ISSUES_SHARE = 0.7;
-/** Below this, no time for the improvements: they're not reviewed. */
-const MIN_IMPROVEMENTS_MINUTES = 3;
-/** The workflow's `parallel`: both agents at once, each with the whole time,
+/** Below this, no time for another agent: it doesn't run. */
+const MIN_AGENT_MINUTES = 3;
+/** The workflow's `parallel`: the agents at once, each with the whole time,
  * when the sandbox's pi-acp can (ISSUES_SHARE). */
 const PARALLEL = (() => {
   const value = (process.env.PARALLEL || "true").trim();
@@ -186,6 +191,33 @@ const CATEGORIES = improvementCategories(ALLOWED);
 const TOOLBOXES = (process.env.TOOLBOXES ?? "").split(/[\s,]+/).filter(Boolean);
 for (const selector of TOOLBOXES)
   if (!ID.test(selector)) fail(`toolboxes: no toolbox selector: "${selector}"`);
+/** The models the security audit runs on, one audit each. None: no audit. */
+const SECURITY_MODELS = [
+  ...new Set((process.env.SECURITY_MODELS ?? "").split(/[\s,]+/)),
+].filter(Boolean);
+for (const model of SECURITY_MODELS)
+  if (!ID.test(model)) fail(`security-models: no model id: "${model}"`);
+/** The globs a PR's changed files must match for the audit to run. */
+const SECURITY_PATHS = (process.env.SECURITY_PATHS ?? "")
+  .split("\n")
+  .map((path) => path.trim())
+  .filter(Boolean);
+if (SECURITY_PATHS.length > 0 && SECURITY_MODELS.length === 0)
+  fail("security-paths is set without security-models: no audit would run");
+for (const path of SECURITY_PATHS)
+  if (/^!?(\.?\/)|\/$/.test(path))
+    fail(
+      `security-paths: "${path}" never matches: write it from the repository's root, as apps/server/**`,
+    );
+if (
+  SECURITY_PATHS.length > 0 &&
+  SECURITY_PATHS.every((path) => path.startsWith("!"))
+)
+  fail(
+    "security-paths only excludes: add what to audit, as apps/server/** (or ** for everything)",
+  );
+if (SECURITY_MODELS.length > 0 && SUBAGENTS === "never")
+  fail("security-models needs sub-agents: subagents can't be never");
 /** What the repository adds to the prompt, from its workflow and from a file
  * read at the PR's base, so a PR can't rewrite the rules it's reviewed by. */
 const INSTRUCTIONS = process.env.INSTRUCTIONS?.trim() ?? "";
@@ -325,6 +357,7 @@ async function readReviewFile(
     `${HOME}/${repositoryName}`,
     earlier,
     lane,
+    SECURITY_MODELS,
   );
 }
 
@@ -376,7 +409,7 @@ async function reviewTask(
         { taskId: task.taskId },
         `${output} can't be used: ${(error as Error).message}. Write it again as the schema says, ` +
           `check it with \`jq . ${output}\`, then reply with the number of findings per ` +
-          `${lane === "issues" ? "severity" : "category"}.`,
+          `${lane === "improvements" ? "category" : "severity"}.`,
         deadline,
         label,
       );
@@ -650,6 +683,19 @@ async function reviewRange(
           : "none";
     const reviewed =
       scope === "diff" ? files : scope === "delta" ? deltaFiles : [];
+    // `security-paths` only triggers the audit, on what changed since the
+    // earlier review once it has audited. It reads that alone when it covered
+    // that review's head; a push gone by unaudited, the whole PR.
+    const auditedBefore =
+      earlier?.state.security !== undefined && delta !== "unavailable";
+    const securityScope =
+      SECURITY_MODELS.length > 0 &&
+      auditedPaths(SECURITY_PATHS, auditedBefore ? deltaFiles : files)
+        ? auditedBefore && earlier?.state.security === earlier?.state.head
+          ? "delta"
+          : "diff"
+        : undefined;
+    const withAudit = securityScope !== undefined;
     const limits = findingLimits(ALLOWED, {
       lines,
       later: earlier !== undefined,
@@ -667,7 +713,12 @@ async function reviewRange(
         delta,
         open: earlier.prompt.open.filter(keep),
       };
-    const issuesEarlier = earlierOf((finding) => !finding.category);
+    const audits = (finding: StoredFinding) =>
+      withAudit && finding.threat !== undefined;
+    const issuesEarlier = earlierOf(
+      (finding) => !finding.category && !audits(finding),
+    );
+    const securityEarlier = earlierOf(audits);
     const improvementsEarlier = earlierOf(
       (finding) =>
         finding.category !== undefined && CATEGORIES.includes(finding.category),
@@ -694,8 +745,16 @@ async function reviewRange(
         (withImprovements
           ? `improvements in ${scope === "diff" ? "the whole PR" : scope === "delta" ? "what changed since" : "nothing new"}: ` +
             `${improvementSubagents ? "with sub-agents" : "the agent alone"}, at most ${CATEGORIES.map((category) => `${limits[category]} ${category}`).join(", ")}`
-          : "no improvements"),
+          : "no improvements") +
+        (withAudit
+          ? `; security audit by ${SECURITY_MODELS.join(", ")} of ${securityScope === "diff" ? "the whole PR" : "what changed since"}, at most ${limits.security} new minor`
+          : ""),
     );
+    if (SECURITY_MODELS.length > 0 && !withAudit) {
+      if (SECURITY_PATHS.length > 0)
+        notice("no security audit: no changed file matches security-paths");
+      else log("no security audit: nothing new");
+    }
     if (
       !subagents &&
       !(withImprovements && improvementSubagents) &&
@@ -727,22 +786,27 @@ async function reviewRange(
     const target = { sandboxId, cwd };
     // Each agent in its own task. At once, each with the whole time, when the
     // sandbox's pi-acp can (PARALLEL); else one after the other
-    // (ISSUES_SHARE): the issues' first, the improvements' with what's left,
-    // told what the issues' reported. The improvements' failure doesn't take
-    // the issues' review with it.
+    // (ISSUES_SHARE): the issues', the audit, then the improvements' with
+    // what's left, told what the others reported. A failure of the last two
+    // doesn't take the issues' review with it.
+    const several = withImprovements || withAudit;
     const parallel =
-      withImprovements &&
-      PARALLEL &&
-      (await runsSessionsAtOnce(sandboxId, cwd));
-    if (withImprovements && PARALLEL && !parallel)
+      several && PARALLEL && (await runsSessionsAtOnce(sandboxId, cwd));
+    if (several && PARALLEL && !parallel)
       log(
         "the sandbox's pi-acp runs one session at a time (not @konfeature/pi-acp): the agents run one after the other",
       );
     else if (parallel) log("the agents run at the same time");
-    const issuesMinutes =
-      withImprovements && !parallel
-        ? Math.max(1, Math.round(TASK_MINUTES * ISSUES_SHARE))
-        : TASK_MINUTES;
+    // One after the other, the audit takes half of the issues' time.
+    const issuesMinutes = parallel
+      ? TASK_MINUTES
+      : Math.max(
+          1,
+          Math.round(
+            (TASK_MINUTES * (withImprovements ? ISSUES_SHARE : 1)) /
+              (withAudit ? 2 : 1),
+          ),
+        );
     const runImprovements = (
       minutes: number,
       reported: ReviewFile["findings"],
@@ -769,13 +833,51 @@ async function reviewRange(
         (file) => ({ file }),
         (error: Error) => ({ failed: error.message }),
       );
-    // Never rejects: an issues' failure leaves it to the sandbox's destroy.
+    const runSecurity = (
+      minutes: number,
+      until: Deadline,
+    ): Promise<{ file: ReviewFile } | { failed: string }> =>
+      reviewTask(
+        target,
+        "security",
+        securityPrompt({
+          ...pull,
+          minutes,
+          ...(securityEarlier ? { earlier: securityEarlier } : {}),
+          subagents: model,
+          models: SECURITY_MODELS,
+          scope: securityScope as "diff" | "delta",
+          maxMinors: limits.security,
+          concurrent: parallel,
+          output: SECURITY_FILE,
+        }),
+        SECURITY_FILE,
+        ids(securityEarlier),
+        until,
+      ).then(
+        (file) => {
+          console.log(`[agent-review] security file: ${JSON.stringify(file)}`);
+          const missing = SECURITY_MODELS.filter(
+            (name) => !file.models?.includes(name),
+          );
+          if (missing.length === 0) return { file };
+          if (missing.length === SECURITY_MODELS.length)
+            return { failed: "no model's audit came back" };
+          warn(`no security audit came back from ${missing.join(", ")}`);
+          return { file };
+        },
+        (error: Error) => ({ failed: error.message }),
+      );
+    // Neither rejects: an issues' failure leaves them to the sandbox's destroy.
+    const auditAlongside =
+      parallel && withAudit ? runSecurity(TASK_MINUTES, deadline) : undefined;
     let improvementsDone = false;
-    const alongside = parallel
-      ? runImprovements(TASK_MINUTES, []).finally(() => {
-          improvementsDone = true;
-        })
-      : undefined;
+    const alongside =
+      parallel && withImprovements
+        ? runImprovements(TASK_MINUTES, []).finally(() => {
+            improvementsDone = true;
+          })
+        : undefined;
     const issues = await reviewTask(
       target,
       "issues",
@@ -786,6 +888,7 @@ async function reviewRange(
         subagents: subagents ? model : false,
         maxMinors: limits.minor,
         improvements: CATEGORIES,
+        audited: withAudit,
         concurrent: parallel,
         output: REVIEW_FILE,
       }),
@@ -796,12 +899,44 @@ async function reviewRange(
     // The whole files, each in one line: the run's log keeps every review,
     // whatever happens to the comments.
     console.log(`[agent-review] review file: ${JSON.stringify(issues)}`);
+    const minutesLeft = () => Math.floor((deadline.at - Date.now()) / 60_000);
+    let audit = await auditAlongside;
+    if (withAudit && !audit) {
+      const left = minutesLeft();
+      audit =
+        left < MIN_AGENT_MINUTES
+          ? { failed: `${left} minutes left after the issues' review` }
+          : await runSecurity(issuesMinutes, deadlineIn(issuesMinutes));
+    }
+    if (audit && "failed" in audit)
+      warn(`security not audited: ${audit.failed}`);
+    const auditFile = audit && "file" in audit ? audit.file : undefined;
+    const auditModels = auditFile?.models ?? [];
+    const security: ReviewToPost["security"] =
+      audit &&
+      ("failed" in audit
+        ? { failed: audit.failed }
+        : {
+            summary: audit.file.summary,
+            models: auditModels,
+            missing: SECURITY_MODELS.filter((m) => !auditModels.includes(m)),
+          });
+    // The last head fully audited: this one if every model came back, the
+    // earlier one if there was nothing to audit.
+    const securityCovered =
+      SECURITY_MODELS.length === 0
+        ? undefined
+        : !withAudit
+          ? earlier?.state.security
+          : SECURITY_MODELS.every((m) => auditModels.includes(m))
+            ? head
+            : undefined;
     // What to post of `file`: merged with the earlier review (memory.ts), past
-    // the limits dropped, with the state for the next. `covered`: improvements
-    // were looked for up to this head (`ReviewState.improvements`).
+    // the limits dropped, with the state for the next. `improvementsCovered`:
+    // improvements were looked for up to this head (`ReviewState`).
     const toPost = (
       file: ReviewFile,
-      covered: boolean,
+      improvementsCovered: boolean,
       improvements?: ReviewToPost["improvements"],
     ): ReviewToPost => {
       const {
@@ -809,7 +944,10 @@ async function reviewRange(
         dropped,
         since: changes,
         state,
-      } = resolve(file, earlier?.state, head, limits, covered);
+      } = resolve(file, earlier?.state, head, limits, {
+        improvements: improvementsCovered,
+        security: securityCovered,
+      });
       // Past what this review may report (limits.ts): in the log's review
       // files above, not on the PR.
       const past = LIMITED.filter((kind) => dropped[kind] > 0);
@@ -832,23 +970,28 @@ async function reviewRange(
         findings,
         ...(changes ? { since: changes } : {}),
         state: encoded,
+        ...(security ? { security } : {}),
         ...(improvements ? { improvements } : {}),
       };
     };
-    const issuesFile: ReviewFile = {
-      ...issues,
-      previous: [...issues.previous, ...turnedOff],
+    // The issues' findings and the audit's first: they get the same ids in
+    // the review posted, whose comments name them, and in its update.
+    const blocking: ReviewFile = {
+      summary: issues.summary,
+      findings: [...issues.findings, ...(auditFile?.findings ?? [])],
+      previous: [
+        ...issues.previous,
+        ...(auditFile?.previous ?? []),
+        ...turnedOff,
+      ],
     };
-    const minutesLeft = Math.floor((deadline.at - Date.now()) / 60_000);
-    if (
-      !withImprovements ||
-      (!alongside && minutesLeft < MIN_IMPROVEMENTS_MINUTES)
-    ) {
-      const tooLate = `${minutesLeft} minutes left after the issues' review`;
+    const left = minutesLeft();
+    if (!withImprovements || (!alongside && left < MIN_AGENT_MINUTES)) {
+      const tooLate = `${left} minutes left after the ${withAudit ? "issues' review and the security audit" : "issues' review"}`;
       if (withImprovements) warn(`improvements not reviewed: ${tooLate}`);
       await postReview(
         toPost(
-          issuesFile,
+          blocking,
           // By an earlier review, with nothing that counts changed since.
           !withImprovements && CATEGORIES.length > 0 && scope === "none",
           withImprovements ? { failed: tooLate } : undefined,
@@ -866,7 +1009,7 @@ async function reviewRange(
     // stops here.
     let posted: Posted | undefined;
     if (!improvementsDone) {
-      const first = toPost(issuesFile, false, { pending: true });
+      const first = toPost(blocking, false, { pending: true });
       const ruledOnLater = new Set(improvementsEarlier?.open.map((f) => f.id));
       posted = await postReview(
         {
@@ -890,20 +1033,18 @@ async function reviewRange(
     }
 
     const improvements = await (alongside ??
-      runImprovements(minutesLeft, issues.findings));
+      runImprovements(minutesLeft(), blocking.findings));
     if ("file" in improvements)
       console.log(
         `[agent-review] improvements file: ${JSON.stringify(improvements.file)}`,
       );
     else warn(`improvements not reviewed: ${improvements.failed}`);
     const other = "file" in improvements ? improvements.file : undefined;
-    // The issues' findings first: they get the same ids as in the review
-    // posted, whose comments name them.
     const whole = toPost(
       {
-        summary: issues.summary,
-        findings: [...issues.findings, ...(other?.findings ?? [])],
-        previous: [...issuesFile.previous, ...(other?.previous ?? [])],
+        summary: blocking.summary,
+        findings: [...blocking.findings, ...(other?.findings ?? [])],
+        previous: [...blocking.previous, ...(other?.previous ?? [])],
       },
       other !== undefined,
       "file" in improvements

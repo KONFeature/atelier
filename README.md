@@ -94,9 +94,9 @@ builds, instead of polling `get_task` or `get_sandbox`. See
 ## Agents on GitHub
 
 [`actions/agent-review`](actions/agent-review/README.md) is a GitHub Action
-that has a coding agent review each pull request in a sandbox, with
-sub-agents, and posts its findings as one review. It drives `/mcp` as a
-service account:
+that has coding agents review each pull request in a sandbox, with
+sub-agents, optionally with a security audit on several models, and posts
+their findings as one review. It drives `/mcp` as a service account:
 
 ```yaml
 - uses: KONFeature/atelier/actions/agent-review@main

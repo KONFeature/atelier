@@ -1,7 +1,8 @@
 /**
  * What became of the agents' findings on a repository's merged pull requests:
- * how many were fixed, dismissed, or still open at merge, per severity of issue
- * and per category of improvement (README.md, *Measure*). Nothing is stored for it: each review hides its state
+ * how many were fixed, dismissed, or still open at merge, per severity of issue,
+ * for security, and per category of improvement (README.md, *Measure*).
+ * Nothing is stored for it: each review hides its state
  * (memory.ts), with the findings open at its head and the ones dismissed, and a
  * finding that left the open ones without being dismissed was fixed. *Fixed* is
  * the agent's ruling, at the review that followed the fix.
@@ -23,6 +24,7 @@ import {
   type PostedReview,
   SEVERITIES,
   type Severity,
+  type Threat,
 } from "./github-review.ts";
 import { decodeState } from "./memory.ts";
 import { JOB_ACCOUNT } from "./progress.ts";
@@ -36,12 +38,13 @@ export interface PullFindings {
   /** Its last review saw an older head than the merged one: what that review
    * left open may have been fixed since. */
   stale: boolean;
-  /** Each finding, with its severity when first posted, and an improvement's
-   * category. */
+  /** Each finding, with its severity when first posted, an improvement's
+   * category and a security finding's threat. */
   findings: {
     id: string;
     severity: Severity;
     category?: Category;
+    threat?: Threat;
     outcome: Outcome;
   }[];
 }
@@ -66,11 +69,18 @@ export function pullFindings(
     .flatMap((review) => decodeState(review.body) ?? []);
   const last = states.at(-1);
   if (!last) return undefined;
-  const first = new Map<string, { severity: Severity; category?: Category }>();
+  const first = new Map<
+    string,
+    { severity: Severity; category?: Category; threat?: Threat }
+  >();
   for (const state of states)
-    for (const { id, severity, category } of state.open)
+    for (const { id, severity, category, threat } of state.open)
       if (!first.has(id))
-        first.set(id, { severity, ...(category ? { category } : {}) });
+        first.set(id, {
+          severity,
+          ...(category ? { category } : {}),
+          ...(threat ? { threat } : {}),
+        });
   const open = new Set(last.open.map((finding) => finding.id));
   const dismissed = new Set(
     states.flatMap((state) => state.dismissed.map((item) => item.id)),
@@ -127,9 +137,16 @@ export function findingsReport(
       row(
         severity,
         all.filter(
-          (finding) => !finding.category && finding.severity === severity,
+          (finding) =>
+            !finding.category &&
+            !finding.threat &&
+            finding.severity === severity,
         ),
       ),
+    ),
+    row(
+      "security",
+      all.filter((finding) => finding.threat),
     ),
     ...CATEGORIES.map((category) =>
       row(

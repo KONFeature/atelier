@@ -1,14 +1,15 @@
 /**
- * What the sandbox's agents are asked. Two run one after the other, each in
- * its own task: this file's looks for issues (`reviewPrompt`), improvements.ts's
- * for improvements (performance, duplication, the repository's conventions), so
- * that neither has to weigh a bug against a nicer loop. Each reviews exactly
+ * What the sandbox's agents are asked. Up to three run, each in its own task:
+ * this file's looks for issues (`reviewPrompt`), security.ts's audits security,
+ * improvements.ts's looks for improvements (performance, duplication, the
+ * repository's conventions), so that none has to weigh a bug against a nicer
+ * loop. This one and the improvements' review exactly
  * what the PR brings (merge base to head), alone for a small diff or with
  * sub-agents that read the diff from the files diff-files.sh wrote
  * (`withSubagents`), checks every finding, and writes the result as JSON for
  * the job to post (github-review.ts's `ReviewFile`). The repository can add its
  * own instructions, but not change that contract: the job relies on it. What
- * both prompts share is here: the PR, its diff, the earlier review, the
+ * the prompts share is here: the PR, its diff, the earlier review, the
  * repository's instructions.
  *
  * The first review reports critical and major issues, and the few minor ones
@@ -55,6 +56,8 @@ export interface ChangedFile {
   filename: string;
   additions: number;
   deletions: number;
+  /** The path a renamed file had. */
+  from?: string;
 }
 
 /**
@@ -64,7 +67,8 @@ export interface ChangedFile {
  */
 export function listedFiles(tsv: string): ChangedFile[] {
   return tsv.split("\n").flatMap((line) => {
-    const [, counts = "", filename = ""] = line.split("\t");
+    const [, counts = "", filename = "", was = ""] = line.split("\t");
+    const from = /^\(was (.+)\)$/.exec(was)?.[1];
     const match = /^\+(\d+) -(\d+)$/.exec(counts);
     return match && filename
       ? [
@@ -72,6 +76,7 @@ export function listedFiles(tsv: string): ChangedFile[] {
             filename,
             additions: Number(match[1]),
             deletions: Number(match[2]),
+            ...(from ? { from } : {}),
           },
         ]
       : [];
@@ -96,7 +101,7 @@ export function changedLines(files: readonly ChangedFile[]): number {
 }
 
 /** The earlier agent review of the PR, as a prompt gets it: each agent, the
- * findings of its own kind (issues, or improvements). */
+ * findings of its own kind (issues, security, or improvements). */
 export interface EarlierReview {
   /** The head it saw. */
   head: string;
@@ -115,7 +120,7 @@ export interface EarlierReview {
   conversation: Reply[];
 }
 
-/** What both prompts are made of. */
+/** What the prompts are made of. */
 export interface PromptInput {
   repository: string;
   number: number;
@@ -148,7 +153,7 @@ export interface PromptInput {
 export const authored = (text: string) => text.replaceAll("<", "&lt;");
 
 /** The working directory, the diff and its files, and what the PR's author
- * wrote: how both prompts start, after their first line. */
+ * wrote: how the prompts start, after their first lines. */
 export function contextSection(pr: PromptInput): string {
   const more =
     pr.totalCommits > pr.commits.length
@@ -189,13 +194,16 @@ ${authored(pr.description.trim()) || "(none)"}
 export function earlierSection(
   earlier: EarlierReview | undefined,
   dir: string,
-  kind: "issues" | "improvements",
+  kind: "issues" | "security" | "improvements",
 ): string {
   if (!earlier) return "";
-  const [findings, threadless] =
-    kind === "issues"
-      ? ["findings", "A minor finding has no thread"]
-      : ["improvements", "An improvement has no thread"];
+  const [findings, threadless] = (
+    {
+      issues: ["findings", "A minor finding has no thread"],
+      security: ["security findings", "A minor finding has no thread"],
+      improvements: ["improvements", "An improvement has no thread"],
+    } as const
+  )[kind];
   return `
 ## The earlier review
 
@@ -250,14 +258,14 @@ ${instructions.map((item) => `From ${item.source}:\n${authored(item.text.trim())
 }
 
 /** How an agent rules on the earlier review's open findings: the same for
- * both. Continues a sub-item of a step. */
+ * all. Continues a sub-item of a step. */
 export const RULING = `rule on each of its open findings at the head: \`fixed\` (the problem is gone, everywhere it was), \`open\` (still
      there, or only partly fixed), or \`dismissed\`. Read the code: a commit message or a reply saying it's fixed is
      no proof. A finding is \`dismissed\` when it was wrong, or when a person deferred it: a reply on its thread, or a
      comment on the PR naming its id, says it's for a follow-up, intended, accepted or won't be fixed. Deferring is
      the author's call: don't weigh their reason, give it in the note`;
 
-/** The output's fields both files share, after their kind-specific ones, with
+/** The output's fields the files share, after their kind-specific ones, with
  * what each one's `evidence` holds. */
 export function sharedFields(
   evidence = `the code path you followed (\`path:line\` to \`path:line\`) and the input or sequence that triggers the
@@ -281,23 +289,29 @@ const LEFT_OUT: Record<Category, string> = {
 };
 
 /** The review of issues: bugs, security, data, deploy, tests, the repository's
- * rules. Another agent looks for the `improvements` of those categories after
- * it, or at the same time (`concurrent`), and this one leaves them out. */
+ * rules. Other agents audit security (`audited`, security.ts) and look for the
+ * `improvements` of those categories after it, or at the same time
+ * (`concurrent`), and this one leaves those out. */
 export function reviewPrompt(
   pr: PromptInput & {
     /** The new minor findings it may report (limits.ts): 0 on a later review. */
     maxMinors: number;
     improvements: readonly Category[];
-    /** The improvements' agent runs at the same time, not after. */
+    /** The security audit's agent looks at this PR's security. */
+    audited?: boolean;
+    /** The other agents run at the same time, not after. */
     concurrent?: boolean;
   },
 ): string {
   const earlier = pr.earlier;
   const dir = pr.diffDir;
   const subagents = pr.subagents;
-  const concerns = `security (secrets,
+  const security = pr.audited
+    ? ""
+    : `security (secrets,
      authentication and authorization, input handling, limits on what a caller can make the service store or do,
-     injection, permissions, what reaches the client); data, migrations and compatibility with what's deployed;
+     injection, permissions, what reaches the client); `;
+  const concerns = `${security}data, migrations and compatibility with what's deployed;
      deployment and infrastructure impact; tests (missing or wrong for the risky parts); the repository's rules,
      checked one by one against the diff`;
   // A sub-agent's new findings: everything on the first review, only what
@@ -384,6 +398,11 @@ export function reviewPrompt(
     `Check every candidate finding yourself against the code at the head before keeping it: read the code around it,
    follow its callers and callees, and write down how you confirmed it (its \`evidence\`). Drop what you can't
    confirm, duplicates, matters of taste, and what the tooling already enforces (formatting, lint, types).${
+     pr.audited
+       ? `
+   Another agent, ${pr.concurrent ? "at the same time" : "after you"}, audits this PR's security: leave security problems to it.${subagents ? " Tell your sub-agents too." : ""}`
+       : ""
+   }${
      improvements.length > 0
        ? `
    Another agent, ${pr.concurrent ? "at the same time" : "after you"}, looks for improvements that aren't bugs: ${listed(improvements)}. Leave out
@@ -412,7 +431,7 @@ export function reviewPrompt(
     `If a part of the diff got no real look (${subagents ? "a sub-agent failed or ran out of time" : "you ran out of time"}), say so in the summary rather
    than call it fine.`,
     `Rate each finding:
-   - critical: will break production or the deploy, lose or corrupt data, leak a secret, or open a security hole;
+   - critical: will break production or the deploy, ${pr.audited ? "or lose or corrupt data" : "lose or corrupt data, leak a secret, or open a security hole"};
    - major: a bug or regression in a realistic case, risky logic left untested, or a repository rule broken with real
      consequences;
    - minor: worth fixing, low risk: unclear code, an inconsistency, an unlikely edge case.`,
@@ -488,7 +507,7 @@ function earlierFinding(finding: StoredFinding & { replies: Reply[] }): string {
     (reply) => `- ${reply.author}: ${reply.body.replaceAll("\n", "\n  ")}`,
   );
   return [
-    `${finding.id} · ${finding.category ?? finding.severity}${where}: ${finding.title}`,
+    `${finding.id} · ${finding.category ?? finding.severity}${finding.threat ? ` · ${finding.threat}` : ""}${where}: ${finding.title}`,
     finding.body,
     ...(replies.length > 0 ? [`Replies:\n${replies.join("\n")}`] : []),
   ].join("\n");

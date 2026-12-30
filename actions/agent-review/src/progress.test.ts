@@ -20,6 +20,7 @@ describe("the progress comment", () => {
     expect(body).toContain(`(${sandboxUrl})`);
     expect(body).toContain("25 at most");
     expect(body).toContain("looking for issues first, then improvements");
+    expect(body).toContain("with the security audit when one runs");
     expect(body).toContain("`0123456`");
     expect(body).toContain(run);
   });
