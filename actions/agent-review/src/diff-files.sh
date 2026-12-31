@@ -2,7 +2,8 @@
 # The PR's diff as files, for the review's sub-agents: they can read files, not
 # run git (README.md). main.ts runs it in the sandbox, at the PR's head:
 #
-#   bash diff-files.sh <merge base> <head> <out> [<earlier head> [<audited head>]]
+#   bash diff-files.sh <merge base> <head> <out> \
+#     [<earlier head> <its merge base> [<audited head> <its merge base>]]
 #
 # - <out>/files.tsv: one line per file the PR changes: its status (A, M, D, R,
 #   or T: turned into a symlink or back), the lines it adds and removes, its
@@ -18,11 +19,13 @@
 #   so no two paths meet. <path> is the escaped path, as files.tsv lists it.
 # - With an earlier head (one an earlier review saw): what changed since, in
 #   <out>/delta-files.tsv and <out>/delta/, on the PR's files only, since a
-#   rebase brings the base's changes too. Always there then: empty when the PR
-#   changes no file.
+#   rebase brings the base's changes too: those it changes now, and those it
+#   changed at that head (from its merge base) and has put back since, which
+#   can be a guard removed. Always there then, empty when nothing changed.
 # - With an audited head (the last the security audit fully covered; the earlier
-#   head may then be empty): what changed since it, in <out>/audit-files.tsv and
-#   <out>/audit/, as the delta is. Empty too when it is the head.
+#   head and its merge base may then be empty): what changed since it, in
+#   <out>/audit-files.tsv and <out>/audit/, as the delta is. Empty too when it
+#   is the head.
 #
 # Prints what it wrote, in one line. Bash 3 (macOS's, for the tests) and POSIX
 # awk: no mapfile, no gawk.
@@ -32,7 +35,9 @@ base=$1
 head=$2
 out=$3
 since=${4:-}
-audited=${5:-}
+since_base=${5:-}
+audited=${6:-}
+audited_base=${7:-}
 
 # A path is a path: `*` or `:(` in a file's name is no pathspec magic.
 export GIT_LITERAL_PATHSPECS=1
@@ -142,11 +147,15 @@ write() {
     summary="$summary$name: $i files; "
 }
 
-# write_since <name> <from>: what changed from <from> to the head, on the PR's
-# files only.
+# write_since <name> <from> <from's merge base>: what changed from <from> to the
+# head, on the files the PR changes at either.
 write_since() {
-    if [ ${#paths[@]} -gt 0 ]; then
-        write "$1" "$2" "$head" "${paths[@]}"
+    local path either=(${paths[@]+"${paths[@]}"})
+    git_diff --no-renames --name-only -z "$3" "$2" >"$out/.from"
+    while IFS= read -r -d '' path; do either+=("$path"); done <"$out/.from"
+    rm "$out/.from"
+    if [ ${#either[@]} -gt 0 ]; then
+        write "$1" "$2" "$head" "${either[@]}"
     else
         # No pathspec would mean the whole tree, not no file: nothing to diff,
         # and an empty list for the prompt to read.
@@ -158,6 +167,6 @@ write_since() {
 
 write diff "$base" "$head"
 mv "$out/diff-files.tsv" "$out/files.tsv"
-if [ -n "$since" ] && [ "$since" != "$head" ]; then write_since delta "$since"; fi
-if [ -n "$audited" ]; then write_since audit "$audited"; fi
+if [ -n "$since" ] && [ "$since" != "$head" ]; then write_since delta "$since" "$since_base"; fi
+if [ -n "$audited" ]; then write_since audit "$audited" "$audited_base"; fi
 echo "${summary%; }"

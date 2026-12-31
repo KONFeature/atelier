@@ -292,10 +292,11 @@ models that found it (none for a follow-up done alone).
   the findings still open, the ones dismissed and the head it saw. The next
   review gets them, the replies on each finding's thread, the PR's comments
   since (and every earlier one that names an open finding), and the diff since
-  that head, on the PR's files only so that a rebase doesn't count. It rules on
-  each earlier finding (fixed, still open, dismissed: *Since the review of* in
-  its body), reviews what changed since in depth, then the whole PR again for
-  issues. Each agent rules on its own kind of earlier findings (without an
+  that head, on the PR's files only so that a rebase doesn't count. Those it
+  has put back as at the base since are included: that can be a guard removed.
+  It rules on each earlier finding (fixed, still open, dismissed: *Since the
+  review of* in its body), reviews what changed since in depth, then the whole
+  PR again for issues. Each agent rules on its own kind of earlier findings (without an
   audit, the issues' agent takes the security ones). A force-push can drop the
   earlier head: that review then compares the findings with the head, without
   a delta, and looks for improvements in the whole PR.

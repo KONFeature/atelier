@@ -172,7 +172,9 @@ describe("the PR's diff, as files", () => {
   });
 
   test("after an earlier review, adds what changed since on the PR's files only, not what the rebase brought", () => {
-    expect(diffFiles("since", earlier)).toBe("diff: 8 files; delta: 2 files");
+    expect(diffFiles("since", earlier, earlierBase)).toBe(
+      "diff: 8 files; delta: 2 files",
+    );
     expect(
       read("since", "delta-files.tsv").trimEnd().split("\n").sort(),
     ).toEqual(["A\t+1 -0\tlate.ts", "M\t+1 -1\tsrc/keep.ts"]);
@@ -185,7 +187,7 @@ describe("the PR's diff, as files", () => {
   });
 
   test("after an audit, adds what changed since it, with or without an earlier head's delta", () => {
-    expect(diffFiles("audit", "", earlier)).toBe(
+    expect(diffFiles("audit", "", "", earlier, earlierBase)).toBe(
       "diff: 8 files; audit: 2 files",
     );
     expect(
@@ -195,10 +197,38 @@ describe("the PR's diff, as files", () => {
       "+line 8 changed",
     );
     expect(existsSync(join(root, "audit", "delta"))).toBe(false);
-    expect(diffFiles("audit-head", head, head)).toBe(
+    expect(diffFiles("audit-head", head, mergeBase, head, mergeBase)).toBe(
       "diff: 8 files; audit: 0 files",
     );
     expect(read("audit-head", "audit-files.tsv")).toBe("");
+  });
+
+  test("lists a file the PR had changed and put back as at the base, not what the rebase brought", () => {
+    git("checkout", "-q", "-b", "put-back", head);
+    git("checkout", "-q", mergeBase, "--", "src/keep.ts", "gone.ts");
+    const putBack = commit("put back");
+    git("checkout", "-q", "rebased");
+    run([
+      "bash",
+      script,
+      mergeBase,
+      putBack,
+      join(root, "put-back"),
+      ...[earlier, earlierBase, earlier, earlierBase],
+    ]);
+    expect(read("put-back", "files.tsv")).not.toContain("keep.ts");
+    for (const name of ["delta", "audit"]) {
+      expect(
+        read("put-back", `${name}-files.tsv`).trimEnd().split("\n").sort(),
+      ).toEqual([
+        "A\t+1 -0\tlate.ts",
+        "A\t+3 -0\tgone.ts",
+        "M\t+1 -1\tsrc/keep.ts",
+      ]);
+      expect(read("put-back", `${name}/src.d/keep.ts.patch`)).toContain(
+        "-line 2 changed",
+      );
+    }
   });
 
   test("a file and a directory that want the same patch name don't collide", () => {
@@ -310,16 +340,18 @@ describe("the PR's diff, as files", () => {
 
   test("when the PR changes no file, then or now, still writes an empty delta", () => {
     const empty = ["bash", script, mergeBase, mergeBase, join(root, "empty")];
-    expect(run([...empty, earlierBase])).toBe("diff: 0 files; delta: 0 files");
+    expect(run([...empty, earlierBase, earlierBase])).toBe(
+      "diff: 0 files; delta: 0 files",
+    );
     expect(read("empty", "files.tsv")).toBe("");
     expect(read("empty", "delta-files.tsv")).toBe("");
     expect(existsSync(join(root, "empty", "delta"))).toBe(true);
     expect(readdirSync(join(root, "empty", "delta"))).toEqual([]);
-    run([...empty, "", earlierBase]);
+    run([...empty, "", "", earlierBase, earlierBase]);
     expect(read("empty", "audit-files.tsv")).toBe("");
   });
 
   test("an earlier review of the same head adds no delta", () => {
-    expect(diffFiles("same", head)).toBe("diff: 8 files");
+    expect(diffFiles("same", head, mergeBase)).toBe("diff: 8 files");
   });
 });

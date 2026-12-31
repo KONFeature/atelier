@@ -480,18 +480,28 @@ async function writeDiffFiles(
   cwd: string,
   mergeBase: string,
   head: string,
-  since?: string,
-  audited?: string,
+  since?: EarlierCommit,
+  audited?: EarlierCommit,
 ) {
+  const args = [since, audited]
+    .map((from) => `'${from?.sha ?? ""}' '${from?.mergeBase ?? ""}'`)
+    .join(" ");
   const script = Buffer.from(
     await Bun.file(new URL("diff-files.sh", import.meta.url)).text(),
   ).toString("base64");
   const path = `${DIFF_DIR}.sh`;
   return exec(
     id,
-    `echo '${script}' | base64 -d > ${path} && bash ${path} ${mergeBase} ${head} ${DIFF_DIR} '${since ?? ""}' ${audited ?? ""}`,
+    `echo '${script}' | base64 -d > ${path} && bash ${path} ${mergeBase} ${head} ${DIFF_DIR} ${args}`,
     cwd,
   );
+}
+
+/** A commit of the PR an earlier review saw, and its own merge base: a rebase
+ * moves it. */
+interface EarlierCommit {
+  sha: string;
+  mergeBase: string;
 }
 
 interface PullRequest {
@@ -555,6 +565,12 @@ interface Comparison {
   commits: { sha: string; commit: { message: string } }[];
 }
 
+/** Commits go into shell commands: only what a commit's sha can be. */
+function checkCommits(...shas: string[]): void {
+  for (const sha of shas)
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit: ${sha}`);
+}
+
 async function review(): Promise<void> {
   const pr = await github<PullRequest>(`/pulls/${number}`);
   // A fork's branch isn't one of this repository's, for the sandbox to boot on,
@@ -588,9 +604,7 @@ async function reviewRange(
   // so git can't find it there.
   const comparison = await github<Comparison>(`/compare/${base}...${head}`);
   const mergeBase = comparison.merge_base_commit.sha;
-  // Commits go into shell commands: only what a commit's sha can be.
-  for (const sha of [mergeBase, head])
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit: ${sha}`);
+  checkCommits(mergeBase, head);
   const earlier = await findEarlierReview(pr.user?.login ?? "");
   const instructions = await repositoryInstructions(
     { request: github },
@@ -638,18 +652,22 @@ async function reviewRange(
     log(`checked out ${head} in ${cwd}`);
     // An earlier commit, for what changed since: gone if the branch was
     // force-pushed and GitHub dropped it.
-    const fetched = (sha: string) =>
-      exec(
-        sandboxId,
-        `git fetch --quiet --no-tags --depth 1 origin ${sha}`,
-        cwd,
-      ).then(
-        () => sha,
-        (error) => {
-          log(`earlier head ${sha} not fetched: ${(error as Error).message}`);
-          return undefined;
-        },
-      );
+    const fetched = async (sha: string): Promise<EarlierCommit | undefined> => {
+      try {
+        const from = await github<Comparison>(`/compare/${base}...${sha}`);
+        const earlierBase = from.merge_base_commit.sha;
+        checkCommits(sha, earlierBase);
+        await exec(
+          sandboxId,
+          `git fetch --quiet --no-tags --depth 1 origin ${earlierBase} ${sha}`,
+          cwd,
+        );
+        return { sha, mergeBase: earlierBase };
+      } catch (error) {
+        log(`earlier head ${sha} not fetched: ${(error as Error).message}`);
+        return undefined;
+      }
+    };
     const since =
       earlier && earlier.state.head !== head
         ? await fetched(earlier.state.head)
@@ -658,11 +676,13 @@ async function reviewRange(
     const audited =
       SECURITY_MODELS.length > 0 ? earlier?.state.security : undefined;
     const auditSince =
-      audited === undefined || audited === head
-        ? audited
-        : audited === earlier?.state.head
-          ? since
-          : await fetched(audited);
+      audited === undefined
+        ? undefined
+        : audited === head
+          ? { sha: head, mergeBase }
+          : audited === earlier?.state.head
+            ? since
+            : await fetched(audited);
     const delta: EarlierReview["delta"] =
       since !== undefined
         ? "written"
