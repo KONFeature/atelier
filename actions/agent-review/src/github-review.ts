@@ -607,9 +607,10 @@ export interface ReviewToPost {
    * still runs when this review is posted, which is then updated with it. */
   improvements?: { summary: string } | { failed: string } | { pending: true };
   /** The security audit, when one ran: its summary with the models whose audit
-   * came back and those whose didn't, or why it has none. */
+   * came back and those whose didn't, or why it has none. `alone`: a follow-up
+   * by one agent, without models. */
   security?:
-    | { summary: string; models: string[]; missing: string[] }
+    | { summary: string; models: string[]; missing: string[]; alone?: boolean }
     | { failed: string };
 }
 
@@ -645,7 +646,10 @@ function securitySummary(security: ReviewToPost["security"]): string[] {
   if (!security || "failed" in security) return [];
   const { summary, models } = security;
   const by = models.length > 0 ? ` by ${named(models)}` : "";
-  return [`${SECURITY} **Security audit**${by}: ${quiet(summary)}`];
+  const title = security.alone
+    ? "**Security follow-up** by one agent"
+    : `**Security audit**${by}`;
+  return [`${SECURITY} ${title}: ${quiet(summary)}`];
 }
 
 function sinceSection(since: Since): string[] {

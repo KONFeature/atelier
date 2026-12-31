@@ -317,7 +317,7 @@ describe("what the prompt says about the earlier review's head", () => {
   test("points to the delta when diff-files.sh wrote one", () => {
     const text = prompt("written");
     expect(text).toContain(
-      "What changed since, on the PR's files, is in `/home/dev/diff/delta/`",
+      "What changed since, on the PR's files and those it has put back as at the base since, is in `/home/dev/diff/delta/`",
     );
     expect(text).toContain(
       "review what changed since (`/home/dev/diff/delta/`) in depth",

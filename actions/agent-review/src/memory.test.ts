@@ -185,12 +185,14 @@ describe("the state", () => {
   test("keeps a security finding's threat and CWE, and refuses a wrong one", () => {
     const audited = state({
       security: HEAD,
+      securitySummary: "Exposes a route.",
       open: [stored("F1", { threat: "injection", cwe: "CWE-89" })],
     });
     expect(decodeState(encodeState(audited))).toEqual(audited);
     const wrong = [
       { ...state(), security: "yes" },
       { ...state(), security: true },
+      { ...state(), securitySummary: 1 },
       { ...state(), open: [{ ...stored("F1"), threat: "style" }] },
       { ...state(), open: [{ ...stored("F1"), cwe: "CWE-1) @a" }] },
     ];

@@ -1,14 +1,23 @@
 import { describe, expect, test } from "bun:test";
 import { parseReviewFile } from "./github-review.ts";
 import { type EarlierReview, listedFiles } from "./prompt.ts";
-import { auditedPaths, securityPrompt } from "./security.ts";
+import {
+  auditedPaths,
+  coveredHead,
+  planAudit,
+  securityPrompt,
+} from "./security.ts";
 
 const HEAD = "1111111111111111111111111111111111111111";
 const MODELS = ["p/m-1", "q/m-2"];
 
 const prompt = (
   scope: "diff" | "delta" = "diff",
-  options: { delta?: EarlierReview["delta"]; maxMinors?: number } = {},
+  options: {
+    delta?: EarlierReview["delta"];
+    maxMinors?: number;
+    alone?: boolean;
+  } = {},
 ) =>
   securityPrompt({
     repository: "o/r",
@@ -38,6 +47,7 @@ const prompt = (
     instructions: [],
     models: MODELS,
     scope,
+    alone: options.alone ?? false,
     maxMinors: options.maxMinors ?? 3,
     output: "/home/dev/security.json",
   });
@@ -118,15 +128,77 @@ describe("a later review", () => {
     const text = prompt("delta", { delta: "written", maxMinors: 0 });
     expect(text).toContain("rule on each of its open findings at the head");
     expect(text).toContain(
-      "audit what changed since (`/home/dev/diff/delta/`) in depth",
+      "audit what changed since (`/home/dev/diff/audit/`) in depth",
     );
+    expect(text).toContain(
+      "Point it to its patches in `/home/dev/diff/audit/`",
+    );
+    expect(text).not.toContain("/home/dev/diff/delta");
+    expect(text).toContain("its task gets the earlier report");
     expect(text).toContain("Keep no new minor finding");
+  });
+
+  test("done alone, reads what changed since the last full audit without sub-agents or models", () => {
+    const text = prompt("delta", { delta: "written", alone: true });
+    expect(text).toContain("read every patch in `/home/dev/diff/audit/`");
+    expect(text).not.toContain("subagent(");
+    expect(text).not.toMatch(
+      /sub-agent|foundBy|\bmodels?\b(?! documents)|-task\.md/i,
+    );
+    expect(text).toContain("rule on each of its open findings at the head");
   });
 
   test("audits the whole PR when no audit covers the earlier one's head", () => {
     const text = prompt("diff", { delta: "written", maxMinors: 0 });
     expect(text).toContain("then audit the whole PR");
     expect(text).toContain("Point it to its patches in `/home/dev/diff/diff/`");
+  });
+});
+
+describe("which audit a review runs", () => {
+  const changed = (additions: number, filename = "src/a.ts") => [
+    { filename, additions, deletions: 0 },
+  ];
+  const plan = (since: number, audit: number) =>
+    planAudit(["src/**"], {
+      files: changed(2000),
+      since: changed(since),
+      audit: changed(audit),
+    });
+
+  test("a follow-up of at most 150 lines since the last full audit is done alone", () => {
+    expect(plan(3, 150)).toEqual({ scope: "delta", alone: true });
+    expect(plan(3, 151)).toEqual({ scope: "delta", alone: false });
+  });
+
+  test("small pushes add up, since one done alone doesn't move the audited head", () => {
+    const first = plan(100, 100);
+    const audited = coveredHead(first, true, "full", "push-1");
+    expect(audited).toBe("full");
+    const second = plan(100, 200);
+    expect(second?.alone).toBe(false);
+    expect(coveredHead(second, true, audited, "push-2")).toBe("push-2");
+  });
+
+  test("a failed audit leaves no head, and the next reads the whole PR", () => {
+    expect(coveredHead(plan(3, 3), false, "full", HEAD)).toBeUndefined();
+    expect(
+      planAudit([], {
+        files: changed(5),
+        since: changed(1),
+        audit: undefined,
+      }),
+    ).toEqual({ scope: "diff", alone: false });
+  });
+
+  test("a push with no matching file audits nothing and keeps the head", () => {
+    const none = planAudit(["src/**"], {
+      files: changed(5),
+      since: changed(5, "docs/a.md"),
+      audit: changed(5),
+    });
+    expect(none).toBeUndefined();
+    expect(coveredHead(none, false, "full", HEAD)).toBe("full");
   });
 });
 

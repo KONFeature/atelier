@@ -416,6 +416,20 @@ describe("review", () => {
     );
   });
 
+  test("a follow-up done alone is no audit gap: LGTM stays", () => {
+    const { body } = buildReview(
+      {
+        summary: "s",
+        findings: [],
+        security: { summary: "Sound.", models: [], missing: [], alone: true },
+      },
+      commentable,
+      "footer",
+    );
+    expect(body).toContain("✅ **LGTM**");
+    expect(body).toContain("🔒 **Security follow-up** by one agent: Sound.");
+  });
+
   test("without a full audit, never reads as clean", () => {
     const failed = { failed: "it crashed" };
     const missing = { summary: "s", models: ["a/x"], missing: ["b/y"] };

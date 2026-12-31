@@ -15,11 +15,11 @@
  *    (limits.ts):
  *    a. one reviews the PR's diff (merge base to head) for issues (prompt.ts);
  *    b. with `security-models`, one audits its security (security.ts), a full
- *       audit per model. The files of both are read back, checked, and posted
- *       as one review on the PR with the job's token (github-review.ts),
- *       saying improvements are on the way, with what the next review starts
- *       from hidden in it; the earlier reviews are collapsed. If the audit
- *       fails, the review says so;
+ *       audit per model, or alone on a small follow-up. The files of both
+ *       are read back, checked, and posted as one review on the PR with the
+ *       job's token (github-review.ts), saying improvements are on the way,
+ *       with what the next review starts from hidden in it; the earlier
+ *       reviews are collapsed. If the audit fails, the review says so;
  *    c. the last for improvements (improvements.ts), told what the others
  *       reported when it runs after them. Its findings are added to that
  *       review's body, which they never leave (no comment), or posted with it
@@ -106,7 +106,7 @@ import {
   type SubagentSetting,
   withSubagents,
 } from "./prompt.ts";
-import { auditedPaths, securityPrompt } from "./security.ts";
+import { coveredHead, planAudit, securityPrompt } from "./security.ts";
 
 const { log, warn, notice, fail, env, minutes } = job(
   "agent-review",
@@ -351,13 +351,14 @@ async function readReviewFile(
   path: string,
   earlier: ReadonlySet<string>,
   lane: Lane,
+  models: readonly string[],
 ): Promise<ReviewFile> {
   return parseReviewFile(
     await readFile(id, path),
     `${HOME}/${repositoryName}`,
     earlier,
     lane,
-    SECURITY_MODELS,
+    models,
   );
 }
 
@@ -395,12 +396,15 @@ async function reviewTask(
   output: string,
   earlier: ReadonlySet<string>,
   deadline: Deadline,
+  models: readonly string[] = [],
 ): Promise<ReviewFile> {
   const label = `${lane} agent`;
   const task = await runTurn(target, prompt, deadline, label);
+  const read = () =>
+    readReviewFile(target.sandboxId, output, earlier, lane, models);
   try {
     try {
-      return await readReviewFile(target.sandboxId, output, earlier, lane);
+      return await read();
     } catch (error) {
       log(
         `${output} unusable (${(error as Error).message}): asking the ${label} again`,
@@ -413,7 +417,7 @@ async function reviewTask(
         deadline,
         label,
       );
-      return await readReviewFile(target.sandboxId, output, earlier, lane);
+      return await read();
     }
   } finally {
     await atelier
@@ -462,28 +466,42 @@ async function findEarlierReview(
       })),
       dismissed: state.dismissed,
       conversation,
+      ...(state.securitySummary
+        ? { securitySummary: state.securitySummary }
+        : {}),
     },
   };
 }
 
-/** Writes the PR's diff, and what changed since `since`, to DIFF_DIR in the
- * sandbox: what diff-files.sh printed. */
+/** Writes the PR's diff, and what changed since `since` and since `audited`, to
+ * DIFF_DIR in the sandbox: what diff-files.sh printed. */
 async function writeDiffFiles(
   id: string,
   cwd: string,
   mergeBase: string,
   head: string,
-  since?: string,
+  since?: EarlierCommit,
+  audited?: EarlierCommit,
 ) {
+  const args = [since, audited]
+    .map((from) => `'${from?.sha ?? ""}' '${from?.mergeBase ?? ""}'`)
+    .join(" ");
   const script = Buffer.from(
     await Bun.file(new URL("diff-files.sh", import.meta.url)).text(),
   ).toString("base64");
   const path = `${DIFF_DIR}.sh`;
   return exec(
     id,
-    `echo '${script}' | base64 -d > ${path} && bash ${path} ${mergeBase} ${head} ${DIFF_DIR}${since ? ` ${since}` : ""}`,
+    `echo '${script}' | base64 -d > ${path} && bash ${path} ${mergeBase} ${head} ${DIFF_DIR} ${args}`,
     cwd,
   );
+}
+
+/** A commit of the PR an earlier review saw, and its own merge base: a rebase
+ * moves it. */
+interface EarlierCommit {
+  sha: string;
+  mergeBase: string;
 }
 
 interface PullRequest {
@@ -547,6 +565,12 @@ interface Comparison {
   commits: { sha: string; commit: { message: string } }[];
 }
 
+/** Commits go into shell commands: only what a commit's sha can be. */
+function checkCommits(...shas: string[]): void {
+  for (const sha of shas)
+    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit: ${sha}`);
+}
+
 async function review(): Promise<void> {
   const pr = await github<PullRequest>(`/pulls/${number}`);
   // A fork's branch isn't one of this repository's, for the sandbox to boot on,
@@ -580,9 +604,7 @@ async function reviewRange(
   // so git can't find it there.
   const comparison = await github<Comparison>(`/compare/${base}...${head}`);
   const mergeBase = comparison.merge_base_commit.sha;
-  // Commits go into shell commands: only what a commit's sha can be.
-  for (const sha of [mergeBase, head])
-    if (!/^[0-9a-f]{40}$/.test(sha)) throw new Error(`not a commit: ${sha}`);
+  checkCommits(mergeBase, head);
   const earlier = await findEarlierReview(pr.user?.login ?? "");
   const instructions = await repositoryInstructions(
     { request: github },
@@ -628,24 +650,39 @@ async function reviewRange(
       cwd,
     );
     log(`checked out ${head} in ${cwd}`);
-    // The earlier review's head, for what changed since: gone if the branch was
+    // An earlier commit, for what changed since: gone if the branch was
     // force-pushed and GitHub dropped it.
-    let since: string | undefined;
-    if (earlier && earlier.state.head !== head) {
-      since = await exec(
-        sandboxId,
-        `git fetch --quiet --no-tags --depth 1 origin ${earlier.state.head}`,
-        cwd,
-      ).then(
-        () => earlier.state.head,
-        (error) => {
-          log(
-            `earlier head ${earlier.state.head} not fetched, no delta: ${(error as Error).message}`,
-          );
-          return undefined;
-        },
-      );
-    }
+    const fetched = async (sha: string): Promise<EarlierCommit | undefined> => {
+      try {
+        const from = await github<Comparison>(`/compare/${base}...${sha}`);
+        const earlierBase = from.merge_base_commit.sha;
+        checkCommits(sha, earlierBase);
+        await exec(
+          sandboxId,
+          `git fetch --quiet --no-tags --depth 1 origin ${earlierBase} ${sha}`,
+          cwd,
+        );
+        return { sha, mergeBase: earlierBase };
+      } catch (error) {
+        log(`earlier head ${sha} not fetched: ${(error as Error).message}`);
+        return undefined;
+      }
+    };
+    const since =
+      earlier && earlier.state.head !== head
+        ? await fetched(earlier.state.head)
+        : undefined;
+    // The last head fully audited.
+    const audited =
+      SECURITY_MODELS.length > 0 ? earlier?.state.security : undefined;
+    const auditSince =
+      audited === undefined
+        ? undefined
+        : audited === head
+          ? { sha: head, mergeBase }
+          : audited === earlier?.state.head
+            ? since
+            : await fetched(audited);
     const delta: EarlierReview["delta"] =
       since !== undefined
         ? "written"
@@ -658,6 +695,7 @@ async function reviewRange(
       mergeBase,
       head,
       since,
+      auditSince,
     );
     log(`diff files in ${DIFF_DIR}: ${diffSummary}`);
 
@@ -684,18 +722,22 @@ async function reviewRange(
     const reviewed =
       scope === "diff" ? files : scope === "delta" ? deltaFiles : [];
     // `security-paths` only triggers the audit, on what changed since the
-    // earlier review once it has audited. It reads that alone when it covered
-    // that review's head; a push gone by unaudited, the whole PR.
-    const auditedBefore =
-      earlier?.state.security !== undefined && delta !== "unavailable";
-    const securityScope =
-      SECURITY_MODELS.length > 0 &&
-      auditedPaths(SECURITY_PATHS, auditedBefore ? deltaFiles : files)
-        ? auditedBefore && earlier?.state.security === earlier?.state.head
-          ? "delta"
-          : "diff"
+    // earlier review once it has audited. It then reads what changed since the
+    // last full audit.
+    const auditFiles =
+      auditSince !== undefined
+        ? await readListedFiles(sandboxId, "audit-files.tsv")
         : undefined;
-    const withAudit = securityScope !== undefined;
+    const plan =
+      SECURITY_MODELS.length > 0
+        ? planAudit(SECURITY_PATHS, {
+            files,
+            since: delta === "unavailable" ? undefined : deltaFiles,
+            audit: auditFiles,
+          })
+        : undefined;
+    const withAudit = plan !== undefined;
+    const alone = plan?.alone === true;
     const limits = findingLimits(ALLOWED, {
       lines,
       later: earlier !== undefined,
@@ -747,7 +789,7 @@ async function reviewRange(
             `${improvementSubagents ? "with sub-agents" : "the agent alone"}, at most ${CATEGORIES.map((category) => `${limits[category]} ${category}`).join(", ")}`
           : "no improvements") +
         (withAudit
-          ? `; security audit by ${SECURITY_MODELS.join(", ")} of ${securityScope === "diff" ? "the whole PR" : "what changed since"}, at most ${limits.security} new minor`
+          ? `; security audit by ${alone ? "one agent" : SECURITY_MODELS.join(", ")} of ${plan.scope === "diff" ? "the whole PR" : "what changed since the last full one"}, at most ${limits.security} new minor`
           : ""),
     );
     if (SECURITY_MODELS.length > 0 && !withAudit) {
@@ -844,9 +886,10 @@ async function reviewRange(
           ...pull,
           minutes,
           ...(securityEarlier ? { earlier: securityEarlier } : {}),
-          subagents: model,
+          subagents: alone ? false : model,
           models: SECURITY_MODELS,
-          scope: securityScope as "diff" | "delta",
+          scope: plan?.scope ?? "diff",
+          alone,
           maxMinors: limits.security,
           concurrent: parallel,
           output: SECURITY_FILE,
@@ -854,11 +897,12 @@ async function reviewRange(
         SECURITY_FILE,
         ids(securityEarlier),
         until,
+        alone ? [] : SECURITY_MODELS,
       ).then(
         (file) => {
           console.log(`[agent-review] security file: ${JSON.stringify(file)}`);
           const missing = SECURITY_MODELS.filter(
-            (name) => !file.models?.includes(name),
+            (name) => !alone && !file.models?.includes(name),
           );
           if (missing.length === 0) return { file };
           if (missing.length === SECURITY_MODELS.length)
@@ -919,18 +963,21 @@ async function reviewRange(
         : {
             summary: audit.file.summary,
             models: auditModels,
-            missing: SECURITY_MODELS.filter((m) => !auditModels.includes(m)),
+            missing: alone
+              ? []
+              : SECURITY_MODELS.filter((m) => !auditModels.includes(m)),
+            alone,
           });
-    // The last head fully audited: this one if every model came back, the
-    // earlier one if there was nothing to audit.
     const securityCovered =
       SECURITY_MODELS.length === 0
         ? undefined
-        : !withAudit
-          ? earlier?.state.security
-          : SECURITY_MODELS.every((m) => auditModels.includes(m))
-            ? head
-            : undefined;
+        : coveredHead(
+            plan,
+            auditFile !== undefined &&
+              (alone || SECURITY_MODELS.every((m) => auditModels.includes(m))),
+            earlier?.state.security,
+            head,
+          );
     // What to post of `file`: merged with the earlier review (memory.ts), past
     // the limits dropped, with the state for the next. `improvementsCovered`:
     // improvements were looked for up to this head (`ReviewState`).
@@ -947,6 +994,9 @@ async function reviewRange(
       } = resolve(file, earlier?.state, head, limits, {
         improvements: improvementsCovered,
         security: securityCovered,
+        securitySummary: securityCovered
+          ? (auditFile?.summary ?? earlier?.state.securitySummary)
+          : undefined,
       });
       // Past what this review may report (limits.ts): in the log's review
       // files above, not on the PR.

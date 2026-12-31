@@ -63,6 +63,8 @@ export interface ReviewState {
   improvements?: boolean;
   /** The last head the security audit (security.ts) fully covered. */
   security?: string;
+  /** The last security audit's summary. */
+  securitySummary?: string;
 }
 
 /** A comment someone wrote on a finding's thread, or on the PR. */
@@ -83,6 +85,8 @@ const MAX_DISMISSED = 50;
 const MAX_DISMISSED_ALONE = 10;
 /** A reply or a comment, as the prompt gets it. */
 const MAX_REPLY = 2_000;
+/** The audit's summary, as the state keeps it. */
+const MAX_SUMMARY = 2_000;
 
 /**
  * The hidden block for `state`, as small as it fits: the findings' bodies cut,
@@ -100,7 +104,7 @@ export function encodeState(state: ReviewState): string {
     })),
   });
   // Without its open findings, the next audit reads the whole PR again.
-  const { security: _security, ...unaudited } = state;
+  const { security: _security, securitySummary: _, ...unaudited } = state;
   const candidates = [
     state,
     cut(500),
@@ -139,7 +143,9 @@ export function decodeState(body: string | null): ReviewState | undefined {
     );
     if (!isObject(state)) return undefined;
     const { head, nextId, open, dismissed, improvements, security } = state;
+    const { securitySummary } = state;
     const valid =
+      (securitySummary === undefined || typeof securitySummary === "string") &&
       (improvements === undefined || typeof improvements === "boolean") &&
       (security === undefined ||
         (typeof security === "string" && SHA.test(security))) &&
@@ -319,7 +325,11 @@ export function resolve(
   earlier: ReviewState | undefined,
   head: string,
   limits: Limits,
-  covered: { improvements?: boolean; security?: string | undefined } = {},
+  covered: {
+    improvements?: boolean;
+    security?: string | undefined;
+    securitySummary?: string | undefined;
+  } = {},
 ): {
   findings: PostedFinding[];
   /** The new findings past `limits`, per kind. */
@@ -410,6 +420,9 @@ export function resolve(
       ].slice(-MAX_DISMISSED),
       ...(covered.improvements ? { improvements: true } : {}),
       ...(covered.security ? { security: covered.security } : {}),
+      ...(covered.securitySummary
+        ? { securitySummary: covered.securitySummary.slice(0, MAX_SUMMARY) }
+        : {}),
     },
   };
 }

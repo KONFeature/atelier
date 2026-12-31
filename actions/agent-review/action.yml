@@ -61,7 +61,8 @@ inputs:
     description: >-
       Models the security audit runs on, `provider/model` as pi-subagents
       names them, comma- or line-separated: one full audit each, in parallel,
-      then merged. The org's secrets need each provider's key. Empty (the
+      then merged (a follow-up of at most 150 lines since the last one is one
+      agent's). The org's secrets need each provider's key. Empty (the
       default): no audit.
     default: ""
   security-paths:
