@@ -5,7 +5,7 @@
  * capability-gated fallback for agents without `session/list`, the
  * hold/idle-TTL connection lifecycle and auto-approved permission requests.
  */
-import { afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
 
 process.env.ACP_IDLE_TTL_MS = "40";
@@ -42,6 +42,10 @@ class FakeAcpAgent {
   readonly sessions = new Map<string, FakeSession>();
   canList = true;
   canClose = true;
+  /** `session/close` never answers. */
+  hangClose = false;
+  /** What the client said it can do. */
+  clientCapabilities: unknown;
   nullFirstList = false;
   /** When set, `session/new` fails with this message. */
   failNewSession: string | undefined;
@@ -61,6 +65,7 @@ class FakeAcpAgent {
     return agent()
       .onRequest(methods.agent.initialize, (ctx) => {
         this.clientCtx = ctx.client;
+        this.clientCapabilities = ctx.params.clientCapabilities;
         return {
           protocolVersion: PROTOCOL_VERSION,
           agentCapabilities: {
@@ -106,6 +111,7 @@ class FakeAcpAgent {
         return { sessions: [...this.sessions.values()] };
       })
       .onRequest(methods.agent.session.close, (ctx) => {
+        if (this.hangClose) return new Promise<never>(() => {});
         this.sessions.delete(ctx.params.sessionId);
         return {};
       })
@@ -154,11 +160,12 @@ class FakeAcpAgent {
   requestPermission(
     sessionId: string,
     options: PermissionOptionKind[] = ["allow_once", "reject_once"],
+    toolCallId = "tc-1",
   ): Promise<unknown> {
     if (!this.clientCtx) throw new Error("no client connected yet");
     return this.clientCtx.request(methods.client.session.requestPermission, {
       sessionId,
-      toolCall: { toolCallId: "tc-1", title: "Run a thing", kind: "execute" },
+      toolCall: { toolCallId, title: "Run a thing", kind: "execute" },
       options: options.map((kind) => ({
         optionId: kind.replace("_", "-"),
         name: kind,
@@ -257,6 +264,7 @@ function makeDispatch(
   onActivity?: (sandboxId: string) => void,
   replay?: { seed: string },
   acp?: FakeAcpProcess,
+  asks?: (sandboxId: string) => boolean,
 ): {
   dispatch: InstanceType<typeof AgentDispatch>;
   stop: () => void;
@@ -278,6 +286,7 @@ function makeDispatch(
   const dispatch = new AgentDispatch({
     agentClient: fakeAgentClient,
     onActivity,
+    asks,
     runWatchMs: 20,
   });
   return {
@@ -486,6 +495,7 @@ describe("AgentDispatch × session/list", () => {
     acp.run = { pid: 11, startedAt: "t2" }; // crashed, restarted by the supervisor
 
     await expect(turn).rejects.toThrow(/agent process \(acp\) restarted/);
+    expect(await session.restarted()).toBe(true);
     expect(session.live).toBe(false);
     expect(dispatch.workFor(SANDBOX_ID)).toEqual({ turns: 0 });
   });
@@ -707,6 +717,24 @@ describe("AgentDispatch × session/list", () => {
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(live.has(SANDBOX_ID)).toBe(false);
   });
+
+  test("an agent that never answers session/close doesn't block it", async () => {
+    const fakeAgent = new FakeAcpAgent();
+    fakeAgent.hangClose = true;
+    const { dispatch, stop } = makeDispatch(fakeAgent);
+    cleanups.push(stop);
+    const session = await dispatch.openSession({
+      sandboxId: SANDBOX_ID,
+      cwd: "/home/dev/work",
+    });
+    const { setTimeout: real } = globalThis;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      fn: () => void,
+      ms?: number,
+    ) => real(fn, ms === 30_000 ? 5 : ms)) as typeof setTimeout);
+    cleanups.push(() => timers.mockRestore());
+    await session.close();
+  });
 });
 
 describe("AgentDispatch × auto-approve", () => {
@@ -731,6 +759,44 @@ describe("AgentDispatch × auto-approve", () => {
     expect(await ask(["reject_once", "allow_once"])).toEqual({
       outcome: { outcome: "selected", optionId: "allow-once" },
     });
+  });
+
+  test("a pi dialog is a question only where a person answers", async () => {
+    const fakeAgent = new FakeAcpAgent();
+    const { dispatch, stop } = makeDispatch(
+      fakeAgent,
+      undefined,
+      undefined,
+      undefined,
+      (id) => id === "project",
+    );
+    cleanups.push(stop);
+    const askIn = async (sandboxId: string) => {
+      const { sessionId } = await dispatch.openSession({
+        sandboxId,
+        cwd: "/w",
+      });
+      return {
+        capabilities: fakeAgent.clientCapabilities,
+        dialog: await fakeAgent.requestPermission(
+          sessionId,
+          ["allow_once"],
+          "pi-ui-1",
+        ),
+        tool: await fakeAgent.requestPermission(sessionId, ["allow_once"]),
+      };
+    };
+    const allowed = {
+      outcome: { outcome: "selected", optionId: "allow-once" },
+    };
+    expect(await askIn("project")).toMatchObject({
+      capabilities: { elicitation: { form: {} } },
+      dialog: { outcome: { outcome: "cancelled" } },
+      tool: allowed,
+    });
+    const other = await askIn("other");
+    expect(other.capabilities).not.toHaveProperty("elicitation");
+    expect(other).toMatchObject({ dialog: allowed, tool: allowed });
   });
 
   test("never rejects: no allow option answers cancelled", async () => {

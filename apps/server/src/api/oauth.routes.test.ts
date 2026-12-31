@@ -842,7 +842,7 @@ describe("connected apps", () => {
     // someone else's grant is a 404; an API key may list (the auth plugin)
     const asBob = await call(`/api/oauth/grants/${grant?.id}`, {
       method: "DELETE",
-      headers: cookieOf(jwt.bob),
+      headers: { ...cookieOf(jwt.bob), origin: base },
     });
     expect(asBob.status).toBe(404);
     const viaKey = await call("/api/oauth/grants", {
@@ -852,7 +852,7 @@ describe("connected apps", () => {
 
     const removed = await call(`/api/oauth/grants/${grant?.id}`, {
       method: "DELETE",
-      headers: cookieOf(jwt.alice),
+      headers: { ...cookieOf(jwt.alice), origin: base },
     });
     expect(removed.status).toBe(204);
     expect((await mcp("/mcp", tokens.access_token)).status).toBe(401);

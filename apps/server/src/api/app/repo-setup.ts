@@ -136,7 +136,7 @@ export function repoSetupLabel(plan: RepoSetup): string {
   return plan.branch ? `${name}#${plan.branch}` : name;
 }
 
-function shQuote(arg: string): string {
+export function shQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 

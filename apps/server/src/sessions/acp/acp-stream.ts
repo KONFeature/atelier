@@ -1,6 +1,7 @@
 import {
   type AnyMessage,
   type JsonRpcId,
+  methods,
   ndJsonStream,
   type Stream,
 } from "@agentclientprotocol/sdk";
@@ -38,7 +39,10 @@ export interface AcpTransport {
  * transport: incoming ACP messages are enqueued as they arrive and drained by
  * the connection reader. Turns are bounded, so unbounded queueing is acceptable.
  */
-export function connectAcpWebSocket(url: string): AcpTransport {
+export function connectAcpWebSocket(
+  url: string,
+  hooks: ConnectionHooks = {},
+): AcpTransport {
   const ws = new WebSocket(url);
   ws.binaryType = "arraybuffer";
 
@@ -125,25 +129,38 @@ export function connectAcpWebSocket(url: string): AcpTransport {
     stream: scopeToConnection(
       ndJsonStream(writable, readable),
       `${safeNanoid()}:`,
+      hooks,
     ),
     close: closeSocket,
     ready,
   };
 }
 
+/** What a connection needs so a later one can pick its turns up again. */
+export interface ConnectionHooks {
+  /** Called with the wire id of a `session/prompt`, right before it goes out. */
+  onPrompt?: (sessionId: string, wireId: string) => void;
+  /** Requests of an earlier connection still to be answered, by wire id. */
+  adopted?: ReadonlyMap<string, (response: AnyMessage) => void>;
+}
+
 /**
  * Tag this connection's request ids so a stray response from another
  * connection is never taken for ours.
  *
- * The attach is dialled with `replay=0` (live output only), so there is no
- * replay to guess at. The SDK still numbers requests from 0 on every
- * connection, and the harness process outlives our sockets, so:
+ * The SDK numbers requests from 0 on every connection, and the harness
+ * process outlives our sockets, so:
  *  - outgoing requests get ids tagged with a per-connection `tag` (restored
- *    on the way back), and an incoming response without our tag is dropped;
+ *    on the way back), and an incoming response without our tag is dropped,
+ *    unless `hooks.adopted` names its id;
  *  - `$/cancel_request` names the wire id.
  * Agent requests and notifications pass through untouched.
  */
-export function scopeToConnection(inner: Stream, tag: string): Stream {
+export function scopeToConnection(
+  inner: Stream,
+  tag: string,
+  hooks: ConnectionHooks = {},
+): Stream {
   /** Wire id (tagged) -> the SDK's id, for the requests still in flight. */
   const sdkIds = new Map<string, JsonRpcId>();
   /** The SDK's id -> wire id, so `$/cancel_request` names the wire id. */
@@ -156,6 +173,10 @@ export function scopeToConnection(inner: Stream, tag: string): Stream {
         const wireId = `${tag}${seq++}`;
         sdkIds.set(wireId, message.id);
         wireIds.set(message.id, wireId);
+        if (message.method === methods.agent.session.prompt) {
+          const { sessionId } = message.params as { sessionId: string };
+          hooks.onPrompt?.(sessionId, wireId);
+        }
         controller.enqueue({ ...message, id: wireId });
         return;
       }
@@ -186,6 +207,11 @@ export function scopeToConnection(inner: Stream, tag: string): Stream {
         return;
       }
       if (!("id" in message) || typeof message.id !== "string") return;
+      const adopt = hooks.adopted?.get(message.id);
+      if (adopt) {
+        adopt(message);
+        return;
+      }
       if (!sdkIds.has(message.id)) return; // another connection's response
       const sdkId = sdkIds.get(message.id) as JsonRpcId;
       sdkIds.delete(message.id);

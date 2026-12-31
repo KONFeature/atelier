@@ -164,9 +164,38 @@ A config file that still sets a removed key fails at startup. Delete it. Removed
 | `MIGRATIONS_DIR` | Drizzle migrations folder (set in the image) |
 | `ATELIER_SEEDS_DIR` | Base-image seed contexts (set in the image) |
 | `LOG_LEVEL` | Pino log level |
+| `ATELIER_COORDINATOR_*` | The model that follows projects, see [Coordinator model](#coordinator-model) |
 
 In production the server also writes `DATA_DIR/logs/server.log`, rotated at
 20 MiB with two older files kept.
+
+## Coordinator model
+
+The server calls a model itself to follow every project: the coordinator. It is
+set by environment variables only: not in the config file, not in the console,
+and not as an org secret (any member's sandbox could read one). With none of
+them set, one agent works on each project with nothing following it. Setting
+only some of the first four fails at startup.
+
+Each project has an autonomy level, `medium` by default, changeable at any
+time:
+
+| Level | The coordinator |
+|-------|-----------------|
+| `low` | Shows a plan before any code (without a repository, or without a model, the agent is told to propose first) |
+| `medium` | Asks for the real decisions |
+| `high` | Decides what can be undone and puts its first plan in force itself when it has checks and adds no repository |
+
+At every level, merging, deploying, deleting, secrets and access stay yours, and
+no pull request is opened until you ask for one.
+
+| Variable | Value |
+|----------|-------|
+| `ATELIER_COORDINATOR_BASE_URL` | API base URL. Without `/v1` for `anthropic-messages`, with it for the OpenAI types |
+| `ATELIER_COORDINATOR_API` | `anthropic-messages`, `openai-completions` or `openai-responses` |
+| `ATELIER_COORDINATOR_MODEL` | Model id |
+| `ATELIER_COORDINATOR_API_KEY` | API key |
+| `ATELIER_COORDINATOR_PRICE_INPUT`, `_OUTPUT`, `_CACHE_READ`, `_CACHE_WRITE` | Optional, all four or none: dollars per million tokens. Without them the cost of a run is unknown and a budget can't count it: a project with a budget then stops after 40 runs in a row without a word from a person or a new round |
 
 ## MCP access
 

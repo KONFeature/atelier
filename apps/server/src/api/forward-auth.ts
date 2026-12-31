@@ -19,6 +19,10 @@ export interface ForwardedRequest {
   uri?: string;
   method?: string;
   accept?: string;
+  origin?: string;
+  /** `Sec-Fetch-Site`, which no page can set. */
+  fetchSite?: string;
+  webSocket?: boolean;
 }
 
 export type ForwardAuthDecision =
@@ -58,6 +62,31 @@ export function forwardedUrl(req: ForwardedRequest): string | undefined {
   const proto = req.proto === "http" ? "http" : "https";
   const uri = req.uri?.startsWith("/") ? req.uri : "/";
   return `${proto}://${req.host}${uri}`;
+}
+
+/**
+ * Whether another site makes this write or WebSocket with the browser's
+ * cookie. A tool host answers to the pages of its own sandbox and to the
+ * console (opencode's `--cors`), never to another sandbox. Browsers always send
+ * `Origin` on both. The scheme is ignored: TLS may end before the ingress.
+ */
+export function isCrossSite(
+  forwarded: ForwardedRequest,
+  consoleUrl: string,
+  baseDomain: string,
+): boolean {
+  const { origin, webSocket } = forwarded;
+  const method = (forwarded.method ?? "GET").toUpperCase();
+  const safe = ["GET", "HEAD", "OPTIONS"].includes(method) && !webSocket;
+  if (safe || origin === undefined) return false;
+  // A form on a `no-referrer` page sends `Origin: null` to its own host.
+  if (forwarded.fetchSite === "same-origin") return false;
+  const from = URL.parse(origin);
+  if (!from) return true;
+  if (from.origin === URL.parse(consoleUrl)?.origin) return false;
+  if (from.host === forwarded.host?.toLowerCase()) return false;
+  const sandboxId = sandboxIdFromHost(forwarded.host, baseDomain);
+  return !sandboxId || sandboxIdFromHost(from.host, baseDomain) !== sandboxId;
 }
 
 /**

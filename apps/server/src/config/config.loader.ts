@@ -4,6 +4,9 @@ import { Value } from "@sinclair/typebox/value";
 import {
   type AtelierConfig,
   AtelierConfigSchema,
+  COORDINATOR_ENV,
+  COORDINATOR_PRICE_ENV,
+  CoordinatorConfigSchema,
   ENV_VAR_MAPPING,
 } from "./config.schema.ts";
 
@@ -53,6 +56,47 @@ function loadFromEnv(): Record<string, unknown> {
   }
 
   return config;
+}
+
+/** All or nothing: a partial coordinator setting throws, naming what is wrong
+ * without ever quoting a value (one of them is the key). */
+function loadCoordinator(): AtelierConfig["coordinator"] {
+  const read = (names: Record<string, string>) =>
+    Object.entries(names).map(
+      ([field, name]) => [field, name, process.env[name]?.trim()] as const,
+    );
+  const settings = read(COORDINATOR_ENV);
+  const prices = read(COORDINATOR_PRICE_ENV);
+  const priced = prices.some(([, , value]) => value);
+  if (!priced && !settings.some(([, , value]) => value)) return undefined;
+
+  const required = priced ? [...settings, ...prices] : settings;
+  const missing = required.filter(([, , value]) => !value);
+  if (missing.length > 0) {
+    throw new Error(
+      `Incomplete coordinator setting, also set: ${missing.map(([, name]) => name).join(", ")}`,
+    );
+  }
+  const value = {
+    ...Object.fromEntries(settings.map(([field, , v]) => [field, v])),
+    ...(priced && {
+      prices: Object.fromEntries(
+        prices.map(([field, , v]) => [field, Number(v)]),
+      ),
+    }),
+  };
+  const invalid = [...Value.Errors(CoordinatorConfigSchema, value)];
+  if (invalid.length > 0) {
+    const names: Record<string, string> = {
+      ...COORDINATOR_ENV,
+      ...COORDINATOR_PRICE_ENV,
+    };
+    const vars = invalid.map((e) => names[e.path.split("/").at(-1) ?? ""]);
+    throw new Error(
+      `Invalid coordinator setting: ${[...new Set(vars)].join(", ")}`,
+    );
+  }
+  return value as AtelierConfig["coordinator"];
 }
 
 /** Read the config file. A missing file is fine (env + defaults apply); an
@@ -183,6 +227,7 @@ export function loadConfig(options: LoadConfigOptions = {}): AtelierConfig {
   const converted = Value.Convert(AtelierConfigSchema, withDefaults);
   const cleaned = Value.Clean(AtelierConfigSchema, converted);
   const config = cleaned as AtelierConfig;
+  if (!options.skipEnv) config.coordinator = loadCoordinator();
   deriveDomainFields(config);
   return config;
 }

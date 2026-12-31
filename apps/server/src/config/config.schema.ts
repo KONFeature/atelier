@@ -530,6 +530,49 @@ const ServiceAccountConfigSchema = Type.Object({
 export type ServiceAccountConfig = Static<typeof ServiceAccountConfigSchema>;
 
 // ---------------------------------------------------------------------------
+// Coordinator model
+// ---------------------------------------------------------------------------
+
+/**
+ * The model that runs coordinated projects. Not part of the root schema: it is
+ * read from the environment only, so neither the config file nor the console
+ * can set it, and a sandbox never sees it.
+ */
+export const CoordinatorConfigSchema = Type.Object({
+  baseUrl: Type.String({ minLength: 1 }),
+  api: Type.Union([
+    Type.Literal("anthropic-messages"),
+    Type.Literal("openai-completions"),
+    Type.Literal("openai-responses"),
+  ]),
+  model: Type.String({ minLength: 1 }),
+  apiKey: Type.String({ minLength: 1 }),
+  /** Dollars per million tokens. */
+  prices: Type.Optional(
+    Type.Object({
+      input: Type.Number({ minimum: 0 }),
+      output: Type.Number({ minimum: 0 }),
+      cacheRead: Type.Number({ minimum: 0 }),
+      cacheWrite: Type.Number({ minimum: 0 }),
+    }),
+  ),
+});
+
+export const COORDINATOR_ENV = {
+  baseUrl: "ATELIER_COORDINATOR_BASE_URL",
+  api: "ATELIER_COORDINATOR_API",
+  model: "ATELIER_COORDINATOR_MODEL",
+  apiKey: "ATELIER_COORDINATOR_API_KEY",
+} as const;
+
+export const COORDINATOR_PRICE_ENV = {
+  input: "ATELIER_COORDINATOR_PRICE_INPUT",
+  output: "ATELIER_COORDINATOR_PRICE_OUTPUT",
+  cacheRead: "ATELIER_COORDINATOR_PRICE_CACHE_READ",
+  cacheWrite: "ATELIER_COORDINATOR_PRICE_CACHE_WRITE",
+} as const;
+
+// ---------------------------------------------------------------------------
 // Root config
 // ---------------------------------------------------------------------------
 
@@ -549,7 +592,10 @@ export const AtelierConfigSchema = Type.Object({
   serviceAccounts: Type.Array(ServiceAccountConfigSchema, { default: [] }),
 });
 
-export type AtelierConfig = Static<typeof AtelierConfigSchema>;
+export type AtelierConfig = Static<typeof AtelierConfigSchema> & {
+  /** Unset: no coordinator. */
+  coordinator?: Static<typeof CoordinatorConfigSchema>;
+};
 
 // ---------------------------------------------------------------------------
 // Environment variable → config path mapping

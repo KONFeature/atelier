@@ -5,6 +5,7 @@ export default defineConfig({
     "./src/control/db/schema.ts",
     "./src/runtime/db/schema.ts",
     "./src/sessions/db/schema.ts",
+    "./src/projects/db/schema.ts",
   ],
   out: "./drizzle",
   dialect: "sqlite",

@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  attentionCount,
   finishedSince,
   groupTasks,
   markSeen,
@@ -42,19 +41,6 @@ describe("groupTasks", () => {
   });
 });
 
-describe("attentionCount", () => {
-  test("counts unseen idle and failed tasks only", () => {
-    const tasks = [
-      task("a", "idle"),
-      task("b", "failed"),
-      task("c", "running"),
-      task("d", "idle"),
-      task("e", "cancelled"),
-    ];
-    expect(attentionCount(tasks, { d: "2026-11-05T10:00:00Z" })).toBe(2);
-  });
-});
-
 describe("markSeen / pruneSeen", () => {
   test("records updatedAt and returns the same map when unchanged", () => {
     const tasks = [task("a", "idle")];
@@ -90,5 +76,10 @@ describe("finishedSince", () => {
       "a",
       "b",
     ]);
+  });
+
+  test("leaves a project's failure to the project", () => {
+    const failed = { ...task("a", "failed"), source: "project" };
+    expect(finishedSince([task("a", "running")], [failed])).toEqual([]);
   });
 });

@@ -71,7 +71,7 @@ export function useRepoCatalog() {
  * is instant.
  */
 export function useRepoInspection(
-  repo: GitHubRepo,
+  repo: Pick<GitHubRepo, "owner" | "name" | "defaultBranch">,
   branch: string | undefined,
   options: { enabled?: boolean } = {},
 ) {

@@ -37,6 +37,10 @@ function applyTheme(theme: Theme) {
   const root = document.documentElement;
   root.classList.toggle("dark", theme === "dark");
   root.classList.toggle("light", theme === "light");
+  // The `--background` of each theme, for the browser's own chrome.
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute("content", theme === "dark" ? "#181716" : "#f6f5f4");
 }
 
 export function ThemeProvider({ children }: { children: ReactNode }) {

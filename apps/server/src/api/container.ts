@@ -3,7 +3,21 @@
  * (runtime/control/sessions) are wired together. Manual-wiring convention
  * (no DI framework).
  */
+import { SANDBOX_ORG_ANNOTATION } from "@atelier/spec";
+import { GitHubPullRequests } from "../control/github-pull-requests.ts";
 import { createControlContainer } from "../control/index.ts";
+import {
+  decryptSecretValueSync,
+  encryptSecretValueSync,
+} from "../control/modules/secret/crypto.ts";
+import {
+  createCoordinator,
+  createProjectsContainer,
+  ProjectIntegration,
+  type ProjectsContainer,
+  PullRequests,
+  PushService,
+} from "../projects/index.ts";
 import {
   AgentClient,
   createImageBuilder,
@@ -25,15 +39,20 @@ import {
   SessionService,
   TerminalService,
 } from "../sessions/index.ts";
+import { config, isAuthBypassed } from "../shared/lib/config.ts";
 import {
   bindRuntimeConfig,
   registryUrl,
 } from "../shared/lib/runtime-config.ts";
+import { createProjectSandboxes } from "./app/project-sandboxes.ts";
 import { SandboxOps } from "./app/sandbox-ops.ts";
 import { ToolboxOps } from "./app/toolbox-ops.ts";
 import { WarmPools } from "./app/warm-pools.ts";
 import { GitCredentialRefresher } from "./git-credential-refresh.ts";
 import { IdleReaper } from "./idle-reaper.ts";
+
+/** How often a command says that its sandbox is in use. */
+const EXEC_TOUCH_MS = 60_000;
 
 export function createServerContainer() {
   const control = createControlContainer();
@@ -82,14 +101,28 @@ export function createServerContainer() {
     agentClient: agent,
     // sessions/ only sees a callback; the idle rules live in control/.
     onActivity: (sandboxId) => runtime.touch(sandboxId, "agent"),
+    asks: (sandboxId) => projects.projects.ownsSandbox(sandboxId),
   });
   const sessions = new SessionService({ runtime, dispatch });
+  const inOrg = (orgId: string | undefined, userId: string) =>
+    isAuthBypassed() ||
+    (orgId
+      ? control.orgMemberService.getMembership(orgId, userId) !== undefined
+      : control.userService.getById(userId) !== undefined);
   // Fire-and-forget agent prompts (MCP `send_prompt`): server-driven ACP
   // sessions with captured replies. Durable records, live state in memory; see task.service.ts.
   const tasks = new AgentTaskService({
     runtime,
     dispatch,
     store: new DrizzleTaskStore(),
+    // Built below; only called once a message has to reach a paused sandbox.
+    ensureRunning: (sandboxId) => sandboxOps.ensureRunning(sandboxId),
+    mayRun: ({ ownerId, sandboxId }) =>
+      inOrg(
+        runtime.getLabels(sandboxId)?.annotations[SANDBOX_ORG_ANNOTATION],
+        ownerId,
+      ),
+    projectMayRun: (projectId) => projects.projects.mayRun(projectId),
   });
   const terminal = new TerminalService({ agent });
   // The application layer under HTTP and MCP: the only place a request becomes
@@ -115,6 +148,7 @@ export function createServerContainer() {
     runtime,
     jobs,
     dispatch,
+    tasks,
     policy: control.idlePolicyService,
     warmIds: () => control.warmPoolService.warmIds(),
   });
@@ -125,6 +159,10 @@ export function createServerContainer() {
     toolboxes: toolboxOps,
     idle,
     warmPools,
+    onPause: (id, userId) => {
+      tasks.holdRunning(id);
+      projects.projects.sandboxPaused(id, userId);
+    },
   });
   const images = new ImageBuilderService({
     store: imageStore,
@@ -163,6 +201,32 @@ export function createServerContainer() {
     credentials: control.gitCredentials,
   });
 
+  const push = new PushService({
+    encrypt: encryptSecretValueSync,
+    decrypt: decryptSecretValueSync,
+  });
+  const projects: ProjectsContainer = createProjectsContainer({
+    tasks,
+    sandboxes: createProjectSandboxes({ runtime, control, sandboxOps }),
+    pullRequests: new PullRequests(
+      (id, request) => runtime.exec(id, request),
+      new GitHubPullRequests(control.gitCredentials),
+    ),
+    integration: new ProjectIntegration(async (id, request) => {
+      // Checks can outlast the idle delay.
+      const touch = setInterval(() => runtime.touch(id, "api"), EXEC_TOUCH_MS);
+      try {
+        return await runtime.exec(id, request);
+      } finally {
+        clearInterval(touch);
+      }
+    }),
+    coordinator: config.coordinator && createCoordinator(config.coordinator),
+    inOrg,
+    userName: (id) => control.userService.getById(id)?.username ?? id,
+    notify: (userIds, payload) => push.notify(userIds, payload),
+  });
+
   const serverContainer: ServerContainer = {
     control,
     runtime,
@@ -178,6 +242,8 @@ export function createServerContainer() {
     toolboxOps,
     warmPools,
     gitCredentialRefresh,
+    projects,
+    push,
   };
   return serverContainer;
 }
@@ -197,4 +263,6 @@ export interface ServerContainer {
   toolboxOps: ToolboxOps;
   warmPools: WarmPools;
   gitCredentialRefresh: GitCredentialRefresher;
+  projects: ProjectsContainer;
+  push: PushService;
 }

@@ -156,7 +156,7 @@ export function RepoSpawnCard({
 
 /** Search box + keyboard-navigable list (↑/↓, Enter). Prebuilt repos first,
  * then by last push; archived repos only show when searched for. */
-function RepoPicker({
+export function RepoPicker({
   entries,
   onSelect,
 }: {

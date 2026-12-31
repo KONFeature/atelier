@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { beforeEach, describe, expect, setSystemTime, test } from "bun:test";
 import { useTestDatabase } from "../runtime/test-database.ts";
 import { DrizzleTaskStore, type StoredTask } from "./task.store.ts";
 
@@ -55,16 +55,37 @@ describe("DrizzleTaskStore", () => {
     expect(store.list({ limit: 1 })).toHaveLength(1);
   });
 
-  test("fails interrupted turns and prunes stale rows", () => {
-    store.upsert(task({ id: "a", status: "running" }));
-    store.upsert(task({ id: "b", updatedAt: "2026-10-01T00:00:00.000Z" }));
-    store.failInterrupted("restarted");
-    expect(store.get("a")).toMatchObject({
-      status: "failed",
-      lastError: "restarted",
-    });
+  test("prunes stale rows and messages, never a project's or a new one", () => {
+    const old = "2026-10-01T00:00:00.000Z";
+    store.upsert(task({ id: "recent" }));
+    store.upsert(task({ id: "stale", updatedAt: old }));
+    store.upsert(task({ id: "session", updatedAt: old, projectId: "p1" }));
+    // An opening session has no row yet.
+    for (const taskId of ["stale", "session", "opening"]) {
+      setSystemTime(
+        new Date(taskId === "opening" ? "2026-11-02T00:00:00.000Z" : old),
+      );
+      store.addMessage({
+        messageId: `m-${taskId}`,
+        taskId,
+        text: "hi",
+        actor: { kind: "supervisor" },
+        trust: "instruction",
+      });
+    }
+
+    setSystemTime();
     store.deleteUpdatedBefore("2026-11-01T00:00:00.000Z");
-    expect(store.get("b")).toBeUndefined();
-    expect(store.get("a")).toBeDefined();
+
+    expect(
+      store
+        .list({})
+        .map((t) => t.id)
+        .sort(),
+    ).toEqual(["recent", "session"]);
+    expect(store.queuedMessages().map((m) => m.messageId)).toEqual([
+      "m-session",
+      "m-opening",
+    ]);
   });
 });

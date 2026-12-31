@@ -21,6 +21,17 @@ export function formatRelativeTime(iso: string): string {
   return "just now";
 }
 
+/** `Mon, Jan 4, 09:00`, in the viewer's time zone and language. */
+export function formatDateTime(iso: string): string {
+  return new Date(iso).toLocaleString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 /** The cloned-repo label for a session's absolute working directory — the
  * trailing path segment (e.g. `/home/dev/wallet` → `wallet`). */
 export function repoLabel(directory: string): string {

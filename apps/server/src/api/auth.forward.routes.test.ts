@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Elysia } from "elysia";
 import type { AuthUser } from "../control/index.ts";
-import { config } from "../shared/lib/config.ts";
+import { config, dashboardUrl } from "../shared/lib/config.ts";
 import type { ServerContainer } from "./container.ts";
 
 process.env.ATELIER_SERVER_MODE = "production";
@@ -76,13 +76,19 @@ afterAll(() => {
   config.domain.baseDomain = previousBase;
 });
 
-function call(path: string, host: string, cookie?: string) {
+function call(
+  path: string,
+  host: string,
+  cookie?: string,
+  extra: Record<string, string> = {},
+) {
   return app.handle(
     new Request(`http://localhost${path}`, {
       headers: {
         "x-forwarded-host": host,
         "x-forwarded-proto": "https",
         ...(cookie ? { cookie } : {}),
+        ...extra,
       },
     }),
   );
@@ -103,6 +109,44 @@ describe("GET /auth/forward", () => {
     const up = await call("/auth/forward", `code-box.${BASE}`, cookies.alice);
     expect(up.status).toBe(200);
     statuses.box = "paused";
+  });
+
+  test("another site can't write to a tool or open its WebSocket", async () => {
+    wakes.length = 0;
+    statuses.box = "running";
+    const host = `code-box.${BASE}`;
+    const status = async (extra: Record<string, string>) =>
+      (await call("/auth/forward", host, cookies.alice, extra)).status;
+    const write = { "x-forwarded-method": "POST" };
+    const socket = { "sec-websocket-key": "x" };
+    for (const kind of [write, socket]) {
+      for (const origin of [
+        "https://evil.test",
+        `https://web-other.${BASE}`,
+        `https://web-box.${BASE}.evil.test`,
+        "null",
+      ]) {
+        expect(await status({ ...kind, origin })).toBe(403);
+      }
+      for (const origin of [
+        `https://${host}`,
+        `https://web-box.${BASE}`,
+        new URL(dashboardUrl).origin,
+      ]) {
+        expect(await status({ ...kind, origin })).toBe(200);
+      }
+    }
+    const form = { ...write, origin: "null" };
+    expect(await status({ ...form, "sec-fetch-site": "same-origin" })).toBe(
+      200,
+    );
+    expect(await status({ ...form, "sec-fetch-site": "cross-site" })).toBe(403);
+    const behindTls = { ...write, "x-forwarded-proto": "http" };
+    expect(await status({ ...behindTls, origin: `https://${host}` })).toBe(200);
+    expect(await status({ origin: "https://evil.test" })).toBe(200);
+    statuses.box = "paused";
+    expect(await status({ ...write, origin: "https://evil.test" })).toBe(403);
+    expect(wakes).toEqual([]);
   });
 
   test("a host that is no known sandbox keeps the signed-in rule", async () => {

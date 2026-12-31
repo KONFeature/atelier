@@ -10,42 +10,24 @@
  *  - the connected-apps list and its revoke, for the signed-in person.
  */
 import { Elysia, t } from "elysia";
-import type { AuthUser } from "../control/index.ts";
 import {
   ForbiddenError,
   NotFoundError,
-  UnauthorizedError,
   ValidationError,
 } from "../shared/errors.ts";
-import { createAuthPlugin } from "./auth.plugin.ts";
+import { browserSession, createAuthPlugin } from "./auth.plugin.ts";
 import type { ServerContainer } from "./container.ts";
 import { publicBaseUrl } from "./oauth/base-url.ts";
 import { refuseServiceAccount } from "./refuse-service-account.ts";
 
 export function createOAuthConsoleRoutes(container: ServerContainer) {
   const { control } = container;
-  const { oauthService: oauth, authService } = control;
-
-  /** The person behind the `sandbox_token` cookie, and nothing else. */
-  async function browserSession(
-    request: Request,
-    cookie: Record<string, { value?: unknown } | undefined>,
-  ): Promise<AuthUser> {
-    if (request.headers.has("authorization")) {
-      throw new ForbiddenError(
-        "Only a browser session can authorize an app, not a token",
-      );
-    }
-    const token = cookie.sandbox_token?.value;
-    if (typeof token !== "string" || !token) throw new UnauthorizedError();
-    const user = await authService.verifySession(token);
-    if (!user) throw new UnauthorizedError("Invalid or expired session");
-    return user;
-  }
+  const { oauthService: oauth } = control;
 
   const requestRoutes = new Elysia({ prefix: "/requests" })
     .get("/:id", async ({ params, request, cookie }) => {
-      const user = await browserSession(request, cookie);
+      const token = cookie.sandbox_token?.value;
+      const user = await browserSession(control, request, token);
       const view = oauth.getConsentView(params.id);
       if (!view) throw new NotFoundError("OAuthRequest", params.id);
       return {
@@ -65,7 +47,8 @@ export function createOAuthConsoleRoutes(container: ServerContainer) {
         ) {
           throw new ValidationError("A JSON body is required");
         }
-        const user = await browserSession(request, cookie);
+        const token = cookie.sandbox_token?.value;
+        const user = await browserSession(control, request, token);
         return oauth.decide(
           params.id,
           user.id,

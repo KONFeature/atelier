@@ -15,16 +15,20 @@ import { Route as JobsRouteImport } from "./routes/jobs"
 import { Route as LibraryRouteImport } from "./routes/library"
 import { Route as SettingsRouteImport } from "./routes/settings"
 import { Route as SpawnRouteImport } from "./routes/spawn"
+import { Route as InboxItemIdRouteImport } from "./routes/inbox.$itemId"
 import { Route as LibraryIndexRouteImport } from "./routes/library.index"
 import { Route as LibraryImagesRouteImport } from "./routes/library.images"
 import { Route as LibraryPrebuildsRouteImport } from "./routes/library.prebuilds"
 import { Route as LibraryToolboxesRouteImport } from "./routes/library.toolboxes"
+import { Route as ProjectsProjectIdRouteImport } from "./routes/projects.$projectId"
+import { Route as SandboxesIndexRouteImport } from "./routes/sandboxes.index"
 import { Route as SandboxesSandboxIdRouteImport } from "./routes/sandboxes.$sandboxId"
 import { Route as SettingsIndexRouteImport } from "./routes/settings.index"
 import { Route as SettingsApiKeysRouteImport } from "./routes/settings.api-keys"
 import { Route as SettingsConfigRouteImport } from "./routes/settings.config"
 import { Route as SettingsConnectedAppsRouteImport } from "./routes/settings.connected-apps"
 import { Route as SettingsImagesRouteImport } from "./routes/settings.images"
+import { Route as SettingsNotificationsRouteImport } from "./routes/settings.notifications"
 import { Route as SettingsOrganizationsRouteImport } from "./routes/settings.organizations"
 import { Route as SettingsPrebuildsRouteImport } from "./routes/settings.prebuilds"
 import { Route as SettingsSecretsRouteImport } from "./routes/settings.secrets"
@@ -71,6 +75,11 @@ const SpawnRoute = SpawnRouteImport.update({
   path: "/spawn",
   getParentRoute: () => rootRouteImport,
 } as any)
+const InboxItemIdRoute = InboxItemIdRouteImport.update({
+  id: "/inbox/$itemId",
+  path: "/inbox/$itemId",
+  getParentRoute: () => rootRouteImport,
+} as any)
 const LibraryIndexRoute = LibraryIndexRouteImport.update({
   id: "/",
   path: "/",
@@ -90,6 +99,16 @@ const LibraryToolboxesRoute = LibraryToolboxesRouteImport.update({
   id: "/toolboxes",
   path: "/toolboxes",
   getParentRoute: () => LibraryRoute,
+} as any)
+const ProjectsProjectIdRoute = ProjectsProjectIdRouteImport.update({
+  id: "/projects/$projectId",
+  path: "/projects/$projectId",
+  getParentRoute: () => rootRouteImport,
+} as any)
+const SandboxesIndexRoute = SandboxesIndexRouteImport.update({
+  id: "/sandboxes/",
+  path: "/sandboxes/",
+  getParentRoute: () => rootRouteImport,
 } as any)
 const SandboxesSandboxIdRoute = SandboxesSandboxIdRouteImport.update({
   id: "/sandboxes/$sandboxId",
@@ -119,6 +138,11 @@ const SettingsConnectedAppsRoute = SettingsConnectedAppsRouteImport.update({
 const SettingsImagesRoute = SettingsImagesRouteImport.update({
   id: "/images",
   path: "/images",
+  getParentRoute: () => SettingsRoute,
+} as any)
+const SettingsNotificationsRoute = SettingsNotificationsRouteImport.update({
+  id: "/notifications",
+  path: "/notifications",
   getParentRoute: () => SettingsRoute,
 } as any)
 const SettingsOrganizationsRoute = SettingsOrganizationsRouteImport.update({
@@ -205,14 +229,17 @@ export interface FileRoutesByFullPath {
   "/library": typeof LibraryRouteWithChildren
   "/settings": typeof SettingsRouteWithChildren
   "/spawn": typeof SpawnRoute
+  "/inbox/$itemId": typeof InboxItemIdRoute
   "/library/images": typeof LibraryImagesRoute
   "/library/prebuilds": typeof LibraryPrebuildsRouteWithChildren
   "/library/toolboxes": typeof LibraryToolboxesRouteWithChildren
+  "/projects/$projectId": typeof ProjectsProjectIdRoute
   "/sandboxes/$sandboxId": typeof SandboxesSandboxIdRouteWithChildren
   "/settings/api-keys": typeof SettingsApiKeysRoute
   "/settings/config": typeof SettingsConfigRoute
   "/settings/connected-apps": typeof SettingsConnectedAppsRoute
   "/settings/images": typeof SettingsImagesRoute
+  "/settings/notifications": typeof SettingsNotificationsRoute
   "/settings/organizations": typeof SettingsOrganizationsRoute
   "/settings/prebuilds": typeof SettingsPrebuildsRoute
   "/settings/secrets": typeof SettingsSecretsRoute
@@ -221,6 +248,7 @@ export interface FileRoutesByFullPath {
   "/settings/toolboxes": typeof SettingsToolboxesRoute
   "/settings/users": typeof SettingsUsersRoute
   "/library/": typeof LibraryIndexRoute
+  "/sandboxes/": typeof SandboxesIndexRoute
   "/settings/": typeof SettingsIndexRoute
   "/library/prebuilds/$ref": typeof LibraryPrebuildsRefRoute
   "/library/prebuilds/new": typeof LibraryPrebuildsNewRoute
@@ -236,11 +264,14 @@ export interface FileRoutesByTo {
   "/connect": typeof ConnectRoute
   "/jobs": typeof JobsRoute
   "/spawn": typeof SpawnRoute
+  "/inbox/$itemId": typeof InboxItemIdRoute
   "/library/images": typeof LibraryImagesRoute
+  "/projects/$projectId": typeof ProjectsProjectIdRoute
   "/settings/api-keys": typeof SettingsApiKeysRoute
   "/settings/config": typeof SettingsConfigRoute
   "/settings/connected-apps": typeof SettingsConnectedAppsRoute
   "/settings/images": typeof SettingsImagesRoute
+  "/settings/notifications": typeof SettingsNotificationsRoute
   "/settings/organizations": typeof SettingsOrganizationsRoute
   "/settings/prebuilds": typeof SettingsPrebuildsRoute
   "/settings/secrets": typeof SettingsSecretsRoute
@@ -249,6 +280,7 @@ export interface FileRoutesByTo {
   "/settings/toolboxes": typeof SettingsToolboxesRoute
   "/settings/users": typeof SettingsUsersRoute
   "/library": typeof LibraryIndexRoute
+  "/sandboxes": typeof SandboxesIndexRoute
   "/settings": typeof SettingsIndexRoute
   "/library/prebuilds/$ref": typeof LibraryPrebuildsRefRoute
   "/library/prebuilds/new": typeof LibraryPrebuildsNewRoute
@@ -267,14 +299,17 @@ export interface FileRoutesById {
   "/library": typeof LibraryRouteWithChildren
   "/settings": typeof SettingsRouteWithChildren
   "/spawn": typeof SpawnRoute
+  "/inbox/$itemId": typeof InboxItemIdRoute
   "/library/images": typeof LibraryImagesRoute
   "/library/prebuilds": typeof LibraryPrebuildsRouteWithChildren
   "/library/toolboxes": typeof LibraryToolboxesRouteWithChildren
+  "/projects/$projectId": typeof ProjectsProjectIdRoute
   "/sandboxes/$sandboxId": typeof SandboxesSandboxIdRouteWithChildren
   "/settings/api-keys": typeof SettingsApiKeysRoute
   "/settings/config": typeof SettingsConfigRoute
   "/settings/connected-apps": typeof SettingsConnectedAppsRoute
   "/settings/images": typeof SettingsImagesRoute
+  "/settings/notifications": typeof SettingsNotificationsRoute
   "/settings/organizations": typeof SettingsOrganizationsRoute
   "/settings/prebuilds": typeof SettingsPrebuildsRoute
   "/settings/secrets": typeof SettingsSecretsRoute
@@ -283,6 +318,7 @@ export interface FileRoutesById {
   "/settings/toolboxes": typeof SettingsToolboxesRoute
   "/settings/users": typeof SettingsUsersRoute
   "/library/": typeof LibraryIndexRoute
+  "/sandboxes/": typeof SandboxesIndexRoute
   "/settings/": typeof SettingsIndexRoute
   "/library/prebuilds/$ref": typeof LibraryPrebuildsRefRoute
   "/library/prebuilds/new": typeof LibraryPrebuildsNewRoute
@@ -302,14 +338,17 @@ export interface FileRouteTypes {
     | "/library"
     | "/settings"
     | "/spawn"
+    | "/inbox/$itemId"
     | "/library/images"
     | "/library/prebuilds"
     | "/library/toolboxes"
+    | "/projects/$projectId"
     | "/sandboxes/$sandboxId"
     | "/settings/api-keys"
     | "/settings/config"
     | "/settings/connected-apps"
     | "/settings/images"
+    | "/settings/notifications"
     | "/settings/organizations"
     | "/settings/prebuilds"
     | "/settings/secrets"
@@ -318,6 +357,7 @@ export interface FileRouteTypes {
     | "/settings/toolboxes"
     | "/settings/users"
     | "/library/"
+    | "/sandboxes/"
     | "/settings/"
     | "/library/prebuilds/$ref"
     | "/library/prebuilds/new"
@@ -333,11 +373,14 @@ export interface FileRouteTypes {
     | "/connect"
     | "/jobs"
     | "/spawn"
+    | "/inbox/$itemId"
     | "/library/images"
+    | "/projects/$projectId"
     | "/settings/api-keys"
     | "/settings/config"
     | "/settings/connected-apps"
     | "/settings/images"
+    | "/settings/notifications"
     | "/settings/organizations"
     | "/settings/prebuilds"
     | "/settings/secrets"
@@ -346,6 +389,7 @@ export interface FileRouteTypes {
     | "/settings/toolboxes"
     | "/settings/users"
     | "/library"
+    | "/sandboxes"
     | "/settings"
     | "/library/prebuilds/$ref"
     | "/library/prebuilds/new"
@@ -363,14 +407,17 @@ export interface FileRouteTypes {
     | "/library"
     | "/settings"
     | "/spawn"
+    | "/inbox/$itemId"
     | "/library/images"
     | "/library/prebuilds"
     | "/library/toolboxes"
+    | "/projects/$projectId"
     | "/sandboxes/$sandboxId"
     | "/settings/api-keys"
     | "/settings/config"
     | "/settings/connected-apps"
     | "/settings/images"
+    | "/settings/notifications"
     | "/settings/organizations"
     | "/settings/prebuilds"
     | "/settings/secrets"
@@ -379,6 +426,7 @@ export interface FileRouteTypes {
     | "/settings/toolboxes"
     | "/settings/users"
     | "/library/"
+    | "/sandboxes/"
     | "/settings/"
     | "/library/prebuilds/$ref"
     | "/library/prebuilds/new"
@@ -397,7 +445,10 @@ export interface RootRouteChildren {
   LibraryRoute: typeof LibraryRouteWithChildren
   SettingsRoute: typeof SettingsRouteWithChildren
   SpawnRoute: typeof SpawnRoute
+  InboxItemIdRoute: typeof InboxItemIdRoute
+  ProjectsProjectIdRoute: typeof ProjectsProjectIdRoute
   SandboxesSandboxIdRoute: typeof SandboxesSandboxIdRouteWithChildren
+  SandboxesIndexRoute: typeof SandboxesIndexRoute
 }
 
 declare module "@tanstack/react-router" {
@@ -444,6 +495,13 @@ declare module "@tanstack/react-router" {
       preLoaderRoute: typeof SpawnRouteImport
       parentRoute: typeof rootRouteImport
     }
+    "/inbox/$itemId": {
+      id: "/inbox/$itemId"
+      path: "/inbox/$itemId"
+      fullPath: "/inbox/$itemId"
+      preLoaderRoute: typeof InboxItemIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     "/library/": {
       id: "/library/"
       path: "/"
@@ -471,6 +529,20 @@ declare module "@tanstack/react-router" {
       fullPath: "/library/toolboxes"
       preLoaderRoute: typeof LibraryToolboxesRouteImport
       parentRoute: typeof LibraryRoute
+    }
+    "/projects/$projectId": {
+      id: "/projects/$projectId"
+      path: "/projects/$projectId"
+      fullPath: "/projects/$projectId"
+      preLoaderRoute: typeof ProjectsProjectIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    "/sandboxes/": {
+      id: "/sandboxes/"
+      path: "/sandboxes"
+      fullPath: "/sandboxes/"
+      preLoaderRoute: typeof SandboxesIndexRouteImport
+      parentRoute: typeof rootRouteImport
     }
     "/sandboxes/$sandboxId": {
       id: "/sandboxes/$sandboxId"
@@ -512,6 +584,13 @@ declare module "@tanstack/react-router" {
       path: "/images"
       fullPath: "/settings/images"
       preLoaderRoute: typeof SettingsImagesRouteImport
+      parentRoute: typeof SettingsRoute
+    }
+    "/settings/notifications": {
+      id: "/settings/notifications"
+      path: "/notifications"
+      fullPath: "/settings/notifications"
+      preLoaderRoute: typeof SettingsNotificationsRouteImport
       parentRoute: typeof SettingsRoute
     }
     "/settings/organizations": {
@@ -674,6 +753,7 @@ interface SettingsRouteChildren {
   SettingsConfigRoute: typeof SettingsConfigRoute
   SettingsConnectedAppsRoute: typeof SettingsConnectedAppsRoute
   SettingsImagesRoute: typeof SettingsImagesRoute
+  SettingsNotificationsRoute: typeof SettingsNotificationsRoute
   SettingsOrganizationsRoute: typeof SettingsOrganizationsRoute
   SettingsPrebuildsRoute: typeof SettingsPrebuildsRoute
   SettingsSecretsRoute: typeof SettingsSecretsRoute
@@ -689,6 +769,7 @@ const SettingsRouteChildren: SettingsRouteChildren = {
   SettingsConfigRoute: SettingsConfigRoute,
   SettingsConnectedAppsRoute: SettingsConnectedAppsRoute,
   SettingsImagesRoute: SettingsImagesRoute,
+  SettingsNotificationsRoute: SettingsNotificationsRoute,
   SettingsOrganizationsRoute: SettingsOrganizationsRoute,
   SettingsPrebuildsRoute: SettingsPrebuildsRoute,
   SettingsSecretsRoute: SettingsSecretsRoute,
@@ -723,7 +804,10 @@ const rootRouteChildren: RootRouteChildren = {
   LibraryRoute: LibraryRouteWithChildren,
   SettingsRoute: SettingsRouteWithChildren,
   SpawnRoute: SpawnRoute,
+  InboxItemIdRoute: InboxItemIdRoute,
+  ProjectsProjectIdRoute: ProjectsProjectIdRoute,
   SandboxesSandboxIdRoute: SandboxesSandboxIdRouteWithChildren,
+  SandboxesIndexRoute: SandboxesIndexRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

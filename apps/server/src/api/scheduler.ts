@@ -98,6 +98,10 @@ export function startScheduler(container: ServerContainer): void {
     }),
   );
 
+  // Projects: picks up interrupted sessions, then runs on every change and
+  // every 10 s.
+  container.projects.supervisor.start();
+
   // OAuth retention: expired requests, codes and tokens, grants nobody
   // refreshes any more, clients nobody registered a grant for.
   Bun.cron(

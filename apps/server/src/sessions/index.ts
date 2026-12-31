@@ -5,7 +5,19 @@
  */
 
 export { AgentDispatch } from "./acp/agent-dispatch.ts";
+export type {
+  Delivery,
+  MessageInput,
+  ProjectTasks,
+  StartTaskInput,
+  TaskFilter,
+  TaskQuestion,
+  TaskSnapshot,
+  TaskState,
+} from "./project-tasks.ts";
+export { RESTART_KEY, RESTART_WAIT_MS } from "./project-tasks.ts";
 export { SessionService } from "./session.service.ts";
-export { AgentTaskService } from "./task.service.ts";
+export { AgentTaskService, wrapCoordinator } from "./task.service.ts";
 export { DrizzleTaskStore } from "./task.store.ts";
+export { listedFields } from "./task-questions.ts";
 export { TerminalService } from "./terminal.service.ts";

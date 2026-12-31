@@ -27,11 +27,13 @@ import {
   isProduction,
 } from "../shared/lib/config.ts";
 import { createChildLogger } from "../shared/lib/logger.ts";
+import { refuseCrossSite } from "./auth.plugin.ts";
 import type { ServerContainer } from "./container.ts";
 import {
   decideForwardAuth,
   decideWake,
   type ForwardedRequest,
+  isCrossSite,
   isPreviewHost,
   isReturnUrl,
   sandboxIdFromHost,
@@ -84,7 +86,8 @@ function returnUrlOf(
 const MOCK_USER = {
   githubId: "12345",
   username: "mock-user",
-  email: "12345+mock-user@users.noreply.github.com",
+  // Signs commits in local mode: never an address that GitHub gives to someone.
+  email: "mock-user@localhost",
   avatarUrl: "https://avatars.githubusercontent.com/u/1?v=4",
   accessToken: "mock-github-token",
 };
@@ -151,6 +154,10 @@ export function createAuthRoutes(container: ServerContainer) {
     uri: headers["x-forwarded-uri"],
     method: headers["x-forwarded-method"],
     accept: headers.accept,
+    origin: headers.origin,
+    fetchSite: headers["sec-fetch-site"],
+    // Traefik drops the hop-by-hop `Upgrade`, not the key.
+    webSocket: Boolean(headers["sec-websocket-key"] ?? headers.upgrade),
   });
 
   const authRoutes = new Elysia({ prefix: "/auth" })
@@ -278,7 +285,9 @@ export function createAuthRoutes(container: ServerContainer) {
             return redirect(`${dashboardUrl}?login_error=unauthorized`);
           }
 
-          const email = `${ghUser.id}+${ghUser.login}@users.noreply.github.com`;
+          const email = isAuthBypassed()
+            ? MOCK_USER.email
+            : `${ghUser.id}+${ghUser.login}@users.noreply.github.com`;
           userService.upsertFromLogin(
             String(ghUser.id),
             ghUser.login,
@@ -401,6 +410,13 @@ export function createAuthRoutes(container: ServerContainer) {
       set.headers["cache-control"] = "no-store";
       if (decision.status === 302) return redirect(decision.location);
       if (decision.status === 200) {
+        if (isCrossSite(forwarded, dashboardUrl, config.domain.baseDomain)) {
+          set.status = 403;
+          return {
+            error: "FORBIDDEN",
+            message: "Cross-origin request refused",
+          };
+        }
         // A tool host of a known sandbox is only for who may access that
         // sandbox (the access rule); a paused one they may reach wakes up.
         // Any other host keeps the plain "signed in" rule.
@@ -459,7 +475,8 @@ export function createAuthRoutes(container: ServerContainer) {
       }
       return { ok: true, user: user.username };
     })
-    .post("/logout", ({ cookie }) => {
+    .post("/logout", ({ cookie, request }) => {
+      refuseCrossSite(request, Boolean(cookie.sandbox_token?.value));
       cookie.sandbox_token?.set(expiredSessionCookie());
       return { ok: true };
     });

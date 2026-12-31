@@ -48,9 +48,10 @@ export function createSessionsRoutes(container: ServerContainer) {
     .delete("/sessions/:sessionId", async ({ params }) => ({
       ok: await sessions.deleteSession(params.id, params.sessionId),
     }))
-    .post("/sessions/:sessionId/abort", async ({ params }) => ({
-      ok: await sessions.abortSession(params.id, params.sessionId),
-    }))
+    .post("/sessions/:sessionId/abort", async ({ params }) => {
+      container.tasks.holdRunning(params.id, params.sessionId);
+      return { ok: await sessions.abortSession(params.id, params.sessionId) };
+    })
     .get("/sessions/:sessionId/todos", ({ params }) =>
       sessions.getTodos(params.id, params.sessionId),
     )
@@ -233,6 +234,7 @@ export function createSessionsRoutes(container: ServerContainer) {
               t.Literal("idle"),
               t.Literal("failed"),
               t.Literal("cancelled"),
+              t.Literal("incomplete"),
             ]),
           ),
           limit: t.Optional(t.Numeric({ minimum: 1, maximum: 500 })),
