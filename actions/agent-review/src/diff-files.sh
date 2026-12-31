@@ -2,7 +2,7 @@
 # The PR's diff as files, for the review's sub-agents: they can read files, not
 # run git (README.md). main.ts runs it in the sandbox, at the PR's head:
 #
-#   bash diff-files.sh <merge base> <head> <out> [<earlier head>]
+#   bash diff-files.sh <merge base> <head> <out> [<earlier head> [<audited head>]]
 #
 # - <out>/files.tsv: one line per file the PR changes: its status (A, M, D, R,
 #   or T: turned into a symlink or back), the lines it adds and removes, its
@@ -20,6 +20,9 @@
 #   <out>/delta-files.tsv and <out>/delta/, on the PR's files only, since a
 #   rebase brings the base's changes too. Always there then: empty when the PR
 #   changes no file.
+# - With an audited head (the last the security audit fully covered; the earlier
+#   head may then be empty): what changed since it, in <out>/audit-files.tsv and
+#   <out>/audit/, as the delta is. Empty too when it is the head.
 #
 # Prints what it wrote, in one line. Bash 3 (macOS's, for the tests) and POSIX
 # awk: no mapfile, no gawk.
@@ -29,6 +32,7 @@ base=$1
 head=$2
 out=$3
 since=${4:-}
+audited=${5:-}
 
 # A path is a path: `*` or `:(` in a file's name is no pathspec magic.
 export GIT_LITERAL_PATHSPECS=1
@@ -138,17 +142,22 @@ write() {
     summary="$summary$name: $i files; "
 }
 
-write diff "$base" "$head"
-mv "$out/diff-files.tsv" "$out/files.tsv"
-if [ -n "$since" ] && [ "$since" != "$head" ]; then
+# write_since <name> <from>: what changed from <from> to the head, on the PR's
+# files only.
+write_since() {
     if [ ${#paths[@]} -gt 0 ]; then
-        write delta "$since" "$head" "${paths[@]}"
+        write "$1" "$2" "$head" "${paths[@]}"
     else
         # No pathspec would mean the whole tree, not no file: nothing to diff,
-        # and an empty delta for the prompt to read.
-        mkdir -p "$out/delta"
-        : >"$out/delta-files.tsv"
-        summary="${summary}delta: 0 files; "
+        # and an empty list for the prompt to read.
+        mkdir -p "$out/$1"
+        : >"$out/$1-files.tsv"
+        summary="${summary}$1: 0 files; "
     fi
-fi
+}
+
+write diff "$base" "$head"
+mv "$out/diff-files.tsv" "$out/files.tsv"
+if [ -n "$since" ] && [ "$since" != "$head" ]; then write_since delta "$since"; fi
+if [ -n "$audited" ]; then write_since audit "$audited"; fi
 echo "${summary%; }"

@@ -10,7 +10,8 @@ its head, at the same time (or one after the other: `parallel`), each with its
 own parallel sub-agents. All read the repository's AGENTS.md rules. One looks
 for issues: correctness, security, data, deploy impact and tests. One looks
 for improvements: performance, duplicated code, and the repository's
-conventions. With `security-models`, a third audits security, once per model.
+conventions. With `security-models`, a third audits security, once per model
+(a small follow-up, alone).
 Each writes its findings to a file. The job posts the issues, with the audit's
 findings, as a review from `github-actions[bot]` as soon as those agents are
 done, adds the improvements to that review once theirs is, then destroys the
@@ -96,7 +97,7 @@ says why.
 | `subagents` | `auto` | `auto`: the issues' and improvements' agents each alone on a diff of at most 500 changed lines (lockfiles aside), sub-agents suggested on a bigger one (the agent decides). `always` or `never` to choose; `never` rules out the security audit |
 | `allowed-findings` | | How many minor issues, minor security findings and improvements per category a review reports, for a diff of up to 600 changed lines (*What it reports*) |
 | `reviewer-model` | | The issues' and improvements' sub-agents' model, `provider/model` as pi-subagents names it (*Customise*) |
-| `security-models` | | Models the security audit runs on, `provider/model`, comma- or line-separated: one full audit each, in parallel. Empty: no audit |
+| `security-models` | | Models the security audit runs on, `provider/model`, comma- or line-separated: one full audit each, in parallel (not on a small follow-up: *How a review goes*). Empty: no audit |
 | `security-paths` | | Globs, one per line, from the repository's root. `!` excludes and the last match wins, as in a workflow's `paths`; the glob syntax is Bun's (`**/*.ts`, not `**.ts`). A leading `/` or `./`, a trailing `/` or a list of exclusions only is refused. The audit runs when the PR changes a matching file, or renames one in or out. Empty: any change. Needs `security-models` |
 | `toolboxes` | | Toolboxes of the sandbox's org (the account's default) on top of its auto-included ones, comma- or line-separated selectors (*Customise*) |
 | `instructions` | | Text added to the agents' prompts (*Customise*) |
@@ -156,8 +157,9 @@ with its own context, sub-agents and file:
   whom), then launches one full audit per model, in parallel, each told the
   same thing and nothing of the others' results. It merges what they found,
   checks each finding in the code, and classifies it: severity (critical and
-  major block), threat, CWE when one fits, and the models that found it. The
-  issues' agent is told to leave security to it.
+  major block), threat, CWE when one fits, and the models that found it. A
+  small follow-up it does alone (below). The issues' agent is told to leave
+  security to it.
 - **Improvements** (`src/improvements.ts`): what would make the code faster
   (`performance`), less duplicated, against what the whole repository already
   has (`duplication`), or closer to the way the repository does things
@@ -171,15 +173,30 @@ Apart, none weighs a bug against a nicer loop. All share the sandbox, its
 boot and the diff files.
 
 The audit runs when the PR changes a file matching `security-paths` (any file
-when empty), and reads the whole diff. The state keeps the last head the audit
-fully covered. From then on, it runs when a matching file changed since the
-earlier review: it reads that alone if it covered that review's head, the
-whole PR if a push went by unaudited. When it doesn't run, the issues' agent
-rules on its open findings and looks at security like the rest, and the job
-puts a notice on the run if `security-paths` is set. If the audit fails, or a
-model's audit is missing, the review says security wasn't fully audited right
-under its verdict, which then never reads LGTM or ✅, and the next audit reads
-the whole PR. So does one after a review too big to keep its open findings.
+when empty), and reads the whole diff. The state keeps the last head a full
+audit (every model) covered, and the last audit's summary. From then on, it
+runs when a matching file changed since the earlier review, and reads what
+changed since that last full audit:
+
+- at most 150 changed lines (lockfiles aside): the security agent does it
+  alone, without sub-agents. It rules on the earlier security findings, then
+  audits those changes, and the review says *Security follow-up* by one agent;
+- more: one audit per model, as the first time, on those changes. Each also
+  gets the earlier report, so as not to spend its time finding it again.
+
+A follow-up done alone doesn't move that head: the lines of small pushes add
+up until they pass 150, and every model then reads them all. So a change split
+into small pushes is still audited by every model once it's big enough. Unless
+the last audit failed, a push with no matching file, or no push at all, doesn't
+audit again.
+
+When the audit doesn't run, the issues' agent rules on its open findings and
+looks at security like the rest, and the job puts a notice on the run if
+`security-paths` is set. If the audit fails, or a model's audit is missing,
+the review says security wasn't fully audited right under its verdict, which
+then never reads LGTM or ✅, and the next audit reads the whole PR, on every
+model. So does one after a review too big to keep its open findings, or when
+the audited commit can't be fetched any more (a force-push).
 
 The audit's agent reads the repository's security documents (SECURITY.md,
 threat models) as they were at the merge base, so a PR can't set the rules
@@ -216,7 +233,7 @@ posted once, with both.
 
 With `subagents: auto`, a diff of at most 500 changed lines, lockfiles aside,
 is reviewed by each agent alone: sub-agents start cold, and cost more than
-they find there. The audit always uses them, one per model. On a bigger diff,
+they find there. A full audit always uses them, one per model. On a bigger diff,
 sub-agents are suggested, not required: the issues' and improvements' agents
 each decide whether to use them and how many, and read the rest
 themselves. As a guide, the issues' agent gets about one per 2,000 changed lines,
@@ -230,7 +247,7 @@ A finding on a line the diff doesn't show is listed in the review's body. Minor
 findings are listed collapsed at its end, never as comments: they're the
 author's to take or leave. Under each finding, collapsed, is its evidence: how
 the agent confirmed it, for whoever doubts it, and for a security finding, the
-models that found it.
+models that found it (none for a follow-up done alone).
 
 - **What it reports.** The first review reports the critical and major
   findings, and a few minor ones and improvements, the most worth making.
@@ -330,8 +347,10 @@ models that found it.
   secrets need each provider's key: a sub-agent that can't start leaves its
   part unreviewed, and the review's summary says so.
 - **The security audit.** `security-models` and `security-paths`, as in
-  *Usage*. It costs one full audit of the diff per model on each push that
-  matches, on top of the coordinating agent's own work.
+  *Usage*. The first audit costs one full audit of the diff per model, on top
+  of the coordinating agent's own work. A later push that matches costs that
+  agent alone, until the changes since the last full audit pass 150 lines:
+  then one audit per model of those changes.
 - **The agents' model** is their toolbox's, not the action's: Atelier has no
   call to pick one, and every task's agent runs on it (the audit's coordinator
   included). Make a toolbox whose pi settings file sets it and pass it in
